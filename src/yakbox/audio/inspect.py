@@ -71,12 +71,14 @@ def inspect_audio(
     if not path.is_file() or path.stat().st_size == 0:
         raise ArtifactError(f"Audio is missing or empty: {path}")
     resolved = path.resolve()
-    before = _file_signature(resolved)
-    inspection = _inspect_snapshot(str(resolved), quality, *before)
-    after = _file_signature(resolved)
-    if after != before:
-        inspection = _inspect_snapshot(str(resolved), quality, *after)
-    return inspection
+    signature = _file_signature(resolved)
+    for _ in range(2):
+        inspection = _inspect_snapshot(str(resolved), quality, *signature)
+        after = _file_signature(resolved)
+        if after == signature:
+            return inspection
+        signature = after
+    raise ArtifactError(f"Audio changed repeatedly during inspection: {path}")
 
 
 def _inspect_snapshot(

@@ -25,6 +25,7 @@ from yakbox.audio import (
     inspect_audio,
     master_wav,
 )
+from yakbox.audio.crop import wav_duration_seconds
 from yakbox.audio.master import copy_audio
 from yakbox.audio.processes import run_media
 from yakbox.audiobook.artifacts import (
@@ -666,6 +667,7 @@ async def build_audiobook(
             resumed=False,
         )
     artifacts, reused, failed = _execution_collections()
+    service_failure: Exception | None = None
     progress_tracker = _BuildProgressTracker(progress, len(execution_nodes))
     with target_lock(manifest.root / ".yakbox", target_name):
         run_directory.mkdir(parents=True, exist_ok=resumed_run is not None)
@@ -735,10 +737,21 @@ async def build_audiobook(
                 usage=None,
             )
             raise
-        status = BuildStatus.FAILED if failed else BuildStatus.COMPLETE
+        except Exception as error:  # noqa: BLE001 - persist failure before propagating
+            service_failure = error
+        status = (
+            BuildStatus.FAILED
+            if failed or service_failure is not None
+            else BuildStatus.COMPLETE
+        )
         journal.append(
             f"run_{status.value}",
             fingerprint=plan.fingerprint,
+            error=(
+                f"{type(service_failure).__name__}: build service failed"
+                if service_failure is not None
+                else None
+            ),
             usage=None,
         )
         write_performance_report(
@@ -765,6 +778,8 @@ async def build_audiobook(
             resumed=resumed_run is not None,
         )
         atomic_write_json(run_directory / "run.json", _result_dict(result))
+    if service_failure is not None:
+        raise service_failure
     if failed:
         detail = _failed_node_detail(journal, failed[0])
         suffix = f": {detail}" if detail else ""
@@ -1415,6 +1430,7 @@ def check_release(
             _release_artifact_issues(
                 path,
                 expected.get(path.resolve()),
+                artifact_root=target.output_root,
                 target_name=target_name,
                 expected_voices=_node_logical_voice_names(
                     plan,
@@ -1429,6 +1445,7 @@ def check_release(
             issues.extend(
                 _release_verification_issues(
                     node,
+                    artifact_root=target.output_root,
                     target_name=target_name,
                     expected_voices=_node_logical_voice_names(plan, node, manifest),
                 )
@@ -1821,6 +1838,7 @@ def _release_artifact_issues(
     path: Path,
     planned: PlanNode | None,
     *,
+    artifact_root: Path,
     target_name: str,
     expected_voices: tuple[str, ...],
     quality: AudioQualityPolicy,
@@ -1829,24 +1847,19 @@ def _release_artifact_issues(
     if not path.is_file() or not metadata.is_file():
         return (f"missing release artifact or manifest: {path}",)
     try:
-        raw = json.loads(metadata.read_text(encoding="utf-8"))
-    except OSError, json.JSONDecodeError:
+        record = _release_sidecar(path, metadata, artifact_root)
+    except ArtifactError, OSError:
         return (f"invalid artifact manifest: {metadata}",)
 
     issues: list[str] = []
-    if planned is None or raw.get("fingerprint") != planned.fingerprint:
+    if planned is None or record.fingerprint != planned.fingerprint:
         issues.append(f"stale or unplanned release artifact: {path}")
-    if raw.get("target") != target_name:
+    if record.target != target_name:
         issues.append(f"release artifact target differs from {target_name}: {path}")
-    actual_voices = tuple(
-        str(item)
-        for item in raw.get("logical_voices", [raw.get("logical_voice")])
-        if item is not None
-    )
-    if actual_voices != expected_voices:
+    if _release_sidecar_voices(record) != expected_voices:
         issues.append(f"mixed logical voice in release artifact: {path}")
-    if sha256_file(path) != raw.get("sha256"):
-        issues.append(f"digest mismatch: {path}")
+    if issue := _release_file_integrity_issue(record, path):
+        issues.append(issue)
         return tuple(issues)
     try:
         inspection = inspect_audio(path, quality=quality)
@@ -1862,6 +1875,7 @@ def _release_artifact_issues(
 def _release_verification_issues(
     node: PlanNode,
     *,
+    artifact_root: Path,
     target_name: str,
     expected_voices: tuple[str, ...],
 ) -> tuple[str, ...]:
@@ -1870,29 +1884,50 @@ def _release_verification_issues(
     if not path.is_file() or not metadata.is_file():
         return (f"missing manuscript verification artifact: {path}",)
     try:
-        report = json.loads(path.read_text(encoding="utf-8"))
-        raw = json.loads(metadata.read_text(encoding="utf-8"))
-    except OSError, json.JSONDecodeError:
+        report = _load_json_object(path, "manuscript verification")
+        record = _release_sidecar(path, metadata, artifact_root)
+    except ArtifactError, BuildError, OSError:
         return (f"invalid manuscript verification artifact: {path}",)
     issues: list[str] = []
     if report.get("accepted") is not True:
         issues.append(f"manuscript verification did not pass: {path}")
-    if raw.get("fingerprint") != node.fingerprint:
+    if record.fingerprint != node.fingerprint:
         issues.append(f"stale manuscript verification artifact: {path}")
-    if raw.get("target") != target_name:
+    if record.target != target_name:
         issues.append(
             f"verification artifact target differs from {target_name}: {path}"
         )
-    actual_voices = tuple(
-        str(item)
-        for item in raw.get("logical_voices", [raw.get("logical_voice")])
-        if item is not None
-    )
-    if actual_voices != expected_voices:
+    if _release_sidecar_voices(record) != expected_voices:
         issues.append(f"mixed logical voice in verification artifact: {path}")
-    if sha256_file(path) != raw.get("sha256"):
-        issues.append(f"verification digest mismatch: {path}")
+    if issue := _release_file_integrity_issue(record, path):
+        issues.append(f"verification {issue}")
     return tuple(issues)
+
+
+def _release_sidecar(path: Path, metadata: Path, artifact_root: Path) -> ArtifactRecord:
+    record = load_artifact_record(
+        safe_child(artifact_root, metadata), root=artifact_root
+    )
+    if record.path != path.resolve():
+        raise ArtifactError("Release artifact path differs from its sidecar")
+    return record
+
+
+def _release_sidecar_voices(record: ArtifactRecord) -> tuple[str, ...]:
+    return record.logical_voices or (
+        (record.logical_voice,) if record.logical_voice else ()
+    )
+
+
+def _release_file_integrity_issue(record: ArtifactRecord, path: Path) -> str | None:
+    try:
+        if sha256_file(path) != record.sha256:
+            return f"digest mismatch: {path}"
+        if path.stat().st_size != record.size:
+            return f"size mismatch: {path}"
+    except OSError:
+        return f"cannot read artifact: {path}"
+    return None
 
 
 def assemble_release(
@@ -3447,7 +3482,7 @@ def _cached_chunk(workspace: Path, fingerprint: str) -> Path | None:
             or not _is_readable_wav(audio)
         ):
             return None
-    except OSError, json.JSONDecodeError:
+    except OSError, UnicodeDecodeError, json.JSONDecodeError:
         return None
     return audio
 
@@ -3494,7 +3529,6 @@ def _cache_request_metadata(request: SpeechSynthesisRequest) -> dict[str, object
 
 
 def _materialize_cached_chunk(source: Path, destination: Path) -> None:
-    destination.unlink(missing_ok=True)
     try:
         os.link(source, destination)
     except OSError:
@@ -3675,17 +3709,10 @@ def _prior_cache_difference(
 
 def _is_readable_wav(path: Path) -> bool:
     try:
-        if not path.is_file() or path.stat().st_size == 0:
-            return False
-        with wave.open(str(path), "rb") as source:
-            return (
-                source.getnchannels() > 0
-                and source.getsampwidth() > 0
-                and source.getframerate() > 0
-                and source.getnframes() > 0
-            )
-    except OSError, EOFError, wave.Error:
+        wav_duration_seconds(path)
+    except ArtifactError:
         return False
+    return True
 
 
 def _chapter(document: NormalizedDocument, chapter_id: str) -> Chapter:
@@ -4229,19 +4256,23 @@ def _failed_node_ids(journal_path: Path) -> set[str]:
             event = json.loads(line)
         except json.JSONDecodeError:
             break
-        if not isinstance(event, dict) or event.get("event") != "node_failed":
+        if not isinstance(event, dict) or not isinstance(
+            node_id := event.get("node_id"), str
+        ):
             continue
-        node_id = event.get("node_id")
-        if isinstance(node_id, str):
+        name = event.get("event")
+        if name == "node_failed":
             failed.add(node_id)
+        elif name in ("node_completed", "node_reused"):
+            failed.discard(node_id)
     return failed
 
 
 def _load_json_object(path: Path, description: str) -> dict[str, object]:
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
-        raise BuildError(f"Cannot inspect {description} {path}: {error}") from error
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise BuildError(f"Cannot inspect {description} {path}") from error
     if not isinstance(value, dict):
         raise BuildError(f"Invalid {description}: {path}")
     return value

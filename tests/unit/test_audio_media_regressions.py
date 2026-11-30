@@ -12,7 +12,14 @@ from pathlib import Path
 
 import pytest
 
-from yakbox.audio.crop import wav_duration_seconds
+from yakbox.audio.crop import (
+    SpeechRegion,
+    _region_xor_duration_ms,
+    crop_aligned_wav,
+    inspect_signal_quality,
+    pad_wav_silence,
+    wav_duration_seconds,
+)
 from yakbox.audio.inspect import AudioQualityPolicy, inspect_audio
 from yakbox.audio.master import encode_mp3, master_wav
 from yakbox.audio.processes import run_command
@@ -76,6 +83,102 @@ def test_duration_rejects_empty_and_partial_pcm_frames(tmp_path: Path) -> None:
         wav_duration_seconds(audio)
 
 
+def test_padding_rejects_truncated_whole_frames(tmp_path: Path) -> None:
+    source = tmp_path / "truncated.wav"
+    output = tmp_path / "padded.wav"
+    write_pcm(source, seconds=0.1)
+    with source.open("r+b") as stream:
+        stream.truncate(source.stat().st_size - 2)
+    with pytest.raises(ArtifactError, match="truncated"):
+        pad_wav_silence(source, output, leading_ms=25)
+    assert not output.exists()
+
+
+def test_opposite_phase_channels_cannot_hide_clipping(tmp_path: Path) -> None:
+    source = tmp_path / "opposite.wav"
+    with wave.open(str(source), "wb") as writer:
+        writer.setparams((2, 2, 24_000, 0, "NONE", "not compressed"))
+        writer.writeframes(struct.pack("<hh", 32767, -32768) * 2_400)
+    signal = inspect_signal_quality(source)
+    assert signal.peak_dbfs == pytest.approx(0.0)
+    assert signal.clipped_sample_ratio == 1.0
+
+
+def test_unsigned_eight_bit_silence_is_not_classified_as_speech(tmp_path: Path) -> None:
+    source = tmp_path / "silent.wav"
+    with wave.open(str(source), "wb") as writer:
+        writer.setparams((1, 1, 8_000, 0, "NONE", "not compressed"))
+        writer.writeframes(b"\x80" * 800)
+    signal = inspect_signal_quality(source)
+    assert signal.adaptive_speech_regions == ()
+    assert signal.vad_disagreement_ms == 0.0
+    assert signal.peak_dbfs < -54.0
+
+
+def test_zero_crossing_window_zero_preserves_requested_crop(tmp_path: Path) -> None:
+    source = tmp_path / "source.wav"
+    output = tmp_path / "crop.wav"
+    write_pcm(source, seconds=0.1, rate=8_000)
+    evidence = crop_aligned_wav(
+        source,
+        output,
+        start_seconds=0.02,
+        end_seconds=0.08,
+        pre_roll_ms=1,
+        post_roll_ms=1,
+        fade_ms=0,
+        zero_crossing_window_ms=0,
+    )
+    assert evidence.zero_crossing_start_shift_ms == 0.0
+    assert evidence.zero_crossing_end_shift_ms == 0.0
+    assert evidence.crop_start_seconds == pytest.approx(0.019)
+    assert evidence.crop_end_seconds == pytest.approx(0.081)
+
+
+@pytest.mark.parametrize(
+    "start,pre_roll,message",
+    [
+        (float("nan"), 0, "timing must be finite"),
+        (0.02, -1, "cannot be negative"),
+    ],
+)
+def test_invalid_crop_parameters_fail_before_output(
+    tmp_path: Path, start: float, pre_roll: int, message: str
+) -> None:
+    source = tmp_path / "source.wav"
+    output = tmp_path / "crop.wav"
+    write_pcm(source, seconds=0.1)
+    with pytest.raises(ArtifactError, match=message):
+        crop_aligned_wav(
+            source,
+            output,
+            start_seconds=start,
+            end_seconds=0.08,
+            pre_roll_ms=pre_roll,
+            post_roll_ms=0,
+            fade_ms=0,
+        )
+    assert not output.exists()
+
+
+def test_pad_wav_rejects_nonfinite_time(tmp_path: Path) -> None:
+    source = tmp_path / "source.wav"
+    output = tmp_path / "padded.wav"
+    write_pcm(source, seconds=0.1)
+    with pytest.raises(ArtifactError, match="padding must be finite"):
+        pad_wav_silence(source, output, leading_ms=float("inf"))
+    assert not output.exists()
+
+
+def test_vad_disagreement_handles_long_alternating_regions() -> None:
+    left = tuple(SpeechRegion(offset, offset + 2) for offset in range(0, 50_000, 5))
+    right = tuple(
+        SpeechRegion(offset + 1, offset + 3) for offset in range(0, 50_000, 5)
+    )
+    assert _region_xor_duration_ms(left, right) == 20_000_000
+    assert _region_xor_duration_ms(left, ()) == 20_000_000
+
+
 def test_sub_quarter_second_silence_limits_are_enforced(tmp_path: Path) -> None:
     audio = tmp_path / "edges.wav"
     write_pcm(audio)
@@ -128,6 +231,24 @@ def test_policy_changes_reuse_probe_and_signal_measurements(
     write_pcm(audio, seconds=2)
     assert inspect_audio(audio, quality=AudioQualityPolicy()).duration_seconds == 2
     assert commands == ["ffprobe", "ffmpeg", "ffprobe", "ffmpeg"]
+
+
+def test_inspection_refuses_a_file_that_changes_during_both_attempts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    audio = tmp_path / "changing.wav"
+    write_pcm(audio, seconds=0.1)
+    real_probe = inspection_module._run_ffprobe
+
+    def probe(path: Path) -> object:
+        result = real_probe(path)
+        with path.open("ab") as stream:
+            stream.write(b"\0")
+        return result
+
+    monkeypatch.setattr(inspection_module, "_run_ffprobe", probe)
+    with pytest.raises(ArtifactError, match="changed repeatedly"):
+        inspect_audio(audio)
 
 
 def test_quality_and_mastering_select_the_probed_audio_stream(tmp_path: Path) -> None:

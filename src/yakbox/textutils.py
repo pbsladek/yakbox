@@ -45,14 +45,16 @@ def iter_batch_rows(path: Path) -> Iterator[BatchRow]:
                 yield from _iter_csv(stream)
             else:
                 yield from _iter_yaml(stream)
-    except (OSError, UnicodeDecodeError) as error:
-        raise ValidationError(f"Cannot read batch input {path}: {error}") from error
+    except (OSError, UnicodeDecodeError, csv.Error) as error:
+        raise ValidationError(f"Cannot read batch input {path}") from error
 
 
 def _iter_csv(stream: TextIO) -> Iterator[BatchRow]:
-    reader = csv.DictReader(stream)
+    reader = csv.DictReader(stream, strict=True)
     if reader.fieldnames is None or "text" not in reader.fieldnames:
         raise ValidationError("CSV batch input requires a text header")
+    if len(reader.fieldnames) != len(set(reader.fieldnames)):
+        raise ValidationError("CSV batch input contains duplicate headers")
     allowed = {"text", "id", "voice_uuid", "title", "output"}
     unknown = set(reader.fieldnames) - allowed
     if unknown:
@@ -97,9 +99,18 @@ def _structured_batch_row(value: object, index: int) -> BatchRow:
             text="",
             validation_error=f"unknown keys: {names}",
         )
+    text = item.get("text", "")
+    if not isinstance(text, str):
+        return BatchRow(index=index, text="", validation_error="text must be a string")
+    for key in ("id", "voice_uuid", "title", "output"):
+        value = item.get(key)
+        if value is not None and not isinstance(value, str):
+            return BatchRow(
+                index=index, text="", validation_error=f"{key} must be a string"
+            )
     return BatchRow(
         index=index,
-        text=str(item.get("text", "")).strip(),
+        text=text.strip(),
         row_id=_value(item.get("id")),
         voice_uuid=_value(item.get("voice_uuid")),
         title=_value(item.get("title")),
@@ -113,3 +124,13 @@ def _none(value: str | None) -> str | None:
 
 def _value(value: object) -> str | None:
     return value if isinstance(value, str) and value else None
+
+
+def validate_batch_rows(rows: tuple[BatchRow, ...]) -> None:
+    """Reject unusable records before a local batch starts writing audio."""
+    if not rows:
+        raise ValidationError("Batch input contains no speech records")
+    for row in rows:
+        if row.validation_error or not row.text:
+            reason = row.validation_error or "text must be non-empty"
+            raise ValidationError(f"Invalid batch record {row.index}: {reason}")

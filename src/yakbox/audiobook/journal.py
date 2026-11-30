@@ -72,39 +72,40 @@ class RunJournal:
         return record
 
     def events(self) -> tuple[dict[str, object], ...]:
-        if not self.path.exists():
+        try:
+            stream = self.path.open("rb")
+        except FileNotFoundError:
             return ()
-        content = self.path.read_bytes()
-        lines = content.splitlines(keepends=True)
         events: list[dict[str, object]] = []
         valid_bytes = 0
-        recovered = False
-        for index, line in enumerate(lines):
-            if not line.endswith(b"\n"):
-                if index != len(lines) - 1:
-                    raise BuildError(f"Corrupt journal record {index + 1}")
-                diagnostic = self.path.with_suffix(".torn")
-                atomic_write_bytes(diagnostic, line, overwrite=True)
-                with self.path.open("r+b") as stream:
-                    stream.truncate(valid_bytes)
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                recovered = True
-                break
-            try:
-                value = json.loads(line)
-            except json.JSONDecodeError as error:
-                raise BuildError(f"Corrupt journal record {index + 1}") from error
-            _validate_event(value, self.run_id, index + 1)
-            events.append(value)
-            valid_bytes += len(line)
-        if recovered:
-            recovery = self.append(
-                "journal_recovered",
-                error="discarded and preserved a torn final journal record",
-            )
-            events.append(_event_dict(recovery))
+        torn_tail: bytes | None = None
+        with stream:
+            for index, line in enumerate(stream, 1):
+                if not line.endswith(b"\n"):
+                    torn_tail = line
+                    break
+                try:
+                    value = json.loads(line)
+                except ValueError as error:
+                    raise BuildError(f"Corrupt journal record {index}") from error
+                _validate_event(value, self.run_id, index)
+                events.append(value)
+                valid_bytes += len(line)
+        if torn_tail is not None:
+            events.append(_event_dict(self._recover_tail(torn_tail, valid_bytes)))
         return tuple(events)
+
+    def _recover_tail(self, tail: bytes, offset: int) -> JournalEvent:
+        diagnostic = self.path.with_suffix(".torn")
+        atomic_write_bytes(diagnostic, tail, overwrite=True)
+        with self.path.open("r+b") as stream:
+            stream.truncate(offset)
+            stream.flush()
+            os.fsync(stream.fileno())
+        return self.append(
+            "journal_recovered",
+            error="discarded and preserved a torn final journal record",
+        )
 
 
 def new_run_id() -> str:
@@ -146,7 +147,8 @@ def _validate_event(value: object, run_id: str, index: int) -> None:
         raise BuildError(f"Invalid journal record {index}")
     if (
         value.get("$schema") != schema_uri("audiobook-journal")
-        or value.get("schema_version") != 1
+        or type(value.get("schema_version")) is not int
+        or value["schema_version"] != 1
     ):
         raise BuildError(f"Unsupported journal record {index}")
     if value.get("run_id") != run_id:

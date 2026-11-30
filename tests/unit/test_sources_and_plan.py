@@ -17,6 +17,7 @@ from yakbox.audiobook.sources import (
     ChunkBoundary,
     Pause,
     SpeechSegment,
+    apply_pronunciations,
     audit_pronunciations,
     chunk_text,
     normalize_sources,
@@ -853,6 +854,18 @@ def test_whisper_qa_change_does_not_invalidate_synthesis(
             "invalid status",
         ),
         (
+            'written = "word"\nspoken = "say"\nstatus = ["approved"]\n',
+            "invalid status",
+        ),
+        (
+            'written = "word"\nspoken = "say"\nstatus = "approved"\nmatch = []\n',
+            "match must be",
+        ),
+        (
+            'written = "word"\nspoken = "say"\nstatus = "approved"\ncase = {}\n',
+            "case must be",
+        ),
+        (
             'written = "word"\nspoken = "say"\nstatus = "approved"\nmatch = "regex"\n',
             "match must be",
         ),
@@ -884,6 +897,80 @@ def test_pronunciation_contract_rejects_ambiguous_values(
     )
     with pytest.raises(ValidationError, match=match):
         normalize_sources((source,), pronunciations=pronunciations)
+
+
+def test_pronunciation_rules_require_utf8(tmp_path: Path) -> None:
+    rules = tmp_path / "pronunciations.toml"
+    rules.write_bytes(b"\xff")
+    with pytest.raises(ValidationError, match="Cannot read pronunciation file"):
+        apply_pronunciations("A word", rules)
+
+
+def test_pronunciation_schema_version_cannot_be_a_boolean(tmp_path: Path) -> None:
+    rules = tmp_path / "pronunciations.toml"
+    rules.write_text("schema_version = true\n", encoding="utf-8")
+    with pytest.raises(ValidationError, match="requires schema_version"):
+        apply_pronunciations("A word", rules)
+
+
+def test_direct_pronunciations_match_decomposed_unicode(tmp_path: Path) -> None:
+    rules = tmp_path / "pronunciations.toml"
+    rules.write_text(
+        'schema_version = 1\n[[terms]]\nwritten = "café"\nspoken = "coffee"\n'
+        'status = "approved"\n',
+        encoding="utf-8",
+    )
+    assert apply_pronunciations("cafe\u0301, café.", rules) == "coffee, coffee."
+
+
+def test_pronunciations_replace_many_matches_in_original_order(tmp_path: Path) -> None:
+    rules = tmp_path / "pronunciations.toml"
+    rules.write_text(
+        'schema_version = 1\n[[terms]]\nwritten = "a b"\nspoken = "b"\n'
+        'priority = 1\nstatus = "approved"\n'
+        '[[terms]]\nwritten = "b"\nspoken = "other"\nstatus = "approved"\n',
+        encoding="utf-8",
+    )
+    assert apply_pronunciations("a b, b. " * 10_000, rules) == "b, other. " * 10_000
+
+
+@pytest.mark.parametrize(
+    "directive,message",
+    [
+        ("<!-- YAKBOXPAUSE20 -->", "reserved directive marker"),
+        (f"<!-- yakbox:speech:pause ms={'9' * 5_000} -->", "invalid pause duration"),
+    ],
+)
+def test_invalid_pause_directives_are_reported(
+    tmp_path: Path, directive: str, message: str
+) -> None:
+    source = tmp_path / "book.md"
+    source.write_text(f"# One\n\n{directive}\n\nA word.\n", encoding="utf-8")
+    with pytest.raises(ValidationError, match=message):
+        normalize_sources((source,))
+
+
+@pytest.mark.parametrize(
+    "version,status,message",
+    [
+        ("true", '"approved"', "require schema_version"),
+        ("1", '["approved"]', "invalid status"),
+    ],
+)
+def test_dialogue_routes_reject_invalid_toml_types(
+    tmp_path: Path, version: str, status: str, message: str
+) -> None:
+    source = tmp_path / "book.md"
+    source.write_text("# One\n\n“Hello.”\n", encoding="utf-8")
+    routes = tmp_path / "routes.toml"
+    routes.write_text(
+        '"$schema" = "https://yakbox.dev/schemas/dialogue-routes-v1.schema.json"\n'
+        f'schema_version = {version}\n[[routes]]\nsource = "book.md"\n'
+        f'line = 3\nspeaker = "guest"\nstatus = {status}\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValidationError, match=message):
+        normalize_sources((source,), dialogue_routes=routes)
 
 
 def test_twenty_chapter_plan_is_deterministic(tmp_path: Path) -> None:

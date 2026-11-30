@@ -4,6 +4,7 @@ import json
 from dataclasses import asdict, dataclass, replace
 from enum import StrEnum
 from pathlib import Path
+from typing import cast
 
 from yakbox._files import atomic_write_json, safe_child, sha256_file
 from yakbox.audio import inspect_audio
@@ -86,51 +87,75 @@ def write_artifact_record(record: ArtifactRecord, *, root: Path) -> Path:
 
 def load_artifact_record(path: Path, *, root: Path) -> ArtifactRecord:
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        decoded: object = json.loads(path.read_text(encoding="utf-8"))
         if (
-            not isinstance(raw, dict)
-            or raw.get("$schema") != schema_uri("audiobook-artifact")
-            or raw.get("schema_version") != 1
+            not isinstance(decoded, dict)
+            or decoded.get("$schema") != schema_uri("audiobook-artifact")
+            or type(decoded.get("schema_version")) is not int
+            or decoded["schema_version"] != 1
         ):
             raise ArtifactError(f"Unsupported artifact manifest {path}")
-        relative = Path(str(raw["path"]))
+        raw = cast(dict[str, object], decoded)
+        relative = Path(_required_text(raw, "path"))
         if relative.is_absolute():
             raise ArtifactError(f"Artifact path must be relative: {path}")
         artifact_path = safe_child(root, root / relative)
+        size, protected = raw.get("size"), raw.get("protected")
+        if type(size) is not int or not isinstance(protected, bool):
+            raise ValueError("invalid size or protection flag")
         record = ArtifactRecord(
-            schema_version=int(raw["schema_version"]),
-            id=str(raw["id"]),
-            kind=ArtifactKind(raw["kind"]),
+            schema_version=1,
+            id=_required_text(raw, "id"),
+            kind=ArtifactKind(_required_text(raw, "kind")),
             path=artifact_path,
-            sha256=str(raw["sha256"]),
-            size=int(raw["size"]),
-            fingerprint=str(raw["fingerprint"]),
-            target=str(raw["target"]),
-            run_id=str(raw["run_id"]),
-            protected=bool(raw["protected"]),
-            dependencies=tuple(str(item) for item in raw.get("dependencies", [])),
-            media_type=raw.get("media_type"),
-            logical_voice=raw.get("logical_voice"),
-            logical_voices=tuple(str(item) for item in raw.get("logical_voices", [])),
-            reference_audio_sha256=raw.get("reference_audio_sha256"),
-            reference_rights_basis=raw.get("reference_rights_basis"),
-            watermark_disclosure=raw.get("watermark_disclosure"),
+            sha256=_required_text(raw, "sha256"),
+            size=size,
+            fingerprint=_required_text(raw, "fingerprint"),
+            target=_required_text(raw, "target"),
+            run_id=_required_text(raw, "run_id"),
+            protected=protected,
+            dependencies=_string_list(raw, "dependencies"),
+            media_type=_optional_text(raw, "media_type"),
+            logical_voice=_optional_text(raw, "logical_voice"),
+            logical_voices=_string_list(raw, "logical_voices"),
+            reference_audio_sha256=_optional_text(raw, "reference_audio_sha256"),
+            reference_rights_basis=_optional_text(raw, "reference_rights_basis"),
+            watermark_disclosure=_optional_text(raw, "watermark_disclosure"),
         )
         _validate_record_fields(record, path)
         return record
-    except ArtifactError:
-        raise
-    except (KeyError, TypeError, ValueError, json.JSONDecodeError) as error:
-        raise ArtifactError(f"Invalid artifact manifest {path}: {error}") from error
+    except (TypeError, ValueError) as error:
+        raise ArtifactError(f"Invalid artifact manifest {path}") from error
+
+
+def _required_text(raw: dict[str, object], key: str) -> str:
+    value = raw.get(key)
+    if not isinstance(value, str):
+        raise ValueError(f"invalid {key}")
+    return value
+
+
+def _optional_text(raw: dict[str, object], key: str) -> str | None:
+    return None if raw.get(key) is None else _required_text(raw, key)
+
+
+def _string_list(raw: dict[str, object], key: str) -> tuple[str, ...]:
+    value = raw.get(key, [])
+    if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
+        raise ValueError(f"invalid {key}")
+    return tuple(cast(list[str], value))
 
 
 def verify_artifact(record: ArtifactRecord) -> tuple[bool, str | None]:
-    if not record.path.is_file():
+    try:
+        if not record.path.is_file():
+            return False, "file is missing"
+        if record.path.stat().st_size != record.size:
+            return False, "size differs from manifest"
+        if sha256_file(record.path) != record.sha256:
+            return False, "digest differs from manifest"
+    except FileNotFoundError:
         return False, "file is missing"
-    if record.path.stat().st_size != record.size:
-        return False, "size differs from manifest"
-    if sha256_file(record.path) != record.sha256:
-        return False, "digest differs from manifest"
     return True, None
 
 

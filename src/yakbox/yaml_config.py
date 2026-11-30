@@ -8,6 +8,7 @@ from typing import TextIO
 
 import yaml
 from yaml.constructor import ConstructorError
+from yaml.error import MarkedYAMLError
 from yaml.nodes import MappingNode
 
 from yakbox.errors import ValidationError
@@ -71,4 +72,6 @@ def iter_yaml_documents(
     try:
         yield from yaml.load_all(stream, Loader=_UniqueKeySafeLoader)
     except yaml.YAMLError as error:
-        raise ValidationError(f"Invalid {description}: {error}") from error
+        mark = error.problem_mark if isinstance(error, MarkedYAMLError) else None
+        location = f" at line {mark.line + 1}, column {mark.column + 1}" if mark else ""
+        raise ValidationError(f"Invalid {description}{location}") from error

@@ -173,6 +173,10 @@ cancelled build releases its target lock and is resumed by the next ordinary
 `yakbox build`. Completed artifacts are reused only after their sidecar,
 planned path, identity, dependencies, fingerprint, size, and digest match.
 Sidecar paths must stay inside the target's managed output root.
+When a build needs a chunk again, an unreadable cache sidecar or a truncated
+cached WAV counts as a cache miss. Backend startup failures appear in run
+history and can be resumed. After a retry completes or reuses a previously
+failed stage, `yakbox build --failed` no longer selects it from the resumed run.
 
 Cancellation stops active FFmpeg/FFprobe processes and waits for background
 writers to finish before releasing the target lock. A filesystem copy already

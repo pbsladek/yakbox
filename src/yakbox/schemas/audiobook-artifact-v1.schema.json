@@ -18,7 +18,12 @@
     "target": {"type": "string"},
     "run_id": {"type": "string"},
     "protected": {"type": "boolean"},
+    "dependencies": {"type": "array", "items": {"type": "string"}},
+    "media_type": {"type": ["string", "null"]},
     "logical_voice": {"type": ["string", "null"]},
+    "reference_audio_sha256": {"type": ["string", "null"]},
+    "reference_rights_basis": {"type": ["string", "null"]},
+    "watermark_disclosure": {"type": ["string", "null"]},
     "logical_voices": {
       "type": "array",
       "items": {"type": "string"},

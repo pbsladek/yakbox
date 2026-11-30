@@ -6,9 +6,13 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 import pytest
+from click.testing import CliRunner
+from tests.schema_helpers import validate_contract
 
 import yakbox.audiobook.build as build_module
 from yakbox.audiobook import build_audiobook, check_release, load_manifest
+from yakbox.audiobook.status import read_run_history, read_run_progress
+from yakbox.cli import main
 from yakbox.errors import ArtifactError, BuildError
 from yakbox.speech import (
     FakeSpeechService,
@@ -122,6 +126,70 @@ async def test_corrupted_master_is_rejected_then_rebuilt(
     rebuilt = await build_audiobook(manifest)
     assert rebuilt.status == "complete"
     assert check_release(manifest).complete
+
+
+@pytest.mark.asyncio
+async def test_backend_start_failure_is_visible_and_resumable(
+    book_workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest = load_manifest(book_workspace / "yakbox.toml")
+    original = build_module.open_speech_backend
+    backend = BuildError("private diagnostic")
+
+    def unavailable(_name: str, **_options: object) -> None:
+        raise backend
+
+    monkeypatch.setattr(build_module, "open_speech_backend", unavailable)
+    with pytest.raises(BuildError, match="private diagnostic"):
+        await build_audiobook(manifest, through_stage="synthesize")
+    progress = read_run_progress(book_workspace, "default")
+    assert progress is not None and progress.state == "failed"
+    run = book_workspace / ".yakbox" / "runs" / progress.run_id
+    assert "private diagnostic" not in (run / "journal.ndjson").read_text()
+    (summary,) = read_run_history(book_workspace, "default")
+    assert summary["status"] == "failed"
+    validate_contract("audiobook-run", summary)
+
+    monkeypatch.setattr(build_module, "open_speech_backend", original)
+    completed = await build_audiobook(manifest, through_stage="synthesize")
+    assert completed.resumed
+    assert completed.run_directory == run
+
+
+@pytest.mark.asyncio
+async def test_release_check_reports_corrupt_sidecars_in_json_cli(
+    book_workspace: Path,
+) -> None:
+    manifest_path = book_workspace / "yakbox.toml"
+    manifest = load_manifest(manifest_path)
+    await build_audiobook(manifest)
+    master = next(manifest.target("default").output_root.glob("mastered/*.wav"))
+    sidecar = master.with_suffix(".wav.artifact.json")
+    original = json.loads(sidecar.read_bytes())
+    cases = (
+        (b"[]", "invalid artifact manifest"),
+        (b"\xff", "invalid artifact manifest"),
+        (
+            json.dumps({**original, "logical_voices": False}).encode(),
+            "invalid artifact manifest",
+        ),
+        (
+            json.dumps({**original, "path": "wrong.wav"}).encode(),
+            "invalid artifact manifest",
+        ),
+        (json.dumps({**original, "size": 1}).encode(), "size mismatch"),
+    )
+    for payload, issue in cases:
+        sidecar.write_bytes(payload)
+        assert any(issue in diagnostic for diagnostic in check_release(manifest).issues)
+    result = CliRunner().invoke(
+        main, ["--json", "release", "check", str(manifest_path)]
+    )
+    assert result.exit_code == 1, result.output
+    report = json.loads(result.output)
+    validate_contract("cli-output", report)
+    assert report["status"] == "partial_failure"
+    assert any("size mismatch" in diagnostic for diagnostic in report["data"]["issues"])
 
 
 def test_release_snapshot_disk_exhaustion_fails_before_copy(

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -60,3 +61,26 @@ def test_target_lock_is_exclusive_and_released_after_failure(tmp_path: Path) -> 
         raise RuntimeError("boom")
     with target_lock(state, "default"):
         pass
+
+
+def test_journal_reports_a_complete_record_with_invalid_utf8(tmp_path: Path) -> None:
+    path = tmp_path / "journal.ndjson"
+    journal = RunJournal(path, "run-1")
+    journal.append("run_started")
+    with path.open("ab") as stream:
+        stream.write(b'{"event":"\xff"}\n')
+
+    with pytest.raises(BuildError, match="Corrupt journal record 2"):
+        journal.events()
+    assert not path.with_suffix(".torn").exists()
+
+
+def test_journal_rejects_a_boolean_schema_version(tmp_path: Path) -> None:
+    path = tmp_path / "journal.ndjson"
+    journal = RunJournal(path, "run-1")
+    journal.append("run_started")
+    event = json.loads(path.read_bytes())
+    event["schema_version"] = True
+    path.write_text(json.dumps(event) + "\n")
+    with pytest.raises(BuildError, match="Unsupported journal record 1"):
+        journal.events()

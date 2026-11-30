@@ -16,9 +16,11 @@ from yakbox.speech.waves import (
 )
 
 
-def _tone(path: Path, *, frames: int = 2_400, sample: int = 10_000) -> None:
+def _tone(
+    path: Path, *, frames: int = 2_400, sample: int = 10_000, rate: int = 24_000
+) -> None:
     with wave.open(str(path), "wb") as writer:
-        writer.setparams((1, 2, 24_000, 0, "NONE", "not compressed"))
+        writer.setparams((1, 2, rate, 0, "NONE", "not compressed"))
         writer.writeframes(struct.pack("<h", sample) * frames)
 
 
@@ -115,3 +117,81 @@ def test_join_boundaries_match_exact_assembled_part_starts(tmp_path: Path) -> No
     assert boundaries[1].at_seconds == pytest.approx(0.44)
     assert boundaries[1].previous_end_seconds == pytest.approx(0.4)
     assert boundaries[1].inserted_pause_ms == 40
+
+
+def test_fractional_pause_frame_matches_the_written_join(tmp_path: Path) -> None:
+    tone = tmp_path / "tone.wav"
+    output = tmp_path / "output.wav"
+    _tone(tone, frames=1, rate=11_027)
+    parts = (WavJoinPart(tone, "paragraph"), WavJoinPart(tone))
+    (boundary,) = wav_join_boundaries(parts)
+    concatenate_wavs(parts, output)
+
+    with wave.open(str(output), "rb") as audio:
+        assert boundary.at_seconds * audio.getframerate() == pytest.approx(
+            audio.getnframes() - 1
+        )
+
+
+@pytest.mark.parametrize("evidence_only", [True, False])
+@pytest.mark.parametrize("missing_bytes", [1, 2])
+def test_join_rejects_truncated_pcm(
+    tmp_path: Path, evidence_only: bool, missing_bytes: int
+) -> None:
+    tone = tmp_path / "truncated.wav"
+    output = tmp_path / "output.wav"
+    _tone(tone)
+    with tone.open("r+b") as stream:
+        stream.truncate(tone.stat().st_size - missing_bytes)
+
+    with pytest.raises(ArtifactError, match="truncated"):
+        parts = (WavJoinPart(tone),)
+        if evidence_only:
+            wav_join_boundaries(parts)
+        else:
+            concatenate_wavs(parts, output)
+    assert not output.exists()
+
+
+def test_boundary_reader_checks_channel_layout(tmp_path: Path) -> None:
+    mono, stereo = tmp_path / "mono.wav", tmp_path / "stereo.wav"
+    _tone(mono)
+    write_silence(stereo, 10, sample_rate=24_000, channels=2)
+
+    with pytest.raises(ArtifactError, match="incompatible"):
+        wav_join_boundaries((WavJoinPart(mono), WavJoinPart(stereo)))
+
+
+def test_join_translates_unreadable_first_part(tmp_path: Path) -> None:
+    output = tmp_path / "output.wav"
+    with pytest.raises(ArtifactError, match="PCM WAV part"):
+        concatenate_wavs((WavJoinPart(tmp_path / "missing.wav"),), output)
+    assert not output.exists()
+
+
+def test_large_join_reads_in_multiple_blocks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tone = tmp_path / "tone.wav"
+    output = tmp_path / "output.wav"
+    frame_count = 200_000
+    _tone(tone, frames=frame_count)
+    original = wave.Wave_read.readframes
+    requests: list[int] = []
+
+    def read(reader: wave.Wave_read, count: int) -> bytes:
+        requests.append(count)
+        return original(reader, count)
+
+    monkeypatch.setattr(wave.Wave_read, "readframes", read)
+    concatenate_wavs((WavJoinPart(tone),), output)
+    assert max(requests) < frame_count
+    assert sum(requests) == frame_count + 1
+    assert output.read_bytes() == tone.read_bytes()
+
+
+def test_negative_silence_is_rejected_before_opening_output(tmp_path: Path) -> None:
+    output = tmp_path / "output.wav"
+    with pytest.raises(ArtifactError, match="silence duration"):
+        write_silence(output, -1, sample_rate=24_000)
+    assert not output.exists()

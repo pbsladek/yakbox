@@ -108,8 +108,14 @@ artifact models, and errors. Direct commands are useful
 for testing and automation, but the audiobook lifecycle is the primary
 interface for chapter-scale work.
 
-`yakbox batch` runs local synthesis sequentially. Use audiobook builds for
-chunk caching, durable journals, and resumable chapter-scale work.
+`yakbox batch` runs local synthesis sequentially. It validates every input
+record before writing audio. CSV requires a unique `text` header, and YAML
+requires text values to be strings. Quote YAML text that resembles a number,
+boolean, or date. Empty batches and structured records with blank text fail
+before synthesis. Plain-text batches skip blank lines.
+
+Use audiobook builds for chunk caching, durable journals, and resumable
+chapter-scale work.
 
 ## Audition matrices
 

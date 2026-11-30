@@ -43,6 +43,7 @@ RUNTIME_PROTOCOL_VERSION = 1
 _START_TIMEOUT_SECONDS = 15.0
 _CONNECT_TIMEOUT_SECONDS = 5.0
 _MAXIMUM_MESSAGE_BYTES = 16 * 1024 * 1024
+_MAXIMUM_TCP_PORT = 65_535
 
 
 @dataclass(frozen=True, slots=True)
@@ -385,9 +386,9 @@ async def local_runtime_status(workspace: Path) -> LocalRuntimeStatus:
             {"operation": "status"},
             timeout_seconds=_CONNECT_TIMEOUT_SECONDS,
         )
-    except BuildError, OSError, TimeoutError:
+        return _status_from_response(response)
+    except BuildError, OSError, TimeoutError, TypeError, ValueError:
         return LocalRuntimeStatus(running=False)
-    return _status_from_response(response)
 
 
 async def stop_local_runtime(workspace: Path) -> bool:
@@ -429,13 +430,15 @@ async def _wait_for_runtime(
     *,
     timeout_seconds: float = _START_TIMEOUT_SECONDS,
 ) -> LocalRuntimeStatus:
-    deadline = time.monotonic() + timeout_seconds
-    while time.monotonic() < deadline:
-        status = await local_runtime_status(workspace)
-        if status.running:
-            return status
-        await asyncio.sleep(0.05)
-    raise BuildError("Persistent local runtime did not become healthy")
+    try:
+        async with asyncio.timeout(timeout_seconds):
+            while True:
+                status = await local_runtime_status(workspace)
+                if status.running:
+                    return status
+                await asyncio.sleep(0.05)
+    except TimeoutError as error:
+        raise BuildError("Persistent local runtime did not become healthy") from error
 
 
 def _stale_start_lock(path: Path) -> bool:
@@ -443,11 +446,13 @@ def _stale_start_lock(path: Path) -> bool:
         pid = int(path.read_text(encoding="utf-8").strip())
     except OSError, ValueError:
         return True
+    if pid <= 0:
+        return True
     if pid == os.getpid():
         return False
     try:
         os.kill(pid, 0)
-    except ProcessLookupError:
+    except ProcessLookupError, OverflowError:
         return True
     except OSError, PermissionError:
         return False
@@ -466,15 +471,18 @@ def _read_endpoint(workspace: Path) -> dict[str, object] | None:
     path = _endpoint_path(workspace)
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
-    except OSError, json.JSONDecodeError:
+    except OSError, UnicodeDecodeError, json.JSONDecodeError:
         return None
+    if not isinstance(raw, dict):
+        return None
+    port = raw.get("port")
     if (
-        not isinstance(raw, dict)
-        or raw.get("$schema") != schema_uri("local-runtime-endpoint")
+        raw.get("$schema") != schema_uri("local-runtime-endpoint")
         or raw.get("protocol_version") != RUNTIME_PROTOCOL_VERSION
         or raw.get("workspace") != str(workspace)
         or not isinstance(raw.get("token"), str)
-        or not isinstance(raw.get("port"), int)
+        or type(port) is not int
+        or not 1 <= port <= _MAXIMUM_TCP_PORT
     ):
         return None
     return cast(dict[str, object], raw)
@@ -545,10 +553,15 @@ class _RuntimeServer:
         server = await asyncio.start_server(
             self.handle, "127.0.0.1", 0, limit=_MAXIMUM_MESSAGE_BYTES
         )
-        socket = server.sockets[0]
-        port = int(socket.getsockname()[1])
-        self.port = port
         path = _endpoint_path(self.workspace)
+        try:
+            self.port = int(server.sockets[0].getsockname()[1])
+            self._publish_endpoint(path)
+            await self._wait_until_idle()
+        finally:
+            await self._shutdown(server, path)
+
+    def _publish_endpoint(self, path: Path) -> None:
         atomic_write_json(
             path,
             {
@@ -556,28 +569,31 @@ class _RuntimeServer:
                 "protocol_version": RUNTIME_PROTOCOL_VERSION,
                 "workspace": str(self.workspace),
                 "pid": os.getpid(),
-                "port": port,
+                "port": self.port,
                 "token": self.token,
                 "idle_timeout_seconds": self.options.idle_timeout_seconds,
             },
         )
         path.chmod(0o600)
+
+    async def _wait_until_idle(self) -> None:
+        while not self.stop_event.is_set():
+            remaining = self.options.idle_timeout_seconds - (
+                time.monotonic() - self.last_activity
+            )
+            if self.operation_lock.locked():
+                remaining = self.options.idle_timeout_seconds
+            if remaining <= 0:
+                return
+            try:
+                await asyncio.wait_for(self.stop_event.wait(), timeout=remaining)
+            except TimeoutError:
+                continue
+
+    async def _shutdown(self, server: asyncio.Server, path: Path) -> None:
+        self.stop_event.set()
+        server.close()
         try:
-            while not self.stop_event.is_set():
-                remaining = self.options.idle_timeout_seconds - (
-                    time.monotonic() - self.last_activity
-                )
-                if self.operation_lock.locked():
-                    remaining = self.options.idle_timeout_seconds
-                if remaining <= 0:
-                    break
-                try:
-                    await asyncio.wait_for(self.stop_event.wait(), timeout=remaining)
-                except TimeoutError:
-                    continue
-        finally:
-            self.stop_event.set()
-            server.close()
             operations = tuple(self.operations)
             for operation in operations:
                 operation.cancel()
@@ -585,8 +601,11 @@ class _RuntimeServer:
             for service in self.tts_services.values():
                 if isinstance(service, IsolatedLocalSpeechService):
                     await service.aclose()
+        finally:
             await server.wait_closed()
-            path.unlink(missing_ok=True)
+            endpoint = _read_endpoint(self.workspace)
+            if endpoint is not None and endpoint.get("token") == self.token:
+                path.unlink(missing_ok=True)
 
     async def handle(
         self,
@@ -594,20 +613,9 @@ class _RuntimeServer:
         writer: asyncio.StreamWriter,
     ) -> None:
         try:
-            line = await reader.readline()
-            if not line or len(line) > _MAXIMUM_MESSAGE_BYTES:
-                raise ValidationError("Runtime request is empty or too large")
-            raw = json.loads(line)
-            if not isinstance(raw, dict):
-                raise ValidationError("Runtime request must be an object")
-            request = cast(dict[str, object], raw)
-            if request.get("protocol_version") != RUNTIME_PROTOCOL_VERSION:
-                raise ValidationError("Unsupported runtime protocol")
-            token = request.get("token")
-            if not isinstance(token, str) or not secrets.compare_digest(
-                token, self.token
-            ):
-                raise ValidationError("Runtime authentication failed")
+            request = await self._read_request(reader)
+            if request is None:
+                return
             self.last_activity = time.monotonic()
             operation = request.get("operation")
             if operation == "status":
@@ -627,14 +635,39 @@ class _RuntimeServer:
                         self.operations.discard(operation_task)
                     self.last_activity = time.monotonic()
             await self._write(writer, {"ok": True, **response})
+        except ConnectionError:
+            pass
         except Exception as error:  # noqa: BLE001 - protocol returns safe errors
-            await self._write(
-                writer,
-                {"ok": False, "error": f"{type(error).__name__}: runtime failed"},
-            )
+            with contextlib.suppress(OSError):
+                await self._write(
+                    writer,
+                    {"ok": False, "error": f"{type(error).__name__}: runtime failed"},
+                )
         finally:
             writer.close()
-            await writer.wait_closed()
+            with contextlib.suppress(OSError):
+                await writer.wait_closed()
+
+    async def _read_request(
+        self, reader: asyncio.StreamReader
+    ) -> dict[str, object] | None:
+        try:
+            async with asyncio.timeout(_CONNECT_TIMEOUT_SECONDS):
+                line = await reader.readline()
+        except TimeoutError:
+            return None
+        if not line or len(line) > _MAXIMUM_MESSAGE_BYTES:
+            raise ValidationError("Runtime request is empty or too large")
+        raw: object = json.loads(line)
+        if not isinstance(raw, dict):
+            raise ValidationError("Runtime request must be an object")
+        request = cast(dict[str, object], raw)
+        if request.get("protocol_version") != RUNTIME_PROTOCOL_VERSION:
+            raise ValidationError("Unsupported runtime protocol")
+        token = request.get("token")
+        if not isinstance(token, str) or not secrets.compare_digest(token, self.token):
+            raise ValidationError("Runtime authentication failed")
+        return request
 
     async def execute(self, request: dict[str, object]) -> dict[str, object]:
         self._enforce_memory_limit()
@@ -941,16 +974,17 @@ def _object_list(value: object) -> list[object]:
 
 def _status_from_response(response: dict[str, object]) -> LocalRuntimeStatus:
     return LocalRuntimeStatus(
-        running=bool(response.get("running")),
+        running=_optional_bool(response.get("running")) is True,
         pid=_optional_int(response.get("pid")),
         port=_optional_int(response.get("port")),
         idle_timeout_seconds=_optional_float(response.get("idle_timeout_seconds")),
         idle_seconds=_optional_float(response.get("idle_seconds")),
-        tts_model_loaded=bool(response.get("tts_model_loaded")),
-        whisper_models=int(cast(int, response.get("whisper_models", 0))),
-        conditioning_cache_entries=int(
-            cast(int, response.get("conditioning_cache_entries", 0))
-        ),
+        tts_model_loaded=_optional_bool(response.get("tts_model_loaded")) is True,
+        whisper_models=_optional_int(response.get("whisper_models")) or 0,
+        conditioning_cache_entries=_optional_int(
+            response.get("conditioning_cache_entries")
+        )
+        or 0,
         resident_memory_bytes=_optional_int(response.get("resident_memory_bytes")),
         maximum_memory_bytes=_optional_int(response.get("maximum_memory_bytes")),
     )
