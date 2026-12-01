@@ -2,6 +2,28 @@
 
 Release Please maintains this file from Conventional Commits.
 
+## [0.6.0](https://github.com/pbsladek/yakbox/compare/v0.5.0...v0.6.0) (2026-12-01)
+
+
+### Features
+
+* improve local audiobook performance and multi-character validation ([#49](https://github.com/pbsladek/yakbox/issues/49)) ([fbdef57](https://github.com/pbsladek/yakbox/commit/fbdef572187297699e7da759937167dc7939e85f))
+
+
+### Bug Fixes
+
+* preserve speaker routing, repair audio, and Whisper verification ([fbdef57](https://github.com/pbsladek/yakbox/commit/fbdef572187297699e7da759937167dc7939e85f))
+
+
+### Performance
+
+* reduce Metal memory use and speed up local chapter synthesis ([fbdef57](https://github.com/pbsladek/yakbox/commit/fbdef572187297699e7da759937167dc7939e85f))
+
+
+### Dependencies
+
+* refresh Python dependencies and release tooling ([fbdef57](https://github.com/pbsladek/yakbox/commit/fbdef572187297699e7da759937167dc7939e85f))
+
 ## [0.5.0](https://github.com/pbsladek/yakbox/compare/v0.4.2...v0.5.0) (2026-11-26)
 
 
