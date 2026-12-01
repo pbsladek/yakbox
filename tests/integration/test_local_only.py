@@ -18,6 +18,41 @@ from yakbox.speech import open_speech_backend
 RETIRED_BACKENDS = ("resemble", "cloud", "remote", "chatterbox-remote")
 
 
+@pytest.mark.parametrize(
+    "suffix,content,message",
+    [
+        (".yaml", "text: [unfinished\n", "Invalid YAML batch input"),
+        (".yaml", "- text: Valid\n- text: null\n", "Invalid batch record 2"),
+        (".txt", "\n", "no speech records"),
+    ],
+)
+def test_local_batch_reports_validation_failures_before_writing(
+    tmp_path: Path, suffix: str, content: str, message: str
+) -> None:
+    script = tmp_path / f"batch{suffix}"
+    script.write_text(content, encoding="utf-8")
+    destination = tmp_path / "output"
+    result = CliRunner().invoke(
+        main,
+        [
+            "--json",
+            "batch",
+            str(script),
+            "--backend",
+            "fake",
+            "--out-dir",
+            str(destination),
+        ],
+    )
+
+    assert result.exit_code == 1, result.output
+    payload = json.loads(result.output)
+    validate_contract("cli-output", payload)
+    assert payload["error"]["code"] == "validation_error"
+    assert message in payload["error"]["message"]
+    assert not destination.exists()
+
+
 @pytest.fixture
 def no_provider_clients(monkeypatch: pytest.MonkeyPatch) -> None:
     def reject_client(*_args: object, **_kwargs: object) -> None:

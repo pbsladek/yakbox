@@ -379,8 +379,10 @@ workspace, and will not overwrite an existing file unless `--force` is passed.
 
 Attribution assistance is advisory and never rewrites the manuscript. In
 `warn` mode, `validate` and `plan` report quoted paragraphs that still use the
-narrator, very short routed turns, and adjacent characters that share one
-voice. Use `off` to suppress the findings or `error` to make any finding fail
+narrator (including dialogue after an action beat and dialogue in guillemets),
+very short routed turns, and adjacent characters that share one voice after
+per-turn profile overrides. Route suggestions match written character names
+before pronunciation rules change their spoken form. Use `off` to suppress the findings or `error` to make any finding fail
 validation. A line such as “No.” often sounds abrupt when rendered alone;
 keeping it inside a fuller attributed turn usually gives the model enough
 context for a natural read.
@@ -457,20 +459,31 @@ conditioning_cache_size = 8
 # maximum_memory_bytes = 51539607552
 ```
 
+A normal build releases its synthesis worker after rendering the last chapter
+that needs speech. The final assembly, mastering, and manuscript verification
+can then use that memory. Final WAV and MP3 inspections share the target
+`media_concurrency` limit. Set it to 1 to inspect the files sequentially.
+
 With this opt-in policy, local speech and MLX Whisper requests use one
 authenticated loopback process scoped to the manifest directory. It lazily
-loads each model, keeps up to the configured number of voice-conditioning
+loads each model, forwards each chapter batch to its synthesis worker in order,
+keeps up to the configured number of voice-conditioning
 states, stops after the idle timeout, and can stop after a request if the
-resident-memory ceiling is exceeded.
+configured memory ceiling is exceeded. In `yakbox --json runtimes status`,
+`memory_usage_bytes` measures the current combined memory of the runtime and
+its synthesis worker. On macOS it uses physical footprint, which includes
+Metal allocations. On Linux it uses resident memory. The limit is checked at
+request boundaries. Short-lived synthesis workers also honor
+`conditioning_cache_size`.
 
 Each runtime request and response supports up to 16 MiB of UTF-8 JSON,
 including the terminating newline. Larger messages are rejected; the limit
 applies to the complete batch rather than to each speech chunk.
 
 ```console
-yakbox runtime start yakbox.toml
-yakbox runtime status yakbox.toml
-yakbox runtime stop yakbox.toml
+yakbox runtimes start yakbox.toml
+yakbox runtimes status yakbox.toml
+yakbox runtimes stop yakbox.toml
 ```
 
 The endpoint token is stored mode `0600` under `.yakbox/runtime/`; status output

@@ -13,6 +13,7 @@ import pytest
 import pytest_asyncio
 
 from yakbox.audio.crop import SpeechRegion
+from yakbox.contracts import schema_uri
 from yakbox.errors import BuildError, ValidationError
 from yakbox.local_runtime import (
     _MAXIMUM_MESSAGE_BYTES,
@@ -24,6 +25,7 @@ from yakbox.local_runtime import (
     _artifact_from_runtime,
     _RuntimeServer,
     _send_endpoint,
+    _stale_start_lock,
     _wait_for_runtime,
     ensure_local_runtime,
     local_runtime_status,
@@ -31,7 +33,7 @@ from yakbox.local_runtime import (
     stop_local_runtime,
 )
 from yakbox.speech.alignment import AlignmentResult, AlignmentToken
-from yakbox.speech.models import SpeechSynthesisRequest
+from yakbox.speech.models import AudioFormat, SpeechArtifact, SpeechSynthesisRequest
 from yakbox.speech.services import FakeSpeechService
 from yakbox.speech.workers import IsolatedLocalSpeechService
 
@@ -50,6 +52,28 @@ def test_runtime_starts_without_loading_models(tmp_path: Path) -> None:
     assert status["conditioning_cache_entries"] == 0
 
 
+@pytest.mark.asyncio
+async def test_runtime_rejects_mp3_before_contacting_the_server(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = PersistentLocalSpeechService(
+        tmp_path,
+        device="cpu",
+        options=LocalRuntimeOptions(),
+        request_timeout_seconds=5,
+    )
+    exchange = AsyncMock()
+    monkeypatch.setattr("yakbox.local_runtime.runtime_request", exchange)
+    destination = tmp_path / "not-created" / "speech.mp3"
+    with pytest.raises(ValidationError, match="writes WAV"):
+        await service.synthesize_to_file(
+            SpeechSynthesisRequest("Hi.", "narrator", output_format=AudioFormat.MP3),
+            destination,
+        )
+    exchange.assert_not_called()
+    assert not destination.parent.exists()
+
+
 def test_runtime_options_reject_unbounded_values() -> None:
     with pytest.raises(ValidationError, match="idle timeout"):
         LocalRuntimeOptions(idle_timeout_seconds=0)
@@ -61,6 +85,132 @@ def test_runtime_options_reject_unbounded_values() -> None:
 def test_runtime_idle_timeout_rejects_nonfinite_values(value: float) -> None:
     with pytest.raises(ValidationError, match="positive and finite"):
         LocalRuntimeOptions(idle_timeout_seconds=value)
+
+
+def _endpoint_fixture(workspace: Path, port: object) -> bytes:
+    return json.dumps(
+        {
+            "$schema": schema_uri("local-runtime-endpoint"),
+            "workspace": str(workspace),
+            "protocol_version": RUNTIME_PROTOCOL_VERSION,
+            "token": "local-test",
+            "port": port,
+        },
+    ).encode()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("port", [True, 0, -1, 65_536, None])
+async def test_bad_runtime_endpoint_port_is_ignored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, port: object
+) -> None:
+    path = tmp_path / ".yakbox/runtime/endpoint.json"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(_endpoint_fixture(tmp_path, port))
+    exchange = AsyncMock(return_value={"running": True})
+    monkeypatch.setattr("yakbox.local_runtime._send_endpoint", exchange)
+    assert not (await local_runtime_status(tmp_path)).running
+    exchange.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_non_utf8_runtime_endpoint_is_ignored(tmp_path: Path) -> None:
+    path = tmp_path / ".yakbox/runtime/endpoint.json"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"\xff")
+    assert not (await local_runtime_status(tmp_path)).running
+    assert not await stop_local_runtime(tmp_path)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "response", [{"running": "false"}, {"running": True, "whisper_models": []}]
+)
+async def test_invalid_runtime_health_reply_reports_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, response: dict[str, object]
+) -> None:
+    path = tmp_path / ".yakbox/runtime/endpoint.json"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(_endpoint_fixture(tmp_path, 12345))
+    monkeypatch.setattr(
+        "yakbox.local_runtime._send_endpoint", AsyncMock(return_value=response)
+    )
+    assert not (await local_runtime_status(tmp_path)).running
+
+
+@pytest.mark.parametrize("pid", [0, -1, 2**63])
+def test_runtime_start_lock_with_invalid_pid_is_stale(tmp_path: Path, pid: int) -> None:
+    lock = tmp_path / "starting.lock"
+    lock.write_text(str(pid))
+    assert _stale_start_lock(lock)
+
+
+@pytest.mark.asyncio
+async def test_runtime_startup_deadline_includes_the_inflight_health_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def stalled(_workspace: Path) -> LocalRuntimeStatus:
+        await asyncio.Future[None]()
+        raise AssertionError
+
+    monkeypatch.setattr("yakbox.local_runtime.local_runtime_status", stalled)
+    with pytest.raises(BuildError, match="did not become healthy"):
+        async with asyncio.timeout(0.5):
+            await _wait_for_runtime(tmp_path, timeout_seconds=0.01)
+
+
+@pytest.mark.asyncio
+async def test_runtime_closes_listener_if_endpoint_publication_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    socket = SimpleNamespace(getsockname=lambda: ("127.0.0.1", 12345))
+    listener = SimpleNamespace(sockets=[socket], close=Mock(), wait_closed=AsyncMock())
+    monkeypatch.setattr(asyncio, "start_server", AsyncMock(return_value=listener))
+    monkeypatch.setattr(
+        "yakbox.local_runtime.atomic_write_json", Mock(side_effect=OSError("disk full"))
+    )
+    server = _RuntimeServer(tmp_path, LocalRuntimeOptions())
+    with pytest.raises(OSError, match="disk full"):
+        await server.serve()
+    listener.close.assert_called_once()
+    listener.wait_closed.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_runtime_shutdown_keeps_another_servers_endpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / ".yakbox/runtime/endpoint.json"
+    first = _RuntimeServer(tmp_path, LocalRuntimeOptions())
+    second = _RuntimeServer(tmp_path, LocalRuntimeOptions())
+    second.port = 12346
+    socket = SimpleNamespace(getsockname=lambda: ("127.0.0.1", 12345))
+    listener = SimpleNamespace(sockets=[socket], close=Mock(), wait_closed=AsyncMock())
+    monkeypatch.setattr(asyncio, "start_server", AsyncMock(return_value=listener))
+
+    async def another_runtime_takes_over() -> None:
+        second._publish_endpoint(path)
+        first.stop_event.set()
+
+    monkeypatch.setattr(
+        first, "_wait_until_idle", another_runtime_takes_over, raising=False
+    )
+    async with asyncio.timeout(0.5):
+        await first.serve()
+    assert json.loads(path.read_bytes())["token"] == second.token
+
+
+@pytest.mark.asyncio
+async def test_runtime_disconnects_a_client_that_never_sends_a_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server = _RuntimeServer(tmp_path, LocalRuntimeOptions())
+    reader = asyncio.StreamReader()
+    writer = Mock(spec=asyncio.StreamWriter)
+    monkeypatch.setattr("yakbox.local_runtime._CONNECT_TIMEOUT_SECONDS", 0.01)
+    await asyncio.wait_for(server.handle(reader, writer), timeout=0.5)
+    writer.close.assert_called_once()
+    writer.wait_closed.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -138,7 +288,24 @@ def _sized_payload(payload: dict[str, object], frame_bytes: int) -> dict[str, ob
 async def test_runtime_synthesizes_132_chunks_above_default_stream_limit(
     running_runtime: _RuntimeServer,
 ) -> None:
-    running_runtime.tts_services["cpu"] = FakeSpeechService()
+    fake = FakeSpeechService()
+
+    async def render_batch(
+        items: tuple[tuple[SpeechSynthesisRequest, Path], ...], *, overwrite: bool
+    ) -> tuple[SpeechArtifact, ...]:
+        return tuple(
+            [
+                await fake.synthesize_to_file(request, path, overwrite=overwrite)
+                for request, path in items
+            ]
+        )
+
+    worker = Mock(
+        wraps=fake,
+        spec=["synthesize_to_file", "synthesize_many_to_files", "capabilities"],
+    )
+    worker.synthesize_many_to_files = AsyncMock(side_effect=render_batch)
+    running_runtime.tts_services["cpu"] = worker
     service = PersistentLocalSpeechService(
         running_runtime.workspace,
         device="cpu",
@@ -161,6 +328,9 @@ async def test_runtime_synthesizes_132_chunks_above_default_stream_limit(
         destination for _, destination in requests
     )
     assert all(artifact.path.is_file() for artifact in artifacts)
+    worker.synthesize_many_to_files.assert_awaited_once()
+    call = worker.synthesize_many_to_files.await_args
+    assert call is not None and len(call.args[0]) == len(requests)
 
 
 @pytest.mark.asyncio
@@ -234,7 +404,9 @@ async def test_runtime_status_and_stop_are_authenticated_and_idempotent(
     running_runtime: _RuntimeServer,
 ) -> None:
 
+    last_work = running_runtime.last_activity
     status = await local_runtime_status(running_runtime.workspace)
+    assert running_runtime.last_activity == last_work
     assert status.running
     assert status.port == running_runtime.port
     assert "token" not in status.to_dict()
@@ -353,7 +525,7 @@ async def test_runtime_enforces_memory_before_and_after_work(
     server = _RuntimeServer(tmp_path, LocalRuntimeOptions(maximum_memory_bytes=100))
     operation = AsyncMock(return_value={"items": []})
     monkeypatch.setattr(server, "_synthesize", operation)
-    monkeypatch.setattr("yakbox.local_runtime._resident_memory_bytes", lambda: 101)
+    monkeypatch.setattr("yakbox.local_runtime.process_memory_bytes", lambda _pid: 101)
     with pytest.raises(BuildError, match="memory limit"):
         await server.execute({"operation": "synthesize_many"})
     operation.assert_not_called()
@@ -361,7 +533,7 @@ async def test_runtime_enforces_memory_before_and_after_work(
     server.stop_event.clear()
     readings = iter([90, 101])
     monkeypatch.setattr(
-        "yakbox.local_runtime._resident_memory_bytes", lambda: next(readings)
+        "yakbox.local_runtime.process_memory_bytes", lambda _pid: next(readings)
     )
     assert await server.execute({"operation": "synthesize_many"}) == {"items": []}
     operation.assert_awaited_once()
@@ -407,8 +579,10 @@ result = {
     "output_format": "wav", "bytes_written": 3244, "sha256": "a" * 64,
     "sample_rate": 16000,
 }
-print(json.dumps({"protocol_version": 2, "event": "result", "item": result}),
-      flush=True)
+print(
+    json.dumps({"protocol_version": 2, "event": "result", "index": 0, "item": result}),
+    flush=True,
+)
 print(json.dumps({"protocol_version": 2, "event": "complete", "count": 1}), flush=True)
 sys.stdin.readline()
 """
@@ -541,3 +715,22 @@ def test_runtime_rejects_malformed_synthesis_results(value: object) -> None:
 
     with pytest.raises(BuildError, match="invalid"):
         _artifact_from_runtime(value)
+
+
+def test_memory_budget_and_status_include_the_live_synthesis_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server = _RuntimeServer(tmp_path, LocalRuntimeOptions(maximum_memory_bytes=100))
+    worker = Mock(spec=IsolatedLocalSpeechService)
+    worker.worker_pid = 1234
+    worker.conditioning_cache_entries = 0
+    server.tts_services["mps"] = worker
+    usage = {os.getpid(): 20, 1234: 90}
+    monkeypatch.setattr("yakbox.local_runtime.process_memory_bytes", usage.get)
+    assert server.status()["memory_usage_bytes"] == 110
+    assert server._memory_limit_exceeded()
+    usage[1234] = 30
+    assert server.status()["memory_usage_bytes"] == 50
+    assert not server._memory_limit_exceeded()
+    del usage[1234]
+    assert server.status()["memory_usage_bytes"] is None

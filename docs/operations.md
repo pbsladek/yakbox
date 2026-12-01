@@ -173,6 +173,10 @@ cancelled build releases its target lock and is resumed by the next ordinary
 `yakbox build`. Completed artifacts are reused only after their sidecar,
 planned path, identity, dependencies, fingerprint, size, and digest match.
 Sidecar paths must stay inside the target's managed output root.
+When a build needs a chunk again, an unreadable cache sidecar or a truncated
+cached WAV counts as a cache miss. Backend startup failures appear in run
+history and can be resumed. After a retry completes or reuses a previously
+failed stage, `yakbox build --failed` no longer selects it from the resumed run.
 
 Cancellation stops active FFmpeg/FFprobe processes and waits for background
 writers to finish before releasing the target lock. A filesystem copy already
@@ -213,15 +217,21 @@ request write, and response reads.
 Rejected analysis-worker handshakes and response frames discard the process,
 so the next request starts with a fresh handshake.
 
-Persistent-runtime idle shutdown counts time since the latest authenticated
-request or completed operation and keeps an active operation alive.
+Completed speech chunks share file storage with their synthesis-cache entry
+when the filesystem supports hard links. Normalization replaces its staging
+file, preserving the original cached audio.
+
+Persistent-runtime idle shutdown counts time since the latest completed
+speech operation, including failed operations. Status polling leaves the idle
+timer alone. The runtime stays alive while an operation is active.
 
 Persistent Chatterbox inference runs in a supervised child process. Status and
 stop requests remain responsive while it is busy. Shutdown cancels active
 synthesis, waits for its child process and writers, then removes the endpoint;
 queued requests cannot start new inference during shutdown. The memory limit
-includes the synthesis child's last reported peak RSS as well as the server's
-current RSS. This conservative accounting is checked between operations.
+uses the current memory of the server and its synthesis workers. On macOS,
+this includes the Metal allocations charged to each process. The runtime checks
+its limit between operations.
 
 Bounded Whisper inspection materializes only the requested PCM range plus one
 second of context on either side. Word, segment, signal, and clip coordinates

@@ -7,17 +7,21 @@ from pathlib import Path
 from types import TracebackType
 
 import pytest
+from jsonschema import Draft202012Validator
+from jsonschema import ValidationError as SchemaViolation
 
 from yakbox._files import atomic_write_bytes, sha256_file
 from yakbox.audiobook.artifacts import (
     ArtifactKind,
     ArtifactRecord,
     inventory_artifacts,
+    load_artifact_record,
     repair_artifact_metadata,
     verify_artifact,
     write_artifact_record,
 )
 from yakbox.errors import ArtifactError
+from yakbox.schemas import load_schema
 
 
 class _DiskFullStream:
@@ -129,6 +133,48 @@ def test_verify_artifact_checks_size_and_digest(tmp_path: Path) -> None:
     valid, error = verify_artifact(record)
     assert not valid
     assert error in {"size differs from manifest", "digest differs from manifest"}
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("id", 7),
+        ("size", "7"),
+        ("size", 7.5),
+        ("protected", "false"),
+        ("dependencies", "dependency"),
+        ("logical_voices", {"narrator": True}),
+        ("logical_voice", 1),
+        ("schema_version", True),
+    ],
+)
+def test_artifact_reader_rejects_wrong_field_types(
+    tmp_path: Path, field: str, value: object
+) -> None:
+    record = _record(tmp_path, "one.wav", artifact_id="one")
+    metadata = record.path.with_suffix(".wav.artifact.json")
+    document = json.loads(metadata.read_bytes())
+    document[field] = value
+    metadata.write_text(json.dumps(document))
+    with pytest.raises(SchemaViolation):
+        Draft202012Validator(load_schema("audiobook-artifact")).validate(document)
+    with pytest.raises(
+        ArtifactError, match=r"(?:Unsupported|Invalid) artifact manifest"
+    ):
+        load_artifact_record(metadata, root=tmp_path)
+
+
+def test_verifying_artifact_removed_during_hash_reports_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    record = _record(tmp_path, "one.wav", artifact_id="one")
+
+    def remove_before_hash(path: Path) -> str:
+        path.unlink()
+        return sha256_file(path)
+
+    monkeypatch.setattr("yakbox.audiobook.artifacts.sha256_file", remove_before_hash)
+    assert verify_artifact(record) == (False, "file is missing")
 
 
 def test_repair_metadata_explicitly_accepts_valid_current_json(

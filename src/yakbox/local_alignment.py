@@ -9,13 +9,15 @@ import json
 import math
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Protocol, cast
 
 from yakbox._files import sha256_file
-from yakbox.audio.crop import detect_speech_regions, wav_duration_seconds
+from yakbox.audio.crop import SpeechRegion, detect_speech_regions, wav_duration_seconds
 from yakbox.errors import BackendUnavailableError, BuildError
 from yakbox.local_alignment_audio import alignment_audio, rebase_alignment
 from yakbox.speech.alignment import (
@@ -30,6 +32,9 @@ from yakbox.whisper_models import require_model_path
 
 _AUTHORITY_CACHE_MAXIMUM_BYTES = 1_000_000
 _AUTHORITY_CACHE_ENTRIES = 8
+# MLX Whisper shares its model holder and sampling RNG across aligner instances.
+# A caller deadline can expire while a native decode is still running.
+_WHISPER_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mlx-whisper")
 
 
 class _MlxWhisper(Protocol):
@@ -82,7 +87,7 @@ class MlxWhisperAligner:
             identity,
             version,
             settings={
-                "audio_preparation": "bounded-pcm-window-v2",
+                "audio_preparation": "bounded-pcm-window-v3",
                 "condition_on_previous_text": False,
                 "word_timestamps": True,
                 "authority_temperature": [0.0, 0.2, 0.4],
@@ -115,21 +120,7 @@ class MlxWhisperAligner:
         language: str,
     ) -> AlignmentResult:
         """Transcribe without bias, then optionally refine already-matching timing."""
-        try:
-            return await asyncio.wait_for(
-                asyncio.to_thread(
-                    self._align_sync,
-                    audio,
-                    expected_text,
-                    language,
-                    None,
-                ),
-                timeout=self.timeout_seconds,
-            )
-        except TimeoutError as error:
-            raise BuildError(
-                f"MLX Whisper exceeded the {self.timeout_seconds:g}s alignment timeout"
-            ) from error
+        return await self._submit(audio, expected_text, language, None)
 
     async def align_window(
         self,
@@ -146,21 +137,32 @@ class MlxWhisperAligner:
             not math.isfinite(start_seconds)
             or not math.isfinite(end_seconds)
             or start_seconds < 0
-            or end_seconds <= start_seconds
+            or min(duration, end_seconds) <= start_seconds
             or end_seconds > duration + 0.001
         ):
             raise BuildError("Whisper inspection window falls outside the audio")
+        return await self._submit(
+            audio, expected_text, language, (start_seconds, min(duration, end_seconds))
+        )
+
+    async def _submit(
+        self,
+        audio: Path,
+        expected_text: str,
+        language: str,
+        window: tuple[float, float] | None,
+    ) -> AlignmentResult:
+        work = asyncio.get_running_loop().run_in_executor(
+            _WHISPER_EXECUTOR,
+            copy_context().run,
+            self._align_sync,
+            audio,
+            expected_text,
+            language,
+            window,
+        )
         try:
-            return await asyncio.wait_for(
-                asyncio.to_thread(
-                    self._align_sync,
-                    audio,
-                    expected_text,
-                    language,
-                    (start_seconds, min(duration, end_seconds)),
-                ),
-                timeout=self.timeout_seconds,
-            )
+            return await asyncio.wait_for(work, timeout=self.timeout_seconds)
         except TimeoutError as error:
             raise BuildError(
                 f"MLX Whisper exceeded the {self.timeout_seconds:g}s alignment timeout"
@@ -298,7 +300,9 @@ class MlxWhisperAligner:
         speech_regions = detect_speech_regions(audio)
         if clip is not None:
             speech_regions = tuple(
-                region
+                SpeechRegion(
+                    max(region.start_seconds, clip[0]), min(region.end_seconds, clip[1])
+                )
                 for region in speech_regions
                 if region.end_seconds > clip[0] and region.start_seconds < clip[1]
             )

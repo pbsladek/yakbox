@@ -6,7 +6,6 @@ audiobook builds. Whisper supplies local transcription, alignment, and speech QA
 
 - [Architecture and phased build-system plan](AUDIOBOOK_BUILD_SYSTEM_PLAN.md)
 - [Code quality standard](code-quality.md)
-- [Code quality review](code-quality-review.md)
 - [Licensing and third-party material](licensing.md)
 - [Installing and releasing yakbox](installing-and-releasing.md)
 - [Live backend canaries](live-canaries.md)

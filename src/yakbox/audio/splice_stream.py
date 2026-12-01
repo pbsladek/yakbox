@@ -48,7 +48,7 @@ class SpliceStream:
         last: int,
         *,
         overlap_frames: int | None = None,
-    ) -> None:
+    ) -> int:
         """Copy one unchanged source region without decoding the entire chapter."""
 
         def blocks() -> Iterable[Sequence[int]]:
@@ -62,15 +62,15 @@ class SpliceStream:
                 yield decode_pcm(data, self.width)
                 remaining -= count
 
-        self._append(blocks(), overlap_frames=overlap_frames)
+        return self._append(blocks(), overlap_frames=overlap_frames)
 
-    def append_samples(self, samples: tuple[int, ...]) -> None:
+    def append_samples(self, samples: tuple[int, ...]) -> int:
         """Append one prepared replacement with the same adaptive overlap rule."""
-        self._append((samples,))
+        return self._append((samples,))
 
     def _append(
         self, blocks: Iterable[Sequence[int]], *, overlap_frames: int | None = None
-    ) -> None:
+    ) -> int:
         iterator = iter(blocks)
         first = next(iterator, ())
         # Empty source intervals still participate in the legacy join sequence.
@@ -86,6 +86,7 @@ class SpliceStream:
         self._write(first[len(head) :])
         for block in iterator:
             self._write(block)
+        return count
 
     def _write(self, samples: Sequence[int]) -> None:
         buffer = self.tail + array("i", samples)

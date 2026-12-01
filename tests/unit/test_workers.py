@@ -5,12 +5,13 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
+from unittest.mock import AsyncMock
 
 import pytest
 
 from yakbox.errors import BuildError, ValidationError
 from yakbox.speech.accelerator import AcceleratorLease
-from yakbox.speech.models import SpeechSynthesisRequest
+from yakbox.speech.models import AudioFormat, SpeechSynthesisRequest
 from yakbox.speech.workers import (
     WORKER_PROTOCOL_VERSION,
     IsolatedLocalSpeechService,
@@ -18,6 +19,27 @@ from yakbox.speech.workers import (
     _read_request,
     _remove_stale_part_files,
 )
+
+
+@pytest.mark.asyncio
+async def test_worker_rejects_mp3_before_starting_an_entire_batch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = IsolatedLocalSpeechService()
+    destination = tmp_path / "not-created"
+    start = AsyncMock()
+    monkeypatch.setattr(service, "_ensure_worker", start)
+    requests = (
+        (SpeechSynthesisRequest("Hi.", "narrator"), destination / "first.wav"),
+        (
+            SpeechSynthesisRequest("Hi.", "narrator", output_format=AudioFormat.MP3),
+            destination / "second.mp3",
+        ),
+    )
+    with pytest.raises(ValidationError, match="writes WAV"):
+        await service.synthesize_many_to_files(requests)
+    start.assert_not_called()
+    assert not destination.exists()
 
 
 class _SilentProcess:
@@ -54,7 +76,7 @@ class _TerminatedProcess:
     def __init__(self) -> None:
         self.stdin = _Writer(self)
         self.stdout = _Reader(eof=True)
-        self.stderr = _Reader(b"worker was terminated", eof=True)
+        self.stderr = _Reader(b"private manuscript excerpt", eof=True)
 
     async def wait(self) -> int:
         return self.returncode or 0
@@ -71,12 +93,18 @@ class _Reader:
         self.content = content
         self.eof = eof
         self.released = asyncio.Event()
+        self.reading = asyncio.Event()
+        self.finished = asyncio.Event()
 
     async def readline(self) -> bytes:
         if self.eof:
             return b""
-        await self.released.wait()
-        return self.content
+        self.reading.set()
+        try:
+            await self.released.wait()
+            return self.content
+        finally:
+            self.finished.set()
 
     async def read(self, _size: int = -1) -> bytes:
         content, self.content = self.content, b""
@@ -257,12 +285,15 @@ def test_worker_cleanup_removes_old_and_format_preserving_parts(
     tmp_path: Path,
 ) -> None:
     destination = tmp_path / "speech.wav"
-    old = tmp_path / ".speech.wav.old.part"
-    current = tmp_path / ".speech.wav.new.part.wav"
+    old = tmp_path / ".speech.wav.123.old.part"
+    current = tmp_path / ".speech.wav.123.new.part.wav"
+    other_writer = tmp_path / ".speech.wav.456.live.part.wav"
+    other_writer.write_bytes(b"live")
     old.write_bytes(b"partial")
     current.write_bytes(b"partial")
 
-    _remove_stale_part_files(destination)
+    _remove_stale_part_files(destination, 123)
+    assert other_writer.read_bytes() == b"live"
 
     assert not old.exists()
     assert not current.exists()
@@ -282,7 +313,8 @@ async def test_cancelled_worker_request_cleans_child_partial_files(
         )
     )
     await process.stdin.written.wait()
-    partial = tmp_path / ".speech.wav.child.part.wav"
+    await process.stdout.reading.wait()
+    partial = tmp_path / f".speech.wav.{process.pid}.child.part.wav"
     partial.write_bytes(b"partial")
 
     task.cancel()
@@ -290,6 +322,123 @@ async def test_cancelled_worker_request_cleans_child_partial_files(
         await task
 
     assert not partial.exists()
+    assert process.terminated
+    assert process.stdout.finished.is_set()
+
+
+@pytest.mark.asyncio
+async def test_queued_worker_request_leaves_active_part_until_it_gets_the_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = IsolatedLocalSpeechService()
+    partial = tmp_path / ".speech.wav.active.part.wav"
+    partial.write_bytes(b"active")
+    queued = asyncio.Event()
+    real_run = service._run_worker
+
+    async def notify(request: LocalWorkerRequest) -> tuple[dict[str, object], ...]:
+        queued.set()
+        return await real_run(request)
+
+    monkeypatch.setattr(service, "_run_worker", notify)
+    async with service._request_lock:
+        task = asyncio.create_task(
+            service.synthesize_to_file(
+                SpeechSynthesisRequest(text="Hi.", voice="narrator"),
+                tmp_path / "speech.wav",
+            )
+        )
+        await queued.wait()
+        assert partial.read_bytes() == b"active"
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+
+def test_worker_part_cleanup_treats_destination_metacharacters_literally(
+    tmp_path: Path,
+) -> None:
+    owned = tmp_path / ".audio[1].wav.123.old.part.wav"
+    unrelated = tmp_path / ".audio1.wav.123.old.part.wav"
+    for partial in (owned, unrelated):
+        partial.write_bytes(b"partial")
+
+    _remove_stale_part_files(tmp_path / "audio[1].wav", 123)
+
+    assert not owned.exists()
+    assert unrelated.exists()
+
+
+@pytest.mark.parametrize(
+    "timeout,heartbeat", [(float("nan"), 1.0), (1.0, float("inf"))]
+)
+def test_worker_rejects_nonfinite_time_budgets(
+    timeout: float, heartbeat: float
+) -> None:
+    with pytest.raises(ValidationError, match="finite and positive"):
+        IsolatedLocalSpeechService(timeout_seconds=timeout, heartbeat_seconds=heartbeat)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "frames",
+    [
+        [{"event": "result", "index": 1, "item": {}}],
+        [{"event": "result", "index": 0, "item": {}}] * 2,
+        [{"event": "started", "index": 0}] * 2,
+        [
+            {"event": "result", "index": 0, "item": {}},
+            {"event": "complete", "count": 2},
+        ],
+        [{"event": "complete", "count": 1, "protocol_version": 0}],
+    ],
+)
+async def test_desynchronized_protocol_discards_worker(
+    tmp_path: Path, frames: list[dict[str, object]]
+) -> None:
+    service = IsolatedLocalSpeechService()
+    process = _SilentProcess()
+    process.stdout = cast(
+        _Reader,
+        _SequenceReader(
+            [{"protocol_version": WORKER_PROTOCOL_VERSION, **frame} for frame in frames]
+        ),
+    )
+    service._process = cast(asyncio.subprocess.Process, process)
+    service.resident_memory_bytes = 1024
+    request = SpeechSynthesisRequest(text="Hi.", voice="narrator")
+    with pytest.raises(BuildError, match="protocol response"):
+        await service.synthesize_to_file(request, tmp_path / "out.wav")
+
+    assert process.terminated
+    assert service._process is None
+    assert service.resident_memory_bytes is None
+
+
+@pytest.mark.asyncio
+async def test_cancelling_shutdown_still_reaps_worker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    process = _SilentProcess()
+    blocked = asyncio.Event()
+
+    async def drain() -> None:
+        blocked.set()
+        await asyncio.Future[None]()
+
+    monkeypatch.setattr(process.stdin, "write", lambda _data: None)
+    monkeypatch.setattr(process.stdin, "drain", drain)
+    service = IsolatedLocalSpeechService()
+    service._process = cast(asyncio.subprocess.Process, process)
+    service.resident_memory_bytes = 1024
+
+    task = asyncio.create_task(service.aclose())
+    await blocked.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert process.terminated
+    assert service.resident_memory_bytes is None
 
 
 @pytest.mark.asyncio
@@ -297,16 +446,21 @@ async def test_terminated_worker_is_reported_and_protocol_files_are_cleaned(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    async def create_process(*_args: object, **_kwargs: object) -> _TerminatedProcess:
+    async def create_process(*_args: object, **kwargs: object) -> _TerminatedProcess:
+        assert kwargs["stderr"] == asyncio.subprocess.DEVNULL
         return _TerminatedProcess()
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", create_process)
-    service = IsolatedLocalSpeechService(timeout_seconds=30)
+    service = IsolatedLocalSpeechService(
+        timeout_seconds=30, log_path=tmp_path / "worker.log"
+    )
 
-    with pytest.raises(BuildError, match="worker was terminated"):
+    with pytest.raises(BuildError, match="worker stopped unexpectedly") as failure:
         await service.synthesize_to_file(
             SpeechSynthesisRequest(text="Hi.", voice="narrator"),
             tmp_path / "never.wav",
         )
 
+    assert "private manuscript excerpt" not in str(failure.value)
+    assert "private manuscript excerpt" not in (tmp_path / "worker.log").read_text()
     assert not (tmp_path / "never.wav").exists()

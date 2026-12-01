@@ -24,6 +24,15 @@ to CUDA, MPS, or CPU before the upstream model is loaded. Long direct inputs,
 previews, and audiobook chapters use the same semantic 500-character maximum.
 Reference-voice conditionals are prepared once per reference and exaggeration
 setting instead of being recomputed for each chunk.
+If a long chunk reaches the model's output limit, Yakbox retries it once in
+shorter semantic parts. It publishes the joined output only if every part
+finishes within the limit.
+
+Chatterbox synthesis and voice conversion write PCM16 WAV directly. Direct
+and worker-backed synthesis reject MP3 requests. Audiobook builds create
+delivery MP3s during the separate FFmpeg encoding stage. A voice-conversion
+request without a reference uses the model's default voice, even after an
+earlier request used a custom reference.
 
 ```console
 yakbox tts "A short test." \
@@ -35,6 +44,16 @@ yakbox batch lines.csv \
 yakbox verify short.wav
 yakbox models
 ```
+
+On Apple Silicon, original and PyTorch Turbo Chatterbox use the MPS backend
+when selected with `device = "mps"` or resolved by `auto`. During decoding,
+Yakbox grows each layer's attention cache in blocks of 64 tokens and passes
+only the populated portion to the decoder. It also periodically releases
+unused Metal buffers. Each reference voice is
+encoded in inference mode and can be reused across character turns. Original
+Chatterbox reuses the speaker encoding when only exaggeration changes. PyTorch
+Turbo keeps loudness-normalized reference audio in float32 on Metal. In
+original Chatterbox, `cfg_weight = 0` disables classifier-free guidance.
 
 Keep auditions short. Profile controls include `device`, `cfg_weight`,
 `exaggeration`, `seed`, worker timeout, and one-process resource declarations.
@@ -108,8 +127,14 @@ artifact models, and errors. Direct commands are useful
 for testing and automation, but the audiobook lifecycle is the primary
 interface for chapter-scale work.
 
-`yakbox batch` runs local synthesis sequentially. Use audiobook builds for
-chunk caching, durable journals, and resumable chapter-scale work.
+`yakbox batch` runs local synthesis sequentially. It validates every input
+record before writing audio. CSV requires a unique `text` header, and YAML
+requires text values to be strings. Quote YAML text that resembles a number,
+boolean, or date. Empty batches and structured records with blank text fail
+before synthesis. Plain-text batches skip blank lines.
+
+Use audiobook builds for chunk caching, durable journals, and resumable
+chapter-scale work.
 
 ## Audition matrices
 

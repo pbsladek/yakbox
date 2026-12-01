@@ -51,17 +51,31 @@ def test_release_version_and_platform_support_are_consistent() -> None:
 
 
 def test_latest_uv_is_supported_and_all_workflows_use_it() -> None:
-    project = tomllib.loads((ROOT / "pyproject.toml").read_text())
-    versions = SpecifierSet(project["tool"]["uv"]["required-version"])
-    assert "0.13.0" in versions
-    assert "0.14.0" in versions
-    assert "0.12.0" not in versions
+    projects = (
+        ROOT / "pyproject.toml",
+        *ROOT.glob("src/yakbox/runtimes/*/pyproject.toml"),
+    )
+    for path in projects:
+        project = tomllib.loads(path.read_text())
+        versions = SpecifierSet(project["tool"]["uv"]["required-version"])
+        assert "0.13.10" in versions
+        assert "0.14.0" in versions
+        assert "0.13.9" not in versions
+    composite = _mapping(
+        yaml.safe_load((ROOT / ".github/actions/release-assets/action.yml").read_text())
+    )
+    steps = list(cast(list[dict[str, object]], _mapping(composite["runs"])["steps"]))
     for path in (ROOT / ".github" / "workflows").glob("*.yml"):
         workflow = _workflow(path.name)
         for job in _mapping(workflow["jobs"]).values():
-            for step in cast(list[dict[str, object]], _mapping(job)["steps"]):
-                if str(step.get("uses", "")).startswith("astral-sh/setup-uv@"):
-                    assert _mapping(step["with"])["version"] == "latest"
+            steps.extend(cast(list[dict[str, object]], _mapping(job)["steps"]))
+    setup_steps = [
+        step
+        for step in steps
+        if str(step.get("uses", "")).startswith("astral-sh/setup-uv@")
+    ]
+    assert len({step["uses"] for step in setup_steps}) == 1
+    assert all(_mapping(step["with"])["version"] == "latest" for step in setup_steps)
 
 
 def test_ci_checks_prs_main_and_merge_queue_with_one_required_gate() -> None:

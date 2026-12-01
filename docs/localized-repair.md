@@ -50,7 +50,11 @@ source text, chunk ID, and profile still match the session. It then rebuilds
 the affected chapter. Unchanged speech comes from the synthesis cache; only the
 approved replacement changes. Mastering, manuscript verification, MP3 encoding,
 and final inspection still run over the chapter because loudness and encoded
-audio are chapter-level outputs.
+audio are chapter-level outputs. A replacement WAV must contain complete PCM
+frames. When a replacement covers the entire source, Yakbox preserves its level
+and spectrum, subject to the usual peak limit. Batch repairs read one
+replacement at a time. Their splice measurements count the frames actually
+overlapped at each join.
 
 For several problems in one chapter, use a transactional batch. Staging never
 changes approved repair state. Finalization revalidates every source and audio

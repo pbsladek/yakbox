@@ -7,8 +7,15 @@ import wave
 from pathlib import Path
 from typing import cast
 
-from tests.live.test_local_chatterbox_e2e import _splice_step_dbfs
+import pytest
+from tests.live.test_local_chatterbox_e2e import (
+    _chunk_timeline,
+    _duration_within_qa_bounds,
+    _has_required_silence_boundaries,
+    _splice_step_dbfs,
+)
 
+from yakbox.audiobook.build import build_audiobook
 from yakbox.audiobook.manifest import load_manifest
 from yakbox.audiobook.planner import plan_audiobook
 from yakbox.audiobook.sources import apply_pronunciations, normalize_sources
@@ -110,3 +117,48 @@ def test_splice_step_metric_distinguishes_smooth_and_abrupt_edges(
 
     assert abrupt == -30.31
     assert smooth == -120.0
+
+
+@pytest.mark.asyncio
+async def test_narration_timeline_uses_assembled_frames_without_the_synthesis_cache(
+    book_workspace: Path,
+) -> None:
+    manifest = load_manifest(book_workspace / "yakbox.toml")
+    await build_audiobook(manifest, through_stage="synthesize")
+    shutil.rmtree(book_workspace / ".yakbox" / "cache" / "synthesis")
+
+    chunks, assembly = _chunk_timeline(book_workspace)
+
+    assert chunks[0]["start_frame"] == 0
+    end_frame = chunks[-1]["end_frame"]
+    assert isinstance(end_frame, int) and end_frame > 0
+    assert assembly["duration_delta_ms"] == 0.0
+    assert all(chunk["cache_sha256"] is None for chunk in chunks)
+    assert all(isinstance(chunk["audio_sha256"], str) for chunk in chunks)
+
+
+def test_narration_qa_applies_audition_duration_cap_only_to_auditions() -> None:
+    bounds: dict[str, object] = {
+        "minimum_clip_seconds": 1.0,
+        "maximum_clip_seconds": 120.0,
+    }
+    assert _duration_within_qa_bounds(
+        {"kind": "raw", "duration_seconds": 146.36}, bounds
+    )
+    assert not _duration_within_qa_bounds(
+        {"kind": "audition", "duration_seconds": 146.36}, bounds
+    )
+    assert not _duration_within_qa_bounds(
+        {"kind": "raw", "duration_seconds": 0.5}, bounds
+    )
+
+
+def test_narration_qa_accepts_extra_clause_pauses_and_requires_configured_pauses() -> (
+    None
+):
+    required = ["sentence", "paragraph", "explicit_pause"]
+    windows: list[dict[str, object]] = [
+        {"boundary": name} for name in ("clause", *required)
+    ]
+    assert _has_required_silence_boundaries(windows, required)
+    assert not _has_required_silence_boundaries(windows[:-1], required)

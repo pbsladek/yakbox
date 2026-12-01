@@ -94,7 +94,7 @@ yakbox = "yakbox.cli:main"
 yakbox-release-preflight = "yakbox.release_preflight:main"
 
 [tool.uv]
-required-version = ">=0.13.0"
+required-version = ">=0.13.10"
 default-groups = ["dev"]
 override-dependencies = [
     # chatterbox-tts 0.1.7 pins vulnerable releases. Keep these overrides

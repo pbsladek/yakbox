@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import importlib
+import struct
 import sys
 import wave
+from collections.abc import Generator
+from contextlib import contextmanager, nullcontext
 from importlib import util as importlib_util
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -19,7 +22,9 @@ from yakbox.speech import (
     ChatterboxSynthesisOptions,
     SpeechSynthesisRequest,
     SpeechTransformationRequest,
+    open_speech_backend,
 )
+from yakbox.speech.workers import IsolatedLocalSpeechService
 
 
 class _Model:
@@ -30,10 +35,16 @@ class _Model:
         self.prepare_calls: list[tuple[str, float]] = []
         self.conds: object = object()
         self.conditioning_calls: list[object] = []
+        self.ref_dict: object = object()
+        self.conversion_references: list[object] = []
 
     def generate(self, *args: object, **kwargs: object) -> object:
         self.calls.append((args, kwargs))
         self.conditioning_calls.append(self.conds)
+        if "audio" in kwargs:
+            if "target_voice_path" in kwargs:
+                self.ref_dict = kwargs["target_voice_path"]
+            self.conversion_references.append(self.ref_dict)
         return object()
 
     def prepare_conditionals(self, path: str, *, exaggeration: float) -> None:
@@ -74,6 +85,7 @@ class _AudioWriter:
 
 
 class _Torch:
+    inference_mode = nullcontext
     seeds: ClassVar[list[int]] = []
     cuda = SimpleNamespace(is_available=lambda: False)
     backends = SimpleNamespace(mps=SimpleNamespace(is_available=lambda: False))
@@ -105,8 +117,6 @@ def mocked_chatterbox(monkeypatch: pytest.MonkeyPatch) -> None:
     original = importlib.import_module
 
     def load(name: str, package: str | None = None) -> object:
-        if name == "torchaudio":
-            return _AudioWriter
         if name == "chatterbox.tts":
             return SimpleNamespace(ChatterboxTTS=_Factory)
         if name == "chatterbox.tts_turbo":
@@ -118,6 +128,7 @@ def mocked_chatterbox(monkeypatch: pytest.MonkeyPatch) -> None:
         return original(name, package)
 
     monkeypatch.setattr(importlib, "import_module", load)
+    monkeypatch.setattr("yakbox.local.TorchAudioWriter", _AudioWriter)
 
 
 @pytest.mark.asyncio
@@ -185,6 +196,28 @@ async def test_short_local_voice_conversion_uses_reference(
 
 
 @pytest.mark.asyncio
+async def test_local_voice_conversion_restores_the_default_reference(
+    tmp_path: Path, mocked_chatterbox: None
+) -> None:
+    _ = mocked_chatterbox
+    audio = tmp_path / "input.wav"
+    audio.touch()
+    custom = tmp_path / "reference.wav"
+    custom.touch()
+    service = LocalChatterboxService(device="cpu")
+    default = _Factory.model.ref_dict
+
+    for index, prompt in enumerate((None, custom, None)):
+        await service.transform_to_file(
+            SpeechTransformationRequest(audio, "narrator", reference_audio=prompt),
+            tmp_path / f"converted-{index}.wav",
+        )
+
+    assert _Factory.model.conversion_references == [default, str(custom), default]
+    assert _Factory.loads == 1
+
+
+@pytest.mark.asyncio
 async def test_short_local_tts_applies_typed_chatterbox_controls(
     tmp_path: Path,
     mocked_chatterbox: None,
@@ -242,6 +275,24 @@ async def test_local_writer_failure_leaves_no_partial_destination(
 
 
 @pytest.mark.asyncio
+async def test_local_output_collision_prevents_loading_or_running_the_model(
+    tmp_path: Path, mocked_chatterbox: None
+) -> None:
+    _ = mocked_chatterbox
+    destination = tmp_path / "existing.wav"
+    destination.write_bytes(b"previous take")
+    service = LocalChatterboxService(device="cpu")
+    with pytest.raises(ArtifactError, match="already exists"):
+        await service.synthesize_to_file(
+            SpeechSynthesisRequest("Hi.", "narrator"), destination
+        )
+    assert not service.model_loaded
+    assert _Factory.loads == 0
+    assert _Factory.model.calls == []
+    assert destination.read_bytes() == b"previous take"
+
+
+@pytest.mark.asyncio
 async def test_generation_limit_output_is_rejected_before_commit(
     tmp_path: Path, mocked_chatterbox: None
 ) -> None:
@@ -260,6 +311,45 @@ async def test_generation_limit_output_is_rejected_before_commit(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("recover", [True, False])
+async def test_long_generation_limit_retries_semantic_parts_only_once(
+    tmp_path: Path,
+    mocked_chatterbox: None,
+    monkeypatch: pytest.MonkeyPatch,
+    recover: bool,
+) -> None:
+    _ = mocked_chatterbox
+    text = (
+        "The clouds gathered above the coast before the rain started. "
+        "The boats passed the lighthouse as the last light faded from the harbor."
+    )
+    destination = tmp_path / "speech.wav"
+    service = LocalChatterboxService(device="cpu")
+    save = _AudioWriter.save
+
+    def emit(path: str, waveform: object, rate: int) -> None:
+        first_attempt = len(_Factory.model.calls) == 1
+        _AudioWriter.frames = 24_000 * 38 if first_attempt or not recover else 2_400
+        save(path, waveform, rate)
+
+    monkeypatch.setattr(_AudioWriter, "save", staticmethod(emit))
+    request = SpeechSynthesisRequest(text, "narrator")
+    if not recover:
+        with pytest.raises(ArtifactError, match="generation limit"):
+            await service.synthesize_to_file(request, destination)
+        assert len(_Factory.model.calls) == 2
+        assert not destination.exists()
+        return
+
+    artifact = await service.synthesize_to_file(request, destination)
+    rendered = [str(args[0]) for args, _ in _Factory.model.calls]
+    assert rendered[0] == text
+    assert " ".join(rendered[1:]) == text
+    assert all(len(part) <= len(text) // 2 for part in rendered[1:])
+    assert artifact.path == destination and artifact.duration_seconds
+
+
+@pytest.mark.asyncio
 async def test_reference_conditioning_is_prepared_once_per_voice(
     tmp_path: Path, mocked_chatterbox: None
 ) -> None:
@@ -267,18 +357,25 @@ async def test_reference_conditioning_is_prepared_once_per_voice(
     reference = tmp_path / "reference.wav"
     reference.write_bytes(b"reference")
     service = LocalChatterboxService(device="cpu")
-    for index in range(2):
+    for index, emotion in enumerate((0.5, 0.7, 0.5)):
         await service.synthesize_to_file(
             SpeechSynthesisRequest(
                 text=f"Line {index}.",
                 voice="narrator",
                 reference_audio=reference,
+                chatterbox=ChatterboxSynthesisOptions(exaggeration=emotion),
             ),
             tmp_path / f"line-{index}.wav",
         )
 
     assert _Factory.loads == 1
     assert _Factory.model.prepare_calls == [(str(reference), 0.5)]
+    assert [kwargs["exaggeration"] for _, kwargs in _Factory.model.calls] == [
+        0.5,
+        0.7,
+        0.5,
+    ]
+    assert service.conditioning_cache_entries == 1
 
 
 @pytest.mark.asyncio
@@ -447,3 +544,81 @@ async def test_mlx_turbo_uses_local_loader_native_seed_and_audio_writer(
     assert artifact.path.is_file()
     assert calls == [root, ("A line.", {"split_pattern": None, "stream": False})]
     assert _Torch.seeds == [42]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("isolated", [False, True])
+async def test_transient_backends_honor_requested_cast_cache_size(
+    isolated: bool,
+) -> None:
+    async with open_speech_backend(
+        "chatterbox-local", isolated_local=isolated, local_conditioning_cache_size=2
+    ) as service:
+        assert isinstance(service, (IsolatedLocalSpeechService, LocalChatterboxService))
+        assert service.conditioning_cache_size == 2
+
+
+@pytest.mark.asyncio
+async def test_original_zero_guidance_preserves_a_zero_float32_weight(
+    tmp_path: Path, mocked_chatterbox: None
+) -> None:
+    _ = mocked_chatterbox
+    service = LocalChatterboxService()
+    await service.synthesize_to_file(
+        SpeechSynthesisRequest(
+            text="A calm morning.",
+            voice="reader",
+            chatterbox=ChatterboxSynthesisOptions(cfg_weight=0),
+        ),
+        tmp_path / "zero-guidance.wav",
+    )
+    weight = _Factory.model.calls[0][1]["cfg_weight"]
+    assert isinstance(weight, float) and weight > 0
+    assert struct.pack("f", weight) == struct.pack("f", 0.0)
+
+
+@pytest.mark.asyncio
+async def test_reference_encoder_runs_in_inference_mode_before_caching(
+    tmp_path: Path, mocked_chatterbox: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _ = mocked_chatterbox
+    called_in_context = []
+    active = False
+
+    @contextmanager
+    def inference_mode() -> Generator[None]:
+        nonlocal active
+        active = True
+        try:
+            yield
+        finally:
+            active = False
+
+    def prepare(path: str, *, exaggeration: float) -> None:
+        called_in_context.append(active)
+        _Factory.model.conds = (path, exaggeration)
+
+    monkeypatch.setattr(_Torch, "inference_mode", inference_mode)
+    monkeypatch.setattr(_Factory.model, "prepare_conditionals", prepare)
+    reference = tmp_path / "reference.wav"
+    reference.write_bytes(b"voice")
+    service = LocalChatterboxService()
+    for name in ("first", "second"):
+        await service.synthesize_to_file(
+            SpeechSynthesisRequest(
+                text="Come in.", voice="reader", reference_audio=reference
+            ),
+            tmp_path / f"{name}.wav",
+        )
+
+    def generate(**_kwargs: object) -> object:
+        called_in_context.append(active)
+        return object()
+
+    monkeypatch.setattr(_Factory.model, "generate", generate)
+    await service.transform_to_file(
+        SpeechTransformationRequest(reference, "reader", reference_audio=reference),
+        tmp_path / "converted.wav",
+    )
+    assert called_in_context == [True, True]
+    assert not active

@@ -3,7 +3,7 @@ from pathlib import Path
 import pytest
 
 from yakbox.errors import ValidationError
-from yakbox.textutils import BatchRow, read_batch_rows
+from yakbox.textutils import BatchRow, read_batch_rows, validate_batch_rows
 
 
 def _write(tmp_path: Path, name: str, content: str) -> Path:
@@ -100,10 +100,15 @@ def test_yaml_stream_accepts_one_mapping_per_document(tmp_path: Path) -> None:
 
 
 def test_malformed_yaml_is_rejected(tmp_path: Path) -> None:
-    path = _write(tmp_path, "script.yaml", "- text: [unterminated\n")
+    path = _write(
+        tmp_path, "script.yaml", "text: hello\n - Private manuscript line\n  :"
+    )
 
-    with pytest.raises(ValidationError, match="Invalid YAML batch input"):
+    with pytest.raises(
+        ValidationError, match=r"Invalid YAML batch input at line \d+"
+    ) as exc:
         read_batch_rows(path)
+    assert "Private manuscript line" not in str(exc.value)
 
 
 @pytest.mark.parametrize("name", ["script.jsonl", "script"])
@@ -115,3 +120,43 @@ def test_unsupported_batch_extension_is_rejected(tmp_path: Path, name: str) -> N
         match=r"Batch input must use \.txt, \.csv, \.yaml, or \.yml",
     ):
         read_batch_rows(path)
+
+
+def test_csv_rejects_duplicate_headers(tmp_path: Path) -> None:
+    path = _write(tmp_path, "batch.csv", "text,text\nfirst,second\n")
+    with pytest.raises(ValidationError, match="duplicate headers"):
+        read_batch_rows(path)
+
+
+def test_csv_rejects_unterminated_quoted_records(tmp_path: Path) -> None:
+    path = _write(tmp_path, "batch.csv", 'text\n"unfinished\n')
+    with pytest.raises(ValidationError, match="Cannot read batch input"):
+        read_batch_rows(path)
+
+
+@pytest.mark.parametrize(
+    "content, field",
+    [
+        ("text: null\n", "text"),
+        ("text: [hello]\n", "text"),
+        ("text: hello\nvoice_uuid: true\n", "voice_uuid"),
+    ],
+)
+def test_yaml_marks_nonstring_fields_invalid(
+    tmp_path: Path, content: str, field: str
+) -> None:
+    path = _write(tmp_path, "batch.yaml", content)
+    assert read_batch_rows(path) == (
+        BatchRow(index=1, text="", validation_error=f"{field} must be a string"),
+    )
+
+
+@pytest.mark.parametrize(
+    "rows,message",
+    [((), "no speech records"), ((BatchRow(3, ""),), "record 3")],
+)
+def test_empty_batch_records_fail_validation(
+    rows: tuple[BatchRow, ...], message: str
+) -> None:
+    with pytest.raises(ValidationError, match=message):
+        validate_batch_rows(rows)

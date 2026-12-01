@@ -89,7 +89,7 @@ from yakbox.speech import (
     open_speech_backend,
     open_transformation_backend,
 )
-from yakbox.textutils import BatchRow, read_batch_rows
+from yakbox.textutils import BatchRow, read_batch_rows, validate_batch_rows
 
 console = Console(stderr=False)
 error_console = Console(stderr=True)
@@ -1494,8 +1494,8 @@ def local_batch_command(
             f"{selected!r}; "
             "choose fake or chatterbox-local"
         )
-    rows = read_batch_rows(script_file)
     try:
+        rows = read_batch_rows(script_file)
         artifacts = asyncio.run(_direct_batch(rows, selected, voice, out_dir))
     except (YakboxError, OSError) as error:
         _fail(error)
@@ -1751,12 +1751,11 @@ async def _direct_batch(
     voice: str,
     out_dir: Path,
 ) -> tuple[SpeechArtifact, ...]:
+    validate_batch_rows(rows)
     out_dir.mkdir(parents=True, exist_ok=True)
     results: list[SpeechArtifact] = []
     async with open_speech_backend(backend) as service:
         for row in rows:
-            if row.validation_error or not row.text:
-                continue
             result = await service.synthesize_to_file(
                 SpeechSynthesisRequest(
                     text=row.text,

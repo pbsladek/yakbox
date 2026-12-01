@@ -204,7 +204,7 @@ def test_analysis_runtime_cli_reports_the_supported_uv_minimum(
     payload = json.loads(result.output)
     validate_contract("cli-output", payload)
     assert payload["error"]["code"] == "backend_unavailable"
-    assert "uv 0.13.0 or newer" in payload["error"]["message"]
+    assert "uv 0.13.10 or newer" in payload["error"]["message"]
 
 
 def test_cache_cleanup_cli_rejects_an_external_root_without_deleting_files(
@@ -631,6 +631,7 @@ def test_dialogue_route_suggestions_require_review_before_use(tmp_path: Path) ->
     manifest.write_text(
         '"$schema" = "https://yakbox.dev/schemas/audiobook-manifest-v1.schema.json"\n'
         'schema_version = 1\nsources = ["book.md"]\n'
+        'pronunciations = "pronunciations.toml"\n'
         '[book]\ntitle = "Route Review"\n'
         '[voices.narrator]\ndisplay_name = "Narrator"\n'
         '[voices.wren]\ndisplay_name = "Wren"\n'
@@ -639,6 +640,11 @@ def test_dialogue_route_suggestions_require_review_before_use(tmp_path: Path) ->
         '[characters.narrator]\nprofile = "narrator"\n'
         '[characters.wren]\nprofile = "wren"\n'
         '[targets.default]\nprofile = "narrator"\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "pronunciations.toml").write_text(
+        'schema_version = 1\n[[terms]]\nwritten = "Wren"\nspoken = "Ren"\n'
+        'status = "approved"\nenabled = true\n',
         encoding="utf-8",
     )
     runner = CliRunner()
@@ -698,8 +704,8 @@ def test_dialogue_route_suggestions_require_review_before_use(tmp_path: Path) ->
         {"speaker": "wren", "speaker_explicit": True, "spoken": "Ready? Now."}
     ]
     assert preview["paragraphs"][0]["stripped_tags"] == [
-        {"kind": "pure", "text": "Wren asked."},
-        {"kind": "expressive", "text": "Wren snapped."},
+        {"kind": "pure", "text": "Ren asked."},
+        {"kind": "expressive", "text": "Ren snapped."},
     ]
     refused = runner.invoke(
         main,

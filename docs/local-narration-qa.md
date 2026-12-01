@@ -63,12 +63,15 @@ second of leading or trailing silence. These are deliberately broad defect
 bounds, not a claim that every technically conforming read is good narration.
 Cadence is checked both for the complete files and for every synthesized speech
 chunk, so a reasonable chapter average cannot conceal one rushed or dragging
-segment. At every planned silence, the raw PCM step into and out of silence must
+segment. The maximum clip duration applies to auditions. Complete chapters
+are evaluated against their word count and speaking rate. At every planned
+silence, the raw PCM step into and out of silence must
 remain below −50 dBFS; this catches click-producing discontinuities even when
 the silence duration itself is correct.
 The generated join table gives the start/end time of every synthesized chunk,
 the inserted silence, and the source line so audible seams can be reviewed
-directly. The E2E gate also reads the raw PCM at every planned pause window and
+directly. It uses the frame positions in the saved build assembly. The E2E
+gate also reads the raw PCM at every planned pause window and
 requires every sample in that window to be silence.
 
 ## Narration review

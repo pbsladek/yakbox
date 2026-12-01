@@ -59,7 +59,7 @@ def atomic_write_bytes(path: Path, data: bytes, *, overwrite: bool = False) -> N
     if path.exists() and not overwrite:
         raise ArtifactError(f"Output already exists: {path}")
     descriptor, temporary_name = tempfile.mkstemp(
-        prefix=f".{path.name}.", suffix=".part", dir=path.parent
+        prefix=f".{path.name}.{os.getpid()}.", suffix=".part", dir=path.parent
     )
     temporary = Path(temporary_name)
     try:
@@ -88,7 +88,7 @@ def atomic_output_path(path: Path, *, overwrite: bool = False) -> Generator[Path
     # on the temporary file while keeping the partial-file marker visible.
     temporary_suffix = f".part{path.suffix}" if path.suffix else ".part"
     descriptor, temporary_name = tempfile.mkstemp(
-        prefix=f".{path.name}.", suffix=temporary_suffix, dir=path.parent
+        prefix=f".{path.name}.{os.getpid()}.", suffix=temporary_suffix, dir=path.parent
     )
     os.close(descriptor)
     temporary = Path(temporary_name)

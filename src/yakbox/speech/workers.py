@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import sys
 import time
 from contextlib import redirect_stdout, suppress
 from dataclasses import dataclass
+from glob import escape
 from pathlib import Path
 from typing import TextIO, cast
 
@@ -25,6 +27,10 @@ from yakbox.speech.models import (
 
 WORKER_ARGUMENT_COUNT = 3
 WORKER_PROTOCOL_VERSION = 2
+
+
+class _WorkerSynthesisError(BuildError):
+    """A terminal synthesis error from a worker that remains synchronized."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,12 +97,14 @@ class IsolatedLocalSpeechService:
         accelerator_lease: AcceleratorLease | None = None,
         conditioning_cache_size: int = 8,
     ) -> None:
-        if timeout_seconds <= 0:
-            raise ValidationError("Local worker timeout must be positive")
+        if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
+            raise ValidationError("Local worker timeout must be finite and positive")
         if threads_per_process < 1:
             raise ValidationError("Local worker thread budget must be positive")
-        if heartbeat_seconds <= 0:
-            raise ValidationError("Local worker heartbeat interval must be positive")
+        if not math.isfinite(heartbeat_seconds) or heartbeat_seconds <= 0:
+            raise ValidationError(
+                "Local worker heartbeat interval must be finite and positive"
+            )
         self.device = device
         self.timeout_seconds = timeout_seconds
         self.threads_per_process = threads_per_process
@@ -111,8 +119,14 @@ class IsolatedLocalSpeechService:
         self.resident_memory_bytes: int | None = None
         self._process: asyncio.subprocess.Process | None = None
         self._request_lock = asyncio.Lock()
-        self._stderr_task: asyncio.Task[None] | None = None
-        self._stderr_tail = b""
+
+    @property
+    def worker_pid(self) -> int | None:
+        """Return the PID while the inference worker is running."""
+        process = self._process
+        return (
+            process.pid if process is not None and process.returncode is None else None
+        )
 
     async def synthesize_to_file(
         self,
@@ -135,6 +149,8 @@ class IsolatedLocalSpeechService:
     ) -> tuple[SpeechArtifact, ...]:
         if not requests:
             return ()
+        if any(request.output_format is not AudioFormat.WAV for request, _ in requests):
+            raise ValidationError("Local Chatterbox currently writes WAV")
         items = tuple(
             LocalWorkerItem(
                 text=request.text,
@@ -146,9 +162,6 @@ class IsolatedLocalSpeechService:
             )
             for request, destination in requests
         )
-        for item in items:
-            item.destination.parent.mkdir(parents=True, exist_ok=True)
-            _remove_stale_part_files(item.destination)
         worker_request = LocalWorkerRequest(
             schema_version=1,
             operation="synthesize_many",
@@ -173,6 +186,8 @@ class IsolatedLocalSpeechService:
                 enabled=self.device.casefold() != "cpu",
             ),
         ):
+            for item in worker_request.items:
+                item.destination.parent.mkdir(parents=True, exist_ok=True)
             return await self._run_worker_with_lease(worker_request)
 
     async def _run_worker_with_lease(
@@ -198,24 +213,28 @@ class IsolatedLocalSpeechService:
         except asyncio.CancelledError:
             self._log(f"worker_cancelled pid={process.pid}")
             await self._discard_worker(process)
-            _cleanup_worker_parts(worker_request.items)
+            _cleanup_worker_parts(worker_request.items, process.pid)
+            raise
+        except _WorkerSynthesisError:
+            _cleanup_worker_parts(worker_request.items, process.pid)
             raise
         except BuildError:
-            _cleanup_worker_parts(worker_request.items)
+            if self._process is process:
+                await self._discard_worker(process)
+            _cleanup_worker_parts(worker_request.items, process.pid)
             raise
         except TimeoutError as error:
             await self._discard_worker(process)
-            _cleanup_worker_parts(worker_request.items)
+            _cleanup_worker_parts(worker_request.items, process.pid)
             raise BuildError(
                 "Local Chatterbox worker request exceeded "
                 f"{self.timeout_seconds:g}s while sending"
             ) from error
         except (BrokenPipeError, ConnectionError, OSError, ValueError) as error:
             await self._discard_worker(process)
-            _cleanup_worker_parts(worker_request.items)
-            detail = self._stderr_tail.decode(errors="replace").strip()[-2048:]
+            _cleanup_worker_parts(worker_request.items, process.pid)
             raise BuildError(
-                f"Local Chatterbox worker connection failed: {detail or error}"
+                f"Local Chatterbox worker connection failed ({type(error).__name__})"
             ) from error
         self._log(f"worker_request_completed pid={process.pid} items={len(results)}")
         return results
@@ -224,26 +243,38 @@ class IsolatedLocalSpeechService:
         self, process: asyncio.subprocess.Process, expected: int
     ) -> tuple[dict[str, object], ...]:
         results: list[dict[str, object]] = []
+        started = False
         while True:
             response = await self._read_response(process)
             event = response.get("event")
-            if event == "started":
+            index = response.get("index")
+            current_item = (
+                type(index) is int and index == len(results) and len(results) < expected
+            )
+            if event == "started" and current_item and not started:
+                started = True
                 self._log(
                     f"worker_item_started pid={process.pid} "
                     f"index={response.get('index')}"
                 )
                 continue
-            if event == "result":
+            if event == "result" and current_item:
                 result = response.get("item")
                 if not isinstance(result, dict):
                     raise BuildError("Invalid local worker item response")
                 results.append(cast(dict[str, object], result))
+                started = False
                 continue
             if event == "error":
                 detail = str(response.get("error", "worker request failed"))[:512]
                 self._log(f"worker_request_failed pid={process.pid} detail={detail}")
-                raise BuildError(f"Local Chatterbox worker failed: {detail}")
-            if event == "complete" and len(results) == expected:
+                raise _WorkerSynthesisError(f"Local Chatterbox worker failed: {detail}")
+            count = response.get("count")
+            if (
+                event == "complete"
+                and type(count) is int
+                and count == len(results) == expected
+            ):
                 self.model_loaded = True
                 memory = response.get("resident_memory_bytes")
                 self.resident_memory_bytes = memory if isinstance(memory, int) else None
@@ -259,24 +290,22 @@ class IsolatedLocalSpeechService:
             process = self._process
             if process is None:
                 return
-            if process.returncode is None and process.stdin is not None:
-                self._log(f"worker_shutdown pid={process.pid}")
-                try:
-                    process.stdin.write(b'{"operation":"shutdown"}\n')
-                    await process.stdin.drain()
-                    await asyncio.wait_for(process.wait(), timeout=5)
-                except BrokenPipeError, OSError, TimeoutError:
-                    await _terminate_process(process)
-            await self._finish_stderr_task()
-            self._process = None
-            self.model_loaded = False
-            self.conditioning_cache_entries = 0
+            try:
+                if process.returncode is None and process.stdin is not None:
+                    self._log(f"worker_shutdown pid={process.pid}")
+                    async with asyncio.timeout(5):
+                        process.stdin.write(b'{"operation":"shutdown"}\n')
+                        await process.stdin.drain()
+                        await process.wait()
+            except OSError, TimeoutError:
+                pass
+            finally:
+                await self._discard_worker(process)
 
     async def _ensure_worker(self) -> asyncio.subprocess.Process:
         process = self._process
         if process is not None and process.returncode is None:
             return process
-        await self._finish_stderr_task()
         environment = os.environ.copy()
         environment.pop("RESEMBLE_API_KEY", None)
         thread_budget = str(self.threads_per_process)
@@ -293,15 +322,10 @@ class IsolatedLocalSpeechService:
             self.device,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
             env=environment,
         )
         self._process = process
-        self._stderr_tail = b""
-        if process.stderr is not None:
-            self._stderr_task = asyncio.create_task(
-                self._capture_stderr(process.stderr)
-            )
         self._log(
             f"worker_started pid={process.pid} device={self.device} "
             f"threads={self.threads_per_process}"
@@ -314,14 +338,39 @@ class IsolatedLocalSpeechService:
         if process.stdout is None:
             raise BuildError("Local Chatterbox worker stdout is unavailable")
         response = asyncio.create_task(process.stdout.readline())
+        try:
+            line = await self._wait_for_response(process, response)
+        finally:
+            if not response.done():
+                response.cancel()
+                with suppress(asyncio.CancelledError):
+                    await response
+            elif not response.cancelled():
+                response.exception()
+        if not line:
+            await self._discard_worker(process)
+            raise BuildError(
+                "Local Chatterbox worker stopped unexpectedly "
+                f"(exit {process.returncode})"
+            )
+        try:
+            value = json.loads(line)
+        except (UnicodeDecodeError, json.JSONDecodeError) as error:
+            raise BuildError("Invalid local worker protocol response") from error
+        if not isinstance(value, dict):
+            raise BuildError("Invalid local worker protocol response")
+        if value.get("protocol_version") != WORKER_PROTOCOL_VERSION:
+            raise BuildError("Unsupported local worker protocol response")
+        return value
+
+    async def _wait_for_response(
+        self, process: asyncio.subprocess.Process, response: asyncio.Task[bytes]
+    ) -> bytes:
         started = time.monotonic()
         while True:
             remaining = self.timeout_seconds - (time.monotonic() - started)
             if remaining <= 0:
-                response.cancel()
                 await self._discard_worker(process)
-                with suppress(asyncio.CancelledError):
-                    await response
                 self._log(f"worker_timed_out pid={process.pid}")
                 raise BuildError(
                     "Local Chatterbox worker item exceeded "
@@ -332,59 +381,19 @@ class IsolatedLocalSpeechService:
                 timeout=min(self.heartbeat_seconds, remaining),
             )
             if response in done:
-                line = response.result()
-                if not line:
-                    await self._discard_worker(process)
-                    detail = self._stderr_tail.decode(errors="replace").strip()[-2048:]
-                    raise BuildError(
-                        "Local Chatterbox worker stopped unexpectedly"
-                        + (f": {detail}" if detail else "")
-                    )
-                try:
-                    value = json.loads(line)
-                except json.JSONDecodeError as error:
-                    await self._discard_worker(process)
-                    raise BuildError(
-                        "Invalid local worker protocol response"
-                    ) from error
-                if not isinstance(value, dict):
-                    raise BuildError("Invalid local worker protocol response")
-                if value.get("protocol_version") != WORKER_PROTOCOL_VERSION:
-                    raise BuildError("Unsupported local worker protocol response")
-                return value
+                return response.result()
             self._log(
                 f"worker_heartbeat pid={process.pid} "
                 f"elapsed={time.monotonic() - started:.1f}s"
             )
 
-    async def _capture_stderr(self, stream: asyncio.StreamReader) -> None:
-        while chunk := await stream.read(4096):
-            self._stderr_tail = (self._stderr_tail + chunk)[-8192:]
-            detail = chunk.decode(errors="replace").strip()
-            if detail:
-                self._log(f"worker_stderr {detail[-2048:]}")
-
     async def _discard_worker(self, process: asyncio.subprocess.Process) -> None:
         await _terminate_process(process)
-        await self._finish_stderr_task()
         if self._process is process:
             self._process = None
             self.model_loaded = False
             self.conditioning_cache_entries = 0
-
-    async def _finish_stderr_task(self) -> None:
-        task = self._stderr_task
-        if task is not None:
-            if not task.done():
-                try:
-                    await asyncio.wait_for(task, timeout=1)
-                except TimeoutError:
-                    task.cancel()
-                    with suppress(asyncio.CancelledError):
-                        await task
-            else:
-                task.result()
-        self._stderr_task = None
+            self.resident_memory_bytes = None
 
     def _log(self, message: str) -> None:
         if self.log_path is None:
@@ -504,18 +513,17 @@ def _write_worker_message(stream: TextIO, payload: dict[str, object]) -> None:
     stream.flush()
 
 
-def _cleanup_worker_parts(items: tuple[LocalWorkerItem, ...]) -> None:
+def _cleanup_worker_parts(items: tuple[LocalWorkerItem, ...], pid: int) -> None:
     for item in items:
-        _remove_stale_part_files(item.destination)
+        _remove_stale_part_files(item.destination, pid)
 
 
-def _remove_stale_part_files(destination: Path) -> None:
+def _remove_stale_part_files(destination: Path, pid: int) -> None:
     suffixes = (f".part{destination.suffix}", ".part")
-    for suffix in suffixes:
-        pattern = f".{destination.name}.*{suffix}"
-        for candidate in destination.parent.glob(pattern):
-            if candidate.is_file():
-                candidate.unlink(missing_ok=True)
+    prefix = escape(f".{destination.name}.{pid}.")
+    for candidate in destination.parent.glob(f"{prefix}*.part*"):
+        if candidate.name.endswith(suffixes) and candidate.is_file():
+            candidate.unlink(missing_ok=True)
 
 
 def _worker_peak_memory() -> int:

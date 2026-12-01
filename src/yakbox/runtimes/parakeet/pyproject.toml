@@ -8,6 +8,7 @@ dependencies = [
 ]
 
 [tool.uv]
+required-version = ">=0.13.10"
 # Keep the model loaders on the reviewed Hugging Face Hub API generation.
 constraint-dependencies = ["huggingface-hub<2"]
 override-dependencies = [

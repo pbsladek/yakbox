@@ -11,6 +11,7 @@ from typing import cast
 
 from yakbox.audiobook.manifest import AudiobookManifest
 from yakbox.audiobook.sources import (
+    DIALOGUE_QUOTE_PATTERN,
     AttributionContext,
     NormalizedDocument,
     SpeechSegment,
@@ -19,7 +20,6 @@ from yakbox.audiobook.sources import (
 )
 from yakbox.contracts import runtime_metadata, schema_uri
 
-_QUOTED_SPEECH = re.compile(r'"[^"\n]+"|“[^”\n]+”|«[^»\n]+»')
 _ATTRIBUTION_WORDS = re.compile(
     r"\b(?:said|says|asked|asks|replied|replies|answered|answers|"
     r"added|adds|continued|continues|snapped|snaps|whispered|whispers|"
@@ -51,7 +51,6 @@ def suggest_dialogue_routes(manifest: AudiobookManifest) -> DialogueRouteSuggest
     """Infer review-only routes from explicit names near quoted dialogue."""
     document = normalize_sources(
         manifest.sources,
-        pronunciations=manifest.pronunciations,
         max_pause_ms=manifest.max_pause_ms,
     )
     aliases = _speaker_aliases(manifest)
@@ -61,7 +60,7 @@ def suggest_dialogue_routes(manifest: AudiobookManifest) -> DialogueRouteSuggest
         for item in chapter.segments:
             if not isinstance(item, SpeechSegment) or item.speaker_explicit:
                 continue
-            if _QUOTED_SPEECH.search(item.text) is None:
+            if DIALOGUE_QUOTE_PATTERN.search(item.text) is None:
                 continue
             speaker, reason = _suggested_speaker(item.text, aliases)
             if speaker is None:
@@ -246,7 +245,7 @@ def _suggested_speaker(
     text: str,
     aliases: dict[str, tuple[str, ...]],
 ) -> tuple[str | None, str]:
-    surrounding = " ".join(_QUOTED_SPEECH.split(text))
+    surrounding = " ".join(DIALOGUE_QUOTE_PATTERN.split(text))
     named = {
         speaker
         for speaker, values in aliases.items()

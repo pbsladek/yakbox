@@ -17,6 +17,7 @@ _ALIGNMENT_BOUNDARY_TOLERANCE_MS = 25
 _STATIONARY_WINDOW_DB_DELTA = 1.5
 _MINIMUM_HUMAN_PITCH_HZ = 60
 _MAXIMUM_HUMAN_PITCH_HZ = 500
+_SILENT_DBFS = -120.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -197,10 +198,11 @@ def inspect_signal_quality(path: Path) -> SignalQualityEvidence:
     audio = _read_pcm_wave(path)
     full_scale = float((1 << (audio.sample_width * 8 - 1)) - 1)
     mono = tuple(sum(frame) / audio.channels for frame in audio.frames)
-    absolute = tuple(abs(value) for value in mono)
-    peak = max(absolute, default=0.0)
-    peak_dbfs = 20 * math.log10(max(1.0, peak) / full_scale)
-    clipped = sum(value >= full_scale * 0.995 for value in absolute) / len(absolute)
+    peak, clipped_samples = _sample_peak_and_clipping(audio, full_scale)
+    peak_dbfs = (
+        20 * math.log10(min(peak, full_scale) / full_scale) if peak else _SILENT_DBFS
+    )
+    clipped = clipped_samples / (len(audio.frames) * audio.channels)
     deltas = tuple(abs(following - previous) for previous, following in pairwise(mono))
     edge_frames = max(2, round(audio.sample_rate * 0.02))
     leading_jump = max(deltas[:edge_frames], default=0.0) / full_scale
@@ -242,10 +244,9 @@ def inspect_signal_quality(path: Path) -> SignalQualityEvidence:
         full_scale=full_scale,
         threshold_dbfs=threshold,
     )
-    second_deltas = tuple(
-        following - previous for previous, following in pairwise(deltas)
-    )
-    high_frequency_ratio = sum(value * value for value in second_deltas) / max(
+    high_frequency_ratio = sum(
+        (following - previous) ** 2 for previous, following in pairwise(deltas)
+    ) / max(
         1.0,
         sum(value * value for value in deltas),
     )
@@ -265,6 +266,17 @@ def inspect_signal_quality(path: Path) -> SignalQualityEvidence:
     )
 
 
+def _sample_peak_and_clipping(audio: _PcmWave, full_scale: float) -> tuple[int, int]:
+    peak = clipped = 0
+    limit = full_scale * 0.995
+    for frame in audio.frames:
+        for sample in frame:
+            magnitude = abs(sample)
+            peak = max(peak, magnitude)
+            clipped += magnitude >= limit
+    return peak, clipped
+
+
 def crop_aligned_wav(
     source: Path,
     destination: Path,
@@ -279,6 +291,12 @@ def crop_aligned_wav(
     overwrite: bool = False,
 ) -> CropEvidence:
     """Crop aligned speech with bounded padding, zero crossings, and fades."""
+    if not math.isfinite(start_seconds) or not math.isfinite(end_seconds):
+        raise ArtifactError("Aligned crop timing must be finite")
+    if min(pre_roll_ms, post_roll_ms, fade_ms, zero_crossing_window_ms) < 0:
+        raise ArtifactError(
+            "Aligned crop padding, fade and crossing window cannot be negative"
+        )
     audio = _read_pcm_wave(source)
     total = len(audio.frames)
     aligned_start = round(start_seconds * audio.sample_rate)
@@ -311,7 +329,7 @@ def crop_aligned_wav(
         end_seconds,
         desired_end / audio.sample_rate,
     )
-    search = max(1, round(audio.sample_rate * zero_crossing_window_ms / 1_000))
+    search = round(audio.sample_rate * zero_crossing_window_ms / 1_000)
     crop_start = _quietest_crossing(
         audio.frames,
         desired_start,
@@ -356,8 +374,10 @@ def pad_wav_silence(
     overwrite: bool = False,
 ) -> None:
     """Add exact PCM silence without resampling or changing existing frames."""
-    if leading_ms < 0 or trailing_ms < 0:
-        raise ArtifactError("WAV edge padding cannot be negative")
+    if not all(
+        math.isfinite(value) and value >= 0 for value in (leading_ms, trailing_ms)
+    ):
+        raise ArtifactError("WAV edge padding must be finite and non-negative")
     audio = _read_pcm_wave(source)
     leading_frames = round(audio.sample_rate * leading_ms / 1_000)
     trailing_frames = round(audio.sample_rate * trailing_ms / 1_000)
@@ -404,14 +424,16 @@ def _read_pcm_wave(path: Path) -> _PcmWave:
             rate = reader.getframerate()
             count = reader.getnframes()
             compression = reader.getcomptype()
-            content = reader.readframes(count)
+            content = reader.readframes(count + 1)
     except (OSError, EOFError, wave.Error) as error:
         raise ArtifactError(f"Cannot read PCM WAV: {path}") from error
     if compression != "NONE" or channels < 1 or width not in {1, 2, 3, 4} or rate < 1:
         raise ArtifactError(f"Unsupported PCM WAV format: {path}")
     frame_size = channels * width
-    if not content or len(content) % frame_size:
-        raise ArtifactError(f"PCM WAV has invalid or empty frame data: {path}")
+    if not content or len(content) != count * frame_size:
+        raise ArtifactError(
+            f"PCM WAV has truncated, invalid or empty frame data: {path}"
+        )
     frames = [
         tuple(
             _decode_sample(
@@ -504,31 +526,28 @@ def _region_duration_ms(regions: tuple[SpeechRegion, ...]) -> float:
 
 def _window_dbfs(values: tuple[float, ...], full_scale: float) -> float:
     rms = math.sqrt(sum(value * value for value in values) / max(1, len(values)))
-    return 20 * math.log10(max(1.0, rms) / full_scale)
+    return 20 * math.log10(rms / full_scale) if rms else _SILENT_DBFS
 
 
 def _region_xor_duration_ms(
     left: tuple[SpeechRegion, ...], right: tuple[SpeechRegion, ...]
 ) -> float:
-    boundaries = sorted(
-        {
-            value
-            for region in (*left, *right)
-            for value in (region.start_seconds, region.end_seconds)
-        }
+    # Both inputs are ordered and merged by their detectors.
+    left_index = right_index = 0
+    overlap = 0.0
+    while left_index < len(left) and right_index < len(right):
+        a, b = left[left_index], right[right_index]
+        overlap += max(
+            0.0,
+            min(a.end_seconds, b.end_seconds) - max(a.start_seconds, b.start_seconds),
+        )
+        if a.end_seconds <= b.end_seconds:
+            left_index += 1
+        else:
+            right_index += 1
+    return max(
+        0.0, _region_duration_ms(left) + _region_duration_ms(right) - 2_000 * overlap
     )
-    disagreement = 0.0
-    for start, end in pairwise(boundaries):
-        midpoint = (start + end) / 2
-        in_left = any(
-            item.start_seconds <= midpoint <= item.end_seconds for item in left
-        )
-        in_right = any(
-            item.start_seconds <= midpoint <= item.end_seconds for item in right
-        )
-        if in_left != in_right:
-            disagreement += end - start
-    return disagreement * 1_000
 
 
 def _longest_stationary_voiced_ms(

@@ -9,7 +9,7 @@ import os
 import re
 import shutil
 import wave
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -19,12 +19,14 @@ from typing import cast
 
 from yakbox._files import atomic_write_json, safe_child, sha256_file
 from yakbox.audio import (
+    AudioInspection,
     AudioQualityPolicy,
     assemble_m4b,
     encode_mp3,
     inspect_audio,
     master_wav,
 )
+from yakbox.audio.crop import wav_duration_seconds
 from yakbox.audio.master import copy_audio
 from yakbox.audio.processes import run_media
 from yakbox.audiobook.artifacts import (
@@ -666,6 +668,7 @@ async def build_audiobook(
             resumed=False,
         )
     artifacts, reused, failed = _execution_collections()
+    service_failure: Exception | None = None
     progress_tracker = _BuildProgressTracker(progress, len(execution_nodes))
     with target_lock(manifest.root / ".yakbox", target_name):
         run_directory.mkdir(parents=True, exist_ok=resumed_run is not None)
@@ -691,28 +694,31 @@ async def build_audiobook(
         else:
             journal.append("run_started", fingerprint=plan.fingerprint)
         try:
-            async with (
-                open_speech_backend(
-                    profile.backend,
-                    isolated_local=_is_local_backend(profile.backend),
-                    device=_profile_device(profile),
-                    local_worker_timeout_seconds=_profile_worker_timeout(profile),
-                    local_threads_per_process=_profile_threads(profile),
-                    local_worker_log_path=run_directory / "logs" / "local-worker.log",
-                    local_runtime_workspace=(
-                        manifest.root if manifest.runtime.enabled else None
-                    ),
-                    local_runtime_idle_timeout_seconds=(
-                        manifest.runtime.idle_timeout_seconds
-                    ),
-                    local_conditioning_cache_size=(
-                        manifest.runtime.conditioning_cache_size
-                    ),
-                    local_runtime_maximum_memory_bytes=(
-                        manifest.runtime.maximum_memory_bytes
-                    ),
-                ) as service,
-            ):
+            async with AsyncExitStack() as speech_stack:
+                service = await speech_stack.enter_async_context(
+                    open_speech_backend(
+                        profile.backend,
+                        isolated_local=_is_local_backend(profile.backend),
+                        device=_profile_device(profile),
+                        local_worker_timeout_seconds=_profile_worker_timeout(profile),
+                        local_threads_per_process=_profile_threads(profile),
+                        local_worker_log_path=run_directory
+                        / "logs"
+                        / "local-worker.log",
+                        local_runtime_workspace=(
+                            manifest.root if manifest.runtime.enabled else None
+                        ),
+                        local_runtime_idle_timeout_seconds=(
+                            manifest.runtime.idle_timeout_seconds
+                        ),
+                        local_conditioning_cache_size=(
+                            manifest.runtime.conditioning_cache_size
+                        ),
+                        local_runtime_maximum_memory_bytes=(
+                            manifest.runtime.maximum_memory_bytes
+                        ),
+                    )
+                )
                 outcome = await _execute_node_chain(
                     execution_nodes,
                     plan=plan,
@@ -723,6 +729,7 @@ async def build_audiobook(
                     journal=journal,
                     media_semaphore=asyncio.Semaphore(target.media_concurrency),
                     progress=progress_tracker,
+                    release_speech=speech_stack.aclose,
                 )
                 artifacts.extend(outcome.records)
                 reused.extend(outcome.reused)
@@ -735,10 +742,21 @@ async def build_audiobook(
                 usage=None,
             )
             raise
-        status = BuildStatus.FAILED if failed else BuildStatus.COMPLETE
+        except Exception as error:  # noqa: BLE001 - persist failure before propagating
+            service_failure = error
+        status = (
+            BuildStatus.FAILED
+            if failed or service_failure is not None
+            else BuildStatus.COMPLETE
+        )
         journal.append(
             f"run_{status.value}",
             fingerprint=plan.fingerprint,
+            error=(
+                f"{type(service_failure).__name__}: build service failed"
+                if service_failure is not None
+                else None
+            ),
             usage=None,
         )
         write_performance_report(
@@ -765,6 +783,8 @@ async def build_audiobook(
             resumed=resumed_run is not None,
         )
         atomic_write_json(run_directory / "run.json", _result_dict(result))
+    if service_failure is not None:
+        raise service_failure
     if failed:
         detail = _failed_node_detail(journal, failed[0])
         suffix = f": {detail}" if detail else ""
@@ -902,10 +922,14 @@ async def _execute_node_chain(
     journal: RunJournal,
     media_semaphore: asyncio.Semaphore,
     progress: _BuildProgressTracker,
+    release_speech: Callable[[], Awaitable[None]],
 ) -> _ExecutionOutcome:
     target = manifest.target(plan.target)
     records: list[ArtifactRecord] = []
     reused: list[str] = []
+    last_synthesis = next(
+        (node for node in reversed(nodes) if node.stage is BuildStage.SYNTHESIZE), None
+    )
     for node in nodes:
         existing = _matching_artifact(
             node,
@@ -913,6 +937,8 @@ async def _execute_node_chain(
             artifact_root=target.output_root,
         )
         if existing is not None:
+            if node is last_synthesis:
+                await release_speech()
             expected_voices = _node_logical_voice_names(plan, node, manifest)
             if existing.logical_voices != expected_voices:
                 existing = replace(existing, logical_voices=expected_voices)
@@ -944,6 +970,7 @@ async def _execute_node_chain(
                 run_id=run_id,
                 service=service,
                 media_semaphore=media_semaphore,
+                release_speech=release_speech if node is last_synthesis else None,
             )
         except Exception as error:  # noqa: BLE001 - node boundary records safe failure
             journal.append(
@@ -1415,6 +1442,7 @@ def check_release(
             _release_artifact_issues(
                 path,
                 expected.get(path.resolve()),
+                artifact_root=target.output_root,
                 target_name=target_name,
                 expected_voices=_node_logical_voice_names(
                     plan,
@@ -1429,6 +1457,7 @@ def check_release(
             issues.extend(
                 _release_verification_issues(
                     node,
+                    artifact_root=target.output_root,
                     target_name=target_name,
                     expected_voices=_node_logical_voice_names(plan, node, manifest),
                 )
@@ -1821,6 +1850,7 @@ def _release_artifact_issues(
     path: Path,
     planned: PlanNode | None,
     *,
+    artifact_root: Path,
     target_name: str,
     expected_voices: tuple[str, ...],
     quality: AudioQualityPolicy,
@@ -1829,24 +1859,19 @@ def _release_artifact_issues(
     if not path.is_file() or not metadata.is_file():
         return (f"missing release artifact or manifest: {path}",)
     try:
-        raw = json.loads(metadata.read_text(encoding="utf-8"))
-    except OSError, json.JSONDecodeError:
+        record = _release_sidecar(path, metadata, artifact_root)
+    except ArtifactError, OSError:
         return (f"invalid artifact manifest: {metadata}",)
 
     issues: list[str] = []
-    if planned is None or raw.get("fingerprint") != planned.fingerprint:
+    if planned is None or record.fingerprint != planned.fingerprint:
         issues.append(f"stale or unplanned release artifact: {path}")
-    if raw.get("target") != target_name:
+    if record.target != target_name:
         issues.append(f"release artifact target differs from {target_name}: {path}")
-    actual_voices = tuple(
-        str(item)
-        for item in raw.get("logical_voices", [raw.get("logical_voice")])
-        if item is not None
-    )
-    if actual_voices != expected_voices:
+    if _release_sidecar_voices(record) != expected_voices:
         issues.append(f"mixed logical voice in release artifact: {path}")
-    if sha256_file(path) != raw.get("sha256"):
-        issues.append(f"digest mismatch: {path}")
+    if issue := _release_file_integrity_issue(record, path):
+        issues.append(issue)
         return tuple(issues)
     try:
         inspection = inspect_audio(path, quality=quality)
@@ -1862,6 +1887,7 @@ def _release_artifact_issues(
 def _release_verification_issues(
     node: PlanNode,
     *,
+    artifact_root: Path,
     target_name: str,
     expected_voices: tuple[str, ...],
 ) -> tuple[str, ...]:
@@ -1870,29 +1896,50 @@ def _release_verification_issues(
     if not path.is_file() or not metadata.is_file():
         return (f"missing manuscript verification artifact: {path}",)
     try:
-        report = json.loads(path.read_text(encoding="utf-8"))
-        raw = json.loads(metadata.read_text(encoding="utf-8"))
-    except OSError, json.JSONDecodeError:
+        report = _load_json_object(path, "manuscript verification")
+        record = _release_sidecar(path, metadata, artifact_root)
+    except ArtifactError, BuildError, OSError:
         return (f"invalid manuscript verification artifact: {path}",)
     issues: list[str] = []
     if report.get("accepted") is not True:
         issues.append(f"manuscript verification did not pass: {path}")
-    if raw.get("fingerprint") != node.fingerprint:
+    if record.fingerprint != node.fingerprint:
         issues.append(f"stale manuscript verification artifact: {path}")
-    if raw.get("target") != target_name:
+    if record.target != target_name:
         issues.append(
             f"verification artifact target differs from {target_name}: {path}"
         )
-    actual_voices = tuple(
-        str(item)
-        for item in raw.get("logical_voices", [raw.get("logical_voice")])
-        if item is not None
-    )
-    if actual_voices != expected_voices:
+    if _release_sidecar_voices(record) != expected_voices:
         issues.append(f"mixed logical voice in verification artifact: {path}")
-    if sha256_file(path) != raw.get("sha256"):
-        issues.append(f"verification digest mismatch: {path}")
+    if issue := _release_file_integrity_issue(record, path):
+        issues.append(f"verification {issue}")
     return tuple(issues)
+
+
+def _release_sidecar(path: Path, metadata: Path, artifact_root: Path) -> ArtifactRecord:
+    record = load_artifact_record(
+        safe_child(artifact_root, metadata), root=artifact_root
+    )
+    if record.path != path.resolve():
+        raise ArtifactError("Release artifact path differs from its sidecar")
+    return record
+
+
+def _release_sidecar_voices(record: ArtifactRecord) -> tuple[str, ...]:
+    return record.logical_voices or (
+        (record.logical_voice,) if record.logical_voice else ()
+    )
+
+
+def _release_file_integrity_issue(record: ArtifactRecord, path: Path) -> str | None:
+    try:
+        if sha256_file(path) != record.sha256:
+            return f"digest mismatch: {path}"
+        if path.stat().st_size != record.size:
+            return f"size mismatch: {path}"
+    except OSError:
+        return f"cannot read artifact: {path}"
+    return None
 
 
 def assemble_release(
@@ -1978,6 +2025,7 @@ async def _execute_node(
     run_id: str,
     service: TextToSpeechService,
     media_semaphore: asyncio.Semaphore,
+    release_speech: Callable[[], Awaitable[None]] | None,
 ) -> ArtifactRecord:
     target = manifest.target(plan.target)
     profile = manifest.profile(plan.profile)
@@ -1985,7 +2033,13 @@ async def _execute_node(
     logical_voices = _node_logical_voice_names(plan, node, manifest)
     if node.stage is BuildStage.SYNTHESIZE:
         await _synthesize_node(
-            node, profile, target, manifest, service, media_semaphore=media_semaphore
+            node,
+            profile,
+            target,
+            manifest,
+            service,
+            media_semaphore=media_semaphore,
+            release_speech=release_speech,
         )
         kind = ArtifactKind.RAW
         protected = False
@@ -2075,13 +2129,7 @@ async def _execute_node(
         protected = False
         media_type = "audio/mpeg"
     elif node.stage is BuildStage.INSPECT:
-        async with media_semaphore:
-            await run_media(
-                _write_inspection_report,
-                node,
-                plan,
-                target,
-            )
+        await _write_inspection_report(node, plan, target, media_semaphore)
         kind = ArtifactKind.REPORT
         protected = False
         media_type = "application/json"
@@ -2122,6 +2170,7 @@ async def _synthesize_node(
     service: TextToSpeechService,
     *,
     media_semaphore: asyncio.Semaphore,
+    release_speech: Callable[[], Awaitable[None]] | None,
 ) -> None:
     primary_sample_rate = _resolved_speech(profile, manifest)[1]
     chunk_paths = [
@@ -2192,6 +2241,8 @@ async def _synthesize_node(
             )
         except Exception as error:
             raise _chunk_failure(node, chunk_paths, manifest.root, error) from error
+        if release_speech is not None:
+            await release_speech()
         async with media_semaphore:
             wav_params = await run_media(
                 _normalize_synthesis_chunks,
@@ -2215,24 +2266,19 @@ async def _synthesize_node(
                 strict=True,
             )
         )
-        affected_joins = _incremental_affected_joins(
-            manifest,
-            target=target,
-            node=node,
-            cache_fingerprints=prepared.cache_fingerprints,
-        )
-        changed_chunks = _incremental_changed_chunks(
-            manifest,
-            target=target,
-            node=node,
-            cache_fingerprints=prepared.cache_fingerprints,
-        )
         async with media_semaphore:
             await run_media(concatenate_wavs, join_parts, node.output, overwrite=True)
         if (
             aligner is not None
             and manifest.whisper_qa.chapter_verification
-            and changed_chunks
+            and (
+                changed_chunks := _incremental_changed_chunks(
+                    manifest,
+                    target=target,
+                    node=node,
+                    cache_fingerprints=prepared.cache_fingerprints,
+                )
+            )
             and len(changed_chunks) < len(node.chunks)
         ):
             await _verify_changed_synthesis_chunks(
@@ -2250,7 +2296,12 @@ async def _synthesize_node(
                 aligner=aligner,
                 manifest=manifest,
                 target=target,
-                join_indices=affected_joins,
+                join_indices=_incremental_affected_joins(
+                    manifest,
+                    target=target,
+                    node=node,
+                    cache_fingerprints=prepared.cache_fingerprints,
+                ),
             )
         write_assembly_manifest(
             create_assembly_manifest(
@@ -3170,18 +3221,27 @@ def _short_utterance_qa_directory(
     )
 
 
-def _write_inspection_report(
+async def _write_inspection_report(
     node: PlanNode,
     plan: BuildPlan,
     target: BuildTarget,
+    media_semaphore: asyncio.Semaphore,
 ) -> None:
-    master = _dependency_output(plan, node, BuildStage.MASTER)
-    mp3 = _dependency_output(plan, node, BuildStage.ENCODE_MP3)
     policy = _quality_policy(target)
-    inspected = (
-        inspect_audio(master, quality=policy),
-        inspect_audio(mp3, quality=policy),
-    )
+
+    async def inspect(stage: BuildStage) -> AudioInspection:
+        path = _dependency_output(plan, node, stage)
+        async with media_semaphore:
+            return await run_media(inspect_audio, path, quality=policy)
+
+    try:
+        async with asyncio.TaskGroup() as tasks:
+            master = tasks.create_task(inspect(BuildStage.MASTER))
+            mp3 = tasks.create_task(inspect(BuildStage.ENCODE_MP3))
+    except ExceptionGroup as error:
+        # Keep the underlying media failure in the build journal.
+        raise error.exceptions[0] from error
+    inspected = (master.result(), mp3.result())
     invalid = tuple(
         issue
         for inspection in inspected
@@ -3447,7 +3507,7 @@ def _cached_chunk(workspace: Path, fingerprint: str) -> Path | None:
             or not _is_readable_wav(audio)
         ):
             return None
-    except OSError, json.JSONDecodeError:
+    except OSError, UnicodeDecodeError, json.JSONDecodeError:
         return None
     return audio
 
@@ -3462,7 +3522,12 @@ def _store_cached_chunk(
 ) -> None:
     audio, metadata = _chunk_cache_paths(workspace, fingerprint)
     audio.parent.mkdir(parents=True, exist_ok=True)
-    copy_audio(source, audio, overwrite=True)
+    # Rendered staging files are immutable. Normalization replaces a staging
+    # path atomically and the chapter cleanup unlinks it after assembly.
+    if source.is_symlink():
+        copy_audio(source, audio, overwrite=True)
+    else:
+        _materialize_cached_chunk(source, audio)
     value: dict[str, object] = {
         "schema_version": 1,
         "kind": "synthesis_chunk",
@@ -3494,7 +3559,6 @@ def _cache_request_metadata(request: SpeechSynthesisRequest) -> dict[str, object
 
 
 def _materialize_cached_chunk(source: Path, destination: Path) -> None:
-    destination.unlink(missing_ok=True)
     try:
         os.link(source, destination)
     except OSError:
@@ -3675,17 +3739,10 @@ def _prior_cache_difference(
 
 def _is_readable_wav(path: Path) -> bool:
     try:
-        if not path.is_file() or path.stat().st_size == 0:
-            return False
-        with wave.open(str(path), "rb") as source:
-            return (
-                source.getnchannels() > 0
-                and source.getsampwidth() > 0
-                and source.getframerate() > 0
-                and source.getnframes() > 0
-            )
-    except OSError, EOFError, wave.Error:
+        wav_duration_seconds(path)
+    except ArtifactError:
         return False
+    return True
 
 
 def _chapter(document: NormalizedDocument, chapter_id: str) -> Chapter:
@@ -4229,19 +4286,23 @@ def _failed_node_ids(journal_path: Path) -> set[str]:
             event = json.loads(line)
         except json.JSONDecodeError:
             break
-        if not isinstance(event, dict) or event.get("event") != "node_failed":
+        if not isinstance(event, dict) or not isinstance(
+            node_id := event.get("node_id"), str
+        ):
             continue
-        node_id = event.get("node_id")
-        if isinstance(node_id, str):
+        name = event.get("event")
+        if name == "node_failed":
             failed.add(node_id)
+        elif name in ("node_completed", "node_reused"):
+            failed.discard(node_id)
     return failed
 
 
 def _load_json_object(path: Path, description: str) -> dict[str, object]:
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
-        raise BuildError(f"Cannot inspect {description} {path}: {error}") from error
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise BuildError(f"Cannot inspect {description} {path}") from error
     if not isinstance(value, dict):
         raise BuildError(f"Invalid {description}: {path}")
     return value

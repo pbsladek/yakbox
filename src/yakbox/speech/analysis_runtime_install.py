@@ -46,7 +46,7 @@ _FAMILY_ADAPTERS = {
     "qwen": "mlx-audio",
 }
 _UV_VERSION = re.compile(r"uv ([0-9]+)\.([0-9]+)\.([0-9]+)(?:\s.*)?")
-_MINIMUM_UV_VERSION = (0, 13, 0)
+_MINIMUM_UV_VERSION = (0, 13, 10)
 
 
 @dataclass(frozen=True, slots=True)
@@ -373,7 +373,7 @@ class AnalysisRuntimeInstaller:
             or version is None
             or tuple(int(part) for part in version.group(1, 2, 3)) < _MINIMUM_UV_VERSION
         ):
-            raise BackendUnavailableError("Yakbox requires uv 0.13.0 or newer")
+            raise BackendUnavailableError("Yakbox requires uv 0.13.10 or newer")
 
     def _verify_python(self) -> None:
         completed = self._runner(
@@ -468,7 +468,7 @@ def _find_uv() -> Path:
     value = shutil.which("uv")
     if value is None:
         raise BackendUnavailableError(
-            "uv 0.13.0 or newer is required for explicit analysis-runtime installation"
+            "uv 0.13.10 or newer is required for explicit analysis-runtime installation"
         )
     return Path(value)
 

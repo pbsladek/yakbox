@@ -217,6 +217,7 @@ async def open_speech_backend(
                 device=device or "cpu",
                 timeout_seconds=local_worker_timeout_seconds,
                 threads_per_process=local_threads_per_process,
+                conditioning_cache_size=local_conditioning_cache_size,
                 log_path=local_worker_log_path,
                 accelerator_lease=accelerator_lease,
             )
@@ -229,7 +230,10 @@ async def open_speech_backend(
                 LocalChatterboxService,
             )
 
-            yield LocalChatterboxService(device=device or "cpu")
+            yield LocalChatterboxService(
+                device=device or "cpu",
+                conditioning_cache_size=local_conditioning_cache_size,
+            )
         return
     if normalized in {"resemble", "cloud", "remote", "chatterbox-remote"}:
         raise BackendUnavailableError(

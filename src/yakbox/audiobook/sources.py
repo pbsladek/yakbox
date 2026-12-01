@@ -49,7 +49,7 @@ _SPEAKER_PATTERN = re.compile(
     rf"(?:NARRATORPROFILE(?P<narrator_profile>[a-z][a-z0-9_-]*))?"
     rf"(?:\s*-->)?"
 )
-_DIALOGUE_QUOTE_PATTERN = re.compile(r'"[^"\n]+"|“[^”\n]+”|«[^»\n]+»')
+DIALOGUE_QUOTE_PATTERN = re.compile(r'"[^"\n]+"|“[^”\n]+”|«[^»\n]+»')
 _ATTRIBUTION_VERBS = frozenset(
     {
         "added",
@@ -429,7 +429,12 @@ def normalize_sources(
 
 def apply_pronunciations(text: str, pronunciations: Path | None = None) -> str:
     """Apply the approved manifest pronunciation rules to explicit speech text."""
-    return _apply_pronunciations(text, _load_pronunciations(pronunciations))
+    rules = _load_pronunciations(pronunciations)
+    return (
+        _apply_pronunciations(unicodedata.normalize("NFC", text), rules)
+        if rules
+        else text
+    )
 
 
 def audit_pronunciations(
@@ -662,7 +667,7 @@ def _apply_dialogue_route(
 def _contains_dialogue_attribution(text: str) -> bool:
     """Return whether prose outside quote delimiters contains a known tag."""
     cursor = 0
-    for match in _DIALOGUE_QUOTE_PATTERN.finditer(text):
+    for match in DIALOGUE_QUOTE_PATTERN.finditer(text):
         if _dialogue_attribution_kind(text[cursor : match.start()]) is not None:
             return True
         cursor = match.end()
@@ -705,7 +710,7 @@ def _split_routed_dialogue(
     """Route quoted speech to a character and surrounding prose to narration."""
     if not event.speaker_explicit or event.speaker == "narrator":
         return (event,)
-    matches = tuple(_DIALOGUE_QUOTE_PATTERN.finditer(event.text))
+    matches = tuple(DIALOGUE_QUOTE_PATTERN.finditer(event.text))
     if not matches:
         return (event,)
 
@@ -1025,7 +1030,10 @@ def _build_chapter_item(
 
 
 def _apply_directives(source: str, *, path: Path, max_pause_ms: int) -> str:
-    if any(marker in source for marker in (_DIRECTIVE_GAP, _SPEAKER_SENTINEL)):
+    if any(
+        marker in source
+        for marker in (_DIRECTIVE_GAP, _SPEAKER_SENTINEL, _PAUSE_SENTINEL)
+    ):
         raise ValidationError(f"{path}: source contains a reserved directive marker")
     _validate_directive_tokens(source, path)
     source = _SPEAKER_DIRECTIVE.sub(
@@ -1159,7 +1167,11 @@ def _pause_replacement(
         raise ValidationError(
             f"{path}:{line}: pause cannot appear inside a speech region"
         )
-    milliseconds = int(match.group("ms") or "-1")
+    raw_length = match.group("ms") or "-1"
+    try:
+        milliseconds = int(raw_length)
+    except ValueError as error:
+        raise ValidationError(f"{path}:{line}: invalid pause duration") from error
     if not 0 <= milliseconds <= max_pause_ms:
         raise ValidationError(
             f"{path}:{line}: pause must be between 0 and {max_pause_ms} ms"
@@ -1215,11 +1227,11 @@ def _load_pronunciations(path: Path | None) -> tuple[Pronunciation, ...]:
         return ()
     try:
         raw = tomllib.loads(path.read_text(encoding="utf-8"))
-    except (OSError, tomllib.TOMLDecodeError) as error:
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
         raise ValidationError(
             f"Cannot read pronunciation file {path}: {error}"
         ) from error
-    if raw.get("schema_version") != 1:
+    if type(raw.get("schema_version")) is not int or raw["schema_version"] != 1:
         raise ValidationError("Pronunciation file requires schema_version = 1")
     unknown_root = set(raw) - {"schema_version", "terms"}
     if unknown_root:
@@ -1297,7 +1309,7 @@ def _read_dialogue_routes(path: Path) -> dict[str, object]:
         raise ValidationError(
             f'dialogue routes require "$schema" = "{schema_uri("dialogue-routes")}"'
         )
-    if raw.get("schema_version") != 1:
+    if type(raw.get("schema_version")) is not int or raw["schema_version"] != 1:
         raise ValidationError("Dialogue routes require schema_version = 1")
     unknown = set(raw) - {"$schema", "schema_version", "routes"}
     if unknown:
@@ -1332,7 +1344,7 @@ def _parse_dialogue_route(
     if not isinstance(enabled, bool):
         raise ValidationError(f"Dialogue route {index} enabled must be boolean")
     status = item.get("status") if enabled else "rejected"
-    if status not in {"suggested", "approved", "rejected"}:
+    if status not in ("suggested", "approved", "rejected"):
         raise ValidationError(f"Dialogue route {index} has invalid status")
     source_value = item.get("source")
     line = item.get("line")
@@ -1405,7 +1417,7 @@ def _pronunciation_is_approved(value: dict[str, object], index: int) -> bool:
     status = value.get("status")
     if not isinstance(enabled, bool):
         raise ValidationError(f"Pronunciation term {index} enabled must be boolean")
-    if status not in {"approved", "draft", "rejected"}:
+    if status not in ("approved", "draft", "rejected"):
         raise ValidationError(f"Pronunciation term {index} has invalid status")
     return enabled and status == "approved"
 
@@ -1445,17 +1457,19 @@ def _validate_pronunciation_modes(
     case_mode: object,
     index: int,
 ) -> None:
-    if match_mode not in {"whole_word", "substring"}:
+    if match_mode not in ("whole_word", "substring"):
         raise ValidationError(
             f"Pronunciation term {index} match must be whole_word or substring"
         )
-    if case_mode not in {"sensitive", "insensitive"}:
+    if case_mode not in ("sensitive", "insensitive"):
         raise ValidationError(
             f"Pronunciation term {index} case must be sensitive or insensitive"
         )
 
 
 def _apply_pronunciations(text: str, rules: tuple[Pronunciation, ...]) -> str:
+    if not rules:
+        return text
     occupied = [False] * len(text)
     replacements: list[tuple[int, int, str]] = []
     for rule in rules:
@@ -1466,9 +1480,15 @@ def _apply_pronunciations(text: str, rules: tuple[Pronunciation, ...]) -> str:
                 match.end() - match.start()
             )
             replacements.append((match.start(), match.end(), rule.spoken))
-    for start, end, spoken in sorted(replacements, reverse=True):
-        text = f"{text[:start]}{spoken}{text[end:]}"
-    return text
+    if not replacements:
+        return text
+    parts: list[str] = []
+    cursor = 0
+    for start, end, spoken in sorted(replacements):
+        parts.extend((text[cursor:start], spoken))
+        cursor = end
+    parts.append(text[cursor:])
+    return "".join(parts)
 
 
 def _pronunciation_pattern(rule: Pronunciation) -> re.Pattern[str]:

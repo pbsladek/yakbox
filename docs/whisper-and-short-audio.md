@@ -29,8 +29,10 @@ immutable revision. `status`, `verify`, `path`, `doctor`, `build`, and
 
 Whisper results are cached by the audio digest, aligner fingerprint, language,
 time range, and a hash of the expected text. The default cache is
-`.yakbox/cache/whisper`; use `--no-cache` when measuring a cold run. Cached
-documents omit the expected manuscript and full transcript.
+`.yakbox/cache/whisper`. Commands that use this cache, such as
+`verify-manuscript` and `inspect-joins`, accept `--no-cache`. Standalone
+`inspect` and `reinspect` run fresh recognition. Cached documents omit the
+expected manuscript and full transcript.
 
 Run `yakbox doctor --whisper --deep` when you want to load the model and test
 the word-timestamp call. The normal doctor check reports the platform, Python
@@ -44,9 +46,10 @@ yakbox whisper inspect take.wav --expected "You first in?"
 yakbox --json whisper inspect take.wav --expected "You first in?"
 ```
 
-The report includes the recognized text, word times and probabilities, token
-diff, segment log probability, compression ratio, no-speech probability,
-temperature, language, speech islands, edge speech, and parser errors. It also
+The report includes the recognized text, word times and probabilities, a token
+diff when expected text is supplied, segment log probability, compression
+ratio, no-speech probability, temperature, language, speech islands, edge
+speech, and parser errors. It also
 shows an independently sampled best-of decode, its agreement score, timing drift, and
 the result of an expected-prompt sensitivity pass. Invalid numbers, missing
 words, out-of-bounds times, and nonmonotonic times are retained as rejection
@@ -69,6 +72,9 @@ yakbox whisper reinspect paragraph.wav \
 
 This uses Whisper's clip-timestamp path. Times in the report remain relative to
 the original audio, so they can be compared directly with an editor timeline.
+Detected speech regions are bounded to the selected window. The
+`edge_speech` report includes detected speech before the first and after
+the last word, along with the raw timestamp gaps that include silence.
 
 ## Qualify synthesized voice profiles
 
@@ -103,6 +109,11 @@ Pitch, accent, timbre, and speaking rate are descriptive only. They are not
 quality gates. Whisper also cannot prove that a performance is pleasant,
 emotionally appropriate, or free of every subtle artifact, so automated
 qualification supplements rather than replaces a short listening review.
+
+MLX Whisper processes one decode at a time per Yakbox process. The deadline
+includes time spent waiting. If a caller times out during native inference,
+the next decode waits for the running one to finish. A request that expires
+in the queue never starts inference.
 
 ## Verify a complete chapter
 

@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import errno
 import json
+import os
+import wave
 from pathlib import Path
 
 import pytest
 
 from yakbox._files import sha256_bytes, sha256_file
+from yakbox.audiobook import build as builds
 from yakbox.audiobook.cache import apply_cache_cleanup, plan_cache_cleanup
 from yakbox.errors import ArtifactError
 
@@ -114,3 +118,29 @@ def test_unpinned_corrupt_metadata_is_a_cleanup_candidate(
     assert not plan.candidates[0].valid
     assert apply_cache_cleanup(plan) == 1
     assert not audio.exists()
+
+
+@pytest.mark.parametrize("same_filesystem", [True, False])
+def test_cache_survives_replacement_of_chunk_staging_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, same_filesystem: bool
+) -> None:
+    staged = tmp_path / "chunk.wav"
+    with wave.open(str(staged), "wb") as writer:
+        writer.setparams((1, 2, 24000, 0, "NONE", "not compressed"))
+        writer.writeframes(bytes(480))
+    digest = sha256_file(staged)
+
+    def cross_device(_source: Path, _destination: Path) -> None:
+        raise OSError(errno.EXDEV, "different filesystems")
+
+    if not same_filesystem:
+        monkeypatch.setattr(os, "link", cross_device)
+    builds._store_cached_chunk(tmp_path, digest, staged)
+    cached = builds._cached_chunk(tmp_path, digest)
+    assert cached is not None
+    assert staged.samefile(cached) == same_filesystem
+    replacement = tmp_path / "normalized.wav"
+    replacement.write_bytes(b"normalized staging data")
+    replacement.replace(staged)
+    staged.unlink()
+    assert sha256_file(cached) == digest

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import wave
+from collections.abc import Generator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -19,6 +21,7 @@ _BOUNDARY_PAUSE_MS = {
     "explicit_pause": 0,
 }
 _JOIN_FADE_MS = 5
+_COPY_FRAMES = 64 * 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,45 +43,49 @@ class WavJoinBoundary:
     adjacent_to_explicit_pause: bool
 
 
-def wav_join_boundaries(
-    parts: tuple[WavJoinPart, ...],
-) -> tuple[WavJoinBoundary, ...]:
-    """Calculate every physical part transition using source frame counts."""
+@dataclass(frozen=True, slots=True)
+class WavPartTiming:
+    sample_rate: int
+    start_frame: int
+    end_frame: int
+    pause_after_frames: int
+
+
+def wav_part_timings(parts: tuple[WavJoinPart, ...]) -> Generator[WavPartTiming]:
+    """Read each compatible part once and count frames exactly as the writer does."""
     if not parts:
         raise ArtifactError("Synthesis produced no chunks")
-    sample_rate: int | None = None
-    elapsed_frames = 0
-    result: list[WavJoinBoundary] = []
+    params: tuple[int, int, int] | None = None
+    start = 0
     for index, part in enumerate(parts):
-        try:
-            with wave.open(str(part.path), "rb") as source:
-                current_rate = source.getframerate()
-                frame_count = source.getnframes()
-        except (OSError, EOFError, wave.Error) as error:
-            raise ArtifactError(f"Cannot read PCM WAV: {part.path}") from error
-        if sample_rate is None:
-            sample_rate = current_rate
-        elif current_rate != sample_rate:
-            raise ArtifactError("Synthesized chunks have incompatible WAV formats")
-        elapsed_frames += frame_count
-        if index >= len(parts) - 1:
-            continue
-        previous_end_seconds = elapsed_frames / current_rate
-        pause_ms = _boundary_pause(index, parts)
-        elapsed_frames += round(current_rate * pause_ms / 1_000)
-        result.append(
-            WavJoinBoundary(
-                part_index=index + 1,
-                previous_end_seconds=previous_end_seconds,
-                at_seconds=elapsed_frames / current_rate,
-                boundary=part.boundary,
-                inserted_pause_ms=pause_ms,
-                adjacent_to_explicit_pause=(
-                    part.explicit_pause or parts[index + 1].explicit_pause
-                ),
-            )
+        with _open_part(part.path, params) as (source, params):
+            rate = params[2]
+            frames = source.getnframes()
+            final_frames = min(1, frames)
+            source.setpos(frames - final_frames)
+            _read_frames(source, final_frames, final=True)
+        end = start + frames
+        pause = _pause_frames(rate, _boundary_pause(index, parts))
+        yield WavPartTiming(rate, start, end, pause)
+        start = end + pause
+
+
+def wav_join_boundaries(parts: tuple[WavJoinPart, ...]) -> tuple[WavJoinBoundary, ...]:
+    """Calculate every physical part transition using source frame counts."""
+    return tuple(
+        WavJoinBoundary(
+            part_index=index + 1,
+            previous_end_seconds=timing.end_frame / timing.sample_rate,
+            at_seconds=(timing.end_frame + timing.pause_after_frames)
+            / timing.sample_rate,
+            boundary=parts[index].boundary,
+            inserted_pause_ms=_boundary_pause(index, parts),
+            adjacent_to_explicit_pause=parts[index].explicit_pause
+            or parts[index + 1].explicit_pause,
         )
-    return tuple(result)
+        for index, timing in enumerate(wav_part_timings(parts))
+        if index + 1 < len(parts)
+    )
 
 
 def concatenate_wavs(
@@ -91,15 +98,18 @@ def concatenate_wavs(
 
     if not parts:
         raise ArtifactError("Synthesis produced no chunks")
-    params: tuple[int, int, int] | None = None
     with (
         atomic_output_path(destination, overwrite=overwrite) as temporary,
+        _open_part(parts[0].path, None) as (source, params),
         wave.open(str(temporary), "wb") as writer,
     ):
-        for index, part in enumerate(parts):
-            params = _append_part(writer, part, index, parts, params)
-    if params is None:
-        raise ArtifactError("Synthesis produced no readable WAV chunks")
+        writer.setnchannels(params[0])
+        writer.setsampwidth(params[1])
+        writer.setframerate(params[2])
+        _append_part(writer, source, 0, parts)
+        for index, part in enumerate(parts[1:], 1):
+            with _open_part(part.path, params) as (following, _):
+                _append_part(writer, following, index, parts)
 
 
 def write_silence(
@@ -110,7 +120,14 @@ def write_silence(
     channels: int = 1,
     sample_width: int = 2,
 ) -> None:
-    remaining = int(sample_rate * milliseconds / 1_000)
+    if (
+        milliseconds < 0
+        or sample_rate < 1
+        or channels < 1
+        or sample_width not in {1, 2, 3, 4}
+    ):
+        raise ArtifactError("Invalid PCM WAV silence duration or format")
+    remaining = _pause_frames(sample_rate, milliseconds)
     with (
         atomic_output_path(path, overwrite=True) as temporary,
         wave.open(str(temporary), "wb") as writer,
@@ -119,7 +136,7 @@ def write_silence(
         writer.setsampwidth(sample_width)
         writer.setframerate(sample_rate)
         silence = _silence_bytes(
-            min(64 * 1024, remaining),
+            min(_COPY_FRAMES, remaining),
             channels=channels,
             sample_width=sample_width,
         )
@@ -130,46 +147,59 @@ def write_silence(
             remaining -= frames
 
 
+def _pause_frames(rate: int, milliseconds: int) -> int:
+    return rate * milliseconds // 1_000
+
+
+@contextmanager
+def _open_part(
+    path: Path, expected: tuple[int, int, int] | None
+) -> Generator[tuple[wave.Wave_read, tuple[int, int, int]]]:
+    try:
+        with wave.open(str(path), "rb") as source:
+            params = (
+                source.getnchannels(),
+                source.getsampwidth(),
+                source.getframerate(),
+            )
+            if params[2] < 1 or params[1] not in {1, 2, 3, 4}:
+                raise ArtifactError(f"Unsupported PCM WAV format: {path}")
+            if expected is not None and expected != params:
+                raise ArtifactError("Synthesized chunks have incompatible WAV formats")
+            yield source, params
+    except (OSError, EOFError, wave.Error) as error:
+        raise ArtifactError(f"Cannot process PCM WAV part: {path}") from error
+
+
+def _read_frames(source: wave.Wave_read, count: int, *, final: bool = False) -> bytes:
+    data = source.readframes(count + final)
+    if len(data) != count * source.getnchannels() * source.getsampwidth():
+        raise ArtifactError("Synthesized WAV part has truncated frames")
+    return data
+
+
 def _append_part(
     writer: wave.Wave_write,
-    part: WavJoinPart,
+    source: wave.Wave_read,
     index: int,
     parts: tuple[WavJoinPart, ...],
-    params: tuple[int, int, int] | None,
-) -> tuple[int, int, int]:
-    with wave.open(str(part.path), "rb") as source:
-        current = (
-            source.getnchannels(),
-            source.getsampwidth(),
-            source.getframerate(),
-        )
-        if params is None:
-            writer.setnchannels(current[0])
-            writer.setsampwidth(current[1])
-            writer.setframerate(current[2])
-        elif params != current:
-            raise ArtifactError("Synthesized chunks have incompatible WAV formats")
-        frames = source.readframes(source.getnframes())
-    if not part.explicit_pause:
-        frames = _fade_chunk_edges(
-            frames,
-            channels=current[0],
-            sample_width=current[1],
-            sample_rate=current[2],
-            fade_in=index > 0,
-            fade_out=index < len(parts) - 1,
-        )
-    writer.writeframesraw(frames)
+) -> None:
+    explicit_pause = parts[index].explicit_pause
+    _copy_part(
+        source,
+        writer,
+        fade_in=not explicit_pause and index > 0,
+        fade_out=not explicit_pause and index < len(parts) - 1,
+    )
     pause_ms = _boundary_pause(index, parts)
     if pause_ms:
         writer.writeframesraw(
             _silence_bytes(
-                int(current[2] * pause_ms / 1_000),
-                channels=current[0],
-                sample_width=current[1],
+                _pause_frames(source.getframerate(), pause_ms),
+                channels=source.getnchannels(),
+                sample_width=source.getsampwidth(),
             )
         )
-    return current
 
 
 def _boundary_pause(index: int, parts: tuple[WavJoinPart, ...]) -> int:
@@ -186,60 +216,42 @@ def boundary_pause_milliseconds(boundary: str) -> int:
     return _BOUNDARY_PAUSE_MS.get(boundary, 0)
 
 
-def _fade_chunk_edges(
-    frames: bytes,
+def _copy_part(
+    source: wave.Wave_read,
+    writer: wave.Wave_write,
     *,
-    channels: int,
-    sample_width: int,
-    sample_rate: int,
     fade_in: bool,
     fade_out: bool,
-) -> bytes:
-    if sample_width not in {1, 2, 3, 4} or not (fade_in or fade_out):
-        return frames
-    frame_size = channels * sample_width
-    total_frames = len(frames) // frame_size
-    fade_frames = min(int(sample_rate * _JOIN_FADE_MS / 1_000), total_frames // 2)
-    if fade_frames < 1:
-        return frames
-    output = bytearray(frames)
-    if fade_in:
-        _scale_pcm_edge(
-            output,
-            start_frame=0,
-            fade_frames=fade_frames,
-            channels=channels,
-            sample_width=sample_width,
-            fade_in=True,
-        )
-    if fade_out:
-        _scale_pcm_edge(
-            output,
-            start_frame=total_frames - fade_frames,
-            fade_frames=fade_frames,
-            channels=channels,
-            sample_width=sample_width,
-            fade_in=False,
-        )
-    return bytes(output)
-
-
-def _scale_pcm_edge(
-    output: bytearray,
-    *,
-    start_frame: int,
-    fade_frames: int,
-    channels: int,
-    sample_width: int,
-    fade_in: bool,
 ) -> None:
+    total = source.getnframes()
+    fade = min(_pause_frames(source.getframerate(), _JOIN_FADE_MS), total // 2)
+    leading = fade if fade_in else 0
+    trailing = fade if fade_out else 0
+    if leading:
+        writer.writeframesraw(_read_faded_edge(source, leading, fade_in=True))
+    remaining = total - leading - trailing
+    while remaining:
+        count = min(remaining, _COPY_FRAMES)
+        writer.writeframesraw(_read_frames(source, count))
+        remaining -= count
+    if trailing:
+        writer.writeframesraw(_read_faded_edge(source, trailing, fade_in=False))
+    _read_frames(source, 0, final=True)
+
+
+def _read_faded_edge(
+    source: wave.Wave_read, fade_frames: int, *, fade_in: bool
+) -> bytearray:
+    output = bytearray(_read_frames(source, fade_frames))
+    channels, sample_width = source.getnchannels(), source.getsampwidth()
     frame_size = channels * sample_width
     for frame_offset in range(fade_frames):
         scale = _fade_scale(frame_offset, fade_frames, fade_in)
-        frame_start = (start_frame + frame_offset) * frame_size
+        frame_start = frame_offset * frame_size
         for channel in range(channels):
             start = frame_start + channel * sample_width
             _scale_pcm_sample(output, start, sample_width, scale)
+    return output
 
 
 def _fade_scale(frame: int, total: int, fade_in: bool) -> float:

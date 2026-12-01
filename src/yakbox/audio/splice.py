@@ -89,13 +89,10 @@ def splice_wav_region(
             round(end_seconds * source.sample_rate),
             replacement,
         )
-        prepared = _prepare_replacements(reader, source, (item,))
-        frames = _render_replacements(
-            reader, source, prepared, destination, overwrite=overwrite, single=True
+        frames, evidence = _render_replacements(
+            reader, source, (item,), destination, overwrite=overwrite, single=True
         )
-        return replace(
-            prepared[0][2], output_duration_seconds=frames / source.sample_rate
-        )
+        return replace(evidence[0], output_duration_seconds=frames / source.sample_rate)
 
 
 def splice_wav_regions(
@@ -117,9 +114,10 @@ def splice_wav_regions(
     if len({item.repair_id for item in ordered}) != len(ordered):
         raise ArtifactError("Multi-repair splice IDs must be unique")
     with _source_wave(original) as (reader, source):
-        prepared = _prepare_replacements(reader, source, ordered)
-        _render_replacements(reader, source, prepared, destination, overwrite=overwrite)
-        return tuple(item[2] for item in prepared)
+        _, evidence = _render_replacements(
+            reader, source, ordered, destination, overwrite=overwrite
+        )
+        return evidence
 
 
 @contextmanager
@@ -145,31 +143,23 @@ def _source_wave(path: Path) -> Generator[tuple[wave.Wave_read, _Wave]]:
         raise ArtifactError(f"Cannot process PCM WAV: {path}") from error
 
 
-def _prepare_replacements(
-    reader: wave.Wave_read,
-    source: _Wave,
-    replacements: tuple[FrameReplacement, ...],
-) -> list[tuple[FrameReplacement, tuple[int, ...], AdaptiveSpliceEvidence]]:
-    prepared: list[
-        tuple[FrameReplacement, tuple[int, ...], AdaptiveSpliceEvidence]
-    ] = []
+def _validate_intervals(
+    replacements: tuple[FrameReplacement, ...], frames: int
+) -> None:
     previous_end = 0
     for item in replacements:
         if item.start_frame < previous_end:
             raise ArtifactError("Multi-repair frame intervals overlap")
-        if item.end_frame > source.frame_count:
+        if item.end_frame > frames:
             raise ArtifactError("Multi-repair interval falls outside the base WAV")
-        prepared.append(_prepare_one(reader, source, item, previous_end))
         previous_end = item.end_frame
-    return prepared
 
 
 def _prepare_one(
     reader: wave.Wave_read,
     source: _Wave,
     item: FrameReplacement,
-    previous_end: int,
-) -> tuple[FrameReplacement, tuple[int, ...], AdaptiveSpliceEvidence]:
+) -> tuple[tuple[int, ...], AdaptiveSpliceEvidence]:
     insert = _read_wave(item.audio)
     if (source.channels, source.sample_width, source.sample_rate) != (
         insert.channels,
@@ -179,22 +169,16 @@ def _prepare_one(
         raise ArtifactError("Repair splice WAV formats are incompatible")
     context_frames = max(1, round(source.sample_rate * _CONTEXT_MS / 1_000))
     left = read_region(
-        reader, max(previous_end, item.start_frame - context_frames), item.start_frame
+        reader, max(0, item.start_frame - context_frames), item.start_frame
     )
     right = read_region(
         reader, item.end_frame, min(source.frame_count, item.end_frame + context_frames)
     )
-    context_left = read_region(
-        reader, max(0, item.start_frame - context_frames), item.start_frame
-    )
     matched, gain, smoothing, before, after, context_ratio = _match_replacement(
-        insert.samples, context_left + right, source=source
+        insert.samples, left + right, source=source
     )
     trimmed, leading_trim, trailing_trim = _trim_to_quiet_edges(
         matched, channels=source.channels, sample_rate=source.sample_rate
-    )
-    leading = _crossfade_frames(
-        left, trimmed, channels=source.channels, sample_rate=source.sample_rate
     )
     trailing = _crossfade_frames(
         trimmed, right, channels=source.channels, sample_rate=source.sample_rate
@@ -207,22 +191,24 @@ def _prepare_one(
         smoothing,
         leading_trim * 1_000 / source.sample_rate,
         trailing_trim * 1_000 / source.sample_rate,
-        leading * 1_000 / source.sample_rate,
+        0.0,
         trailing * 1_000 / source.sample_rate,
         len(trimmed) / source.channels / source.sample_rate,
     )
-    return item, trimmed, evidence
+    return trimmed, evidence
 
 
 def _render_replacements(
     reader: wave.Wave_read,
     source: _Wave,
-    prepared: list[tuple[FrameReplacement, tuple[int, ...], AdaptiveSpliceEvidence]],
+    replacements: tuple[FrameReplacement, ...],
     destination: Path,
     *,
     overwrite: bool,
     single: bool = False,
-) -> int:
+) -> tuple[int, tuple[AdaptiveSpliceEvidence, ...]]:
+    _validate_intervals(replacements, source.frame_count)
+
     def overlap(left: tuple[int, ...], right: tuple[int, ...]) -> int:
         return _crossfade_frames(
             left, right, channels=source.channels, sample_rate=source.sample_rate
@@ -256,19 +242,30 @@ def _render_replacements(
             mix=mix,
         )
         cursor = 0
-        for item, samples, _ in prepared:
-            stream.append_region(reader, cursor, item.start_frame)
-            stream.append_samples(samples)
+        evidence: list[AdaptiveSpliceEvidence] = []
+        ms_per_frame = 1_000 / source.sample_rate
+        for item in replacements:
+            gap_overlap = stream.append_region(reader, cursor, item.start_frame)
+            if evidence:
+                evidence[-1] = replace(
+                    evidence[-1], trailing_crossfade_ms=gap_overlap * ms_per_frame
+                )
+            samples, measured = _prepare_one(reader, source, item)
+            leading = stream.append_samples(samples)
+            evidence.append(
+                replace(measured, leading_crossfade_ms=leading * ms_per_frame)
+            )
             cursor = item.end_frame
         trailing = (
-            round(prepared[0][2].trailing_crossfade_ms * source.sample_rate / 1_000)
-            if single
-            else None
+            round(evidence[-1].trailing_crossfade_ms / ms_per_frame) if single else None
         )
-        stream.append_region(
+        actual = stream.append_region(
             reader, cursor, source.frame_count, overlap_frames=trailing
         )
-        return stream.finish()
+        evidence[-1] = replace(
+            evidence[-1], trailing_crossfade_ms=actual * ms_per_frame
+        )
+        return stream.finish(), tuple(evidence)
 
 
 def _match_replacement(
@@ -279,7 +276,7 @@ def _match_replacement(
 ) -> tuple[tuple[int, ...], float, float, float, float, float]:
     context_rms = _rms(context)
     replacement_rms = _rms(samples)
-    ratio = context_rms / replacement_rms if replacement_rms else 1.0
+    ratio = context_rms / replacement_rms if context and replacement_rms else 1.0
     maximum = 10 ** (_MAXIMUM_GAIN_DB / 20)
     ratio = max(1 / maximum, min(maximum, ratio))
     gain_db = 20 * math.log10(ratio) if ratio > 0 else 0.0
@@ -287,7 +284,7 @@ def _match_replacement(
     before_ratio = _high_frequency_ratio(samples, source.channels)
     smoothing = 0.0
     transformed = samples
-    if before_ratio > context_ratio * 1.25 and before_ratio > 0:
+    if context and before_ratio > context_ratio * 1.25:
         smoothing = min(0.35, (before_ratio - context_ratio) / before_ratio * 0.5)
         transformed = _smooth(transformed, channels=source.channels, amount=smoothing)
     peak_limit = (1 << (source.sample_width * 8 - 1)) - 1
@@ -442,20 +439,12 @@ def _read_wave(path: Path) -> _Wave:
             rate = reader.getframerate()
             if reader.getcomptype() != "NONE" or width not in {1, 2, 3, 4}:
                 raise ArtifactError("Adaptive repair splice requires PCM WAV audio")
-            frames = reader.readframes(reader.getnframes())
+            if reader.getnframes() == 0:
+                raise ArtifactError("Repair replacement WAV is empty")
+            samples = read_region(reader, 0, reader.getnframes())
     except (OSError, EOFError, wave.Error) as error:
         raise ArtifactError(f"Cannot read PCM WAV: {path}") from error
-    samples = tuple(
-        _decode_sample(frames[index : index + width], width)
-        for index in range(0, len(frames), width)
-    )
     return _Wave(channels, width, rate, samples)
-
-
-def _decode_sample(value: bytes, width: int) -> int:
-    return (
-        value[0] - 128 if width == 1 else int.from_bytes(value, "little", signed=True)
-    )
 
 
 __all__ = [

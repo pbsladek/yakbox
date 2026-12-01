@@ -12,7 +12,7 @@ import yakbox.audiobook.build as builds
 from yakbox._files import sha256_file
 from yakbox.audiobook import load_manifest, normalize_sources, plan_audiobook
 from yakbox.audiobook.manifest import AudiobookManifest
-from yakbox.audiobook.planner import PlanNode
+from yakbox.audiobook.planner import BuildStage, PlanNode
 from yakbox.errors import BuildError
 from yakbox.speech.models import SpeechSynthesisRequest
 from yakbox.speech.services import FakeSpeechService
@@ -169,3 +169,75 @@ def test_failed_node_recovery_ignores_torn_tail_and_non_failure_records(
     journal.unlink()
     with pytest.raises(BuildError, match="Cannot read run journal"):
         builds._failed_node_ids(journal)
+
+
+@pytest.mark.parametrize("resolution", ["node_completed", "node_reused"])
+def test_failed_node_selector_forgets_recovered_nodes(
+    tmp_path: Path, resolution: str
+) -> None:
+    journal = builds.RunJournal(tmp_path / "journal.ndjson", "run-1")
+    journal.append("node_failed", node_id="recovered")
+    journal.append("run_resumed")
+    journal.append(resolution, node_id="recovered")
+    journal.append("node_failed", node_id="still-failed")
+    assert builds._failed_node_ids(journal.path) == {"still-failed"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("damage", ["utf8", "truncated-wave"])
+async def test_synthesis_cache_rejects_damaged_entries(
+    tmp_path: Path, damage: str
+) -> None:
+    source = tmp_path / "part.wav"
+    request = SpeechSynthesisRequest(text="A test.", voice="narrator")
+    await FakeSpeechService().synthesize_to_file(request, source)
+    fingerprint = "c" * 64
+    if damage == "truncated-wave":
+        source.write_bytes(source.read_bytes()[:-2])
+    builds._store_cached_chunk(tmp_path, fingerprint, source)
+    if damage == "utf8":
+        _, metadata = builds._chunk_cache_paths(tmp_path, fingerprint)
+        metadata.write_bytes(b"\xff")
+    assert builds._cached_chunk(tmp_path, fingerprint) is None
+
+
+def test_materializing_cache_keeps_previous_destination_on_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "cache.wav"
+    destination = tmp_path / "part.wav"
+    source.write_bytes(b"cached")
+    destination.write_bytes(b"existing")
+
+    def failed_copy(_source: Path, _destination: Path, *, overwrite: bool) -> None:
+        assert overwrite
+        raise OSError("out of space")
+
+    monkeypatch.setattr(builds, "copy_audio", failed_copy)
+    with pytest.raises(OSError, match="out of space"):
+        builds._materialize_cached_chunk(source, destination)
+    assert destination.read_bytes() == b"existing"
+
+
+@pytest.mark.parametrize("payload", [b"[]", b"\xff"])
+def test_release_verification_rejects_unreadable_report_object(
+    tmp_path: Path, payload: bytes
+) -> None:
+    report = tmp_path / "verification.json"
+    report.write_bytes(payload)
+    report.with_suffix(".json.artifact.json").write_text("{}")
+    node = PlanNode(
+        id="one:verify_manuscript",
+        stage=BuildStage.VERIFY_MANUSCRIPT,
+        chapter_id="one",
+        fingerprint="a" * 64,
+        dependencies=(),
+        output=report,
+    )
+    issues = builds._release_verification_issues(
+        node,
+        artifact_root=tmp_path,
+        target_name="default",
+        expected_voices=("narrator",),
+    )
+    assert issues == (f"invalid manuscript verification artifact: {report}",)
