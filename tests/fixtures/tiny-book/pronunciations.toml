@@ -1,0 +1,7 @@
+schema_version = 1
+
+[[terms]]
+written = "short"
+spoken = "brief"
+status = "approved"
+enabled = true

@@ -31,8 +31,7 @@ def _append(storage: _Tensor | None, states: _Tensor, start: int, end: int) -> _
 def decoder_cache_factory() -> Callable[[int], object]:
     """Load Transformers lazily and create an independent cache per utterance."""
     cache_utils = importlib.import_module("transformers.cache_utils")
-    # The base class is optional. Keep the tensor contract structural so this
-    # adapter can be checked with or without PyTorch and Transformers installed.
+    # Structural typing keeps PyTorch and Transformers optional.
     dynamic_layer: Any = cache_utils.DynamicLayer
 
     class BlockLayer(dynamic_layer):

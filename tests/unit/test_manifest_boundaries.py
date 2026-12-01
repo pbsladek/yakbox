@@ -137,3 +137,19 @@ def test_manifest_lookup_reports_unknown_profiles_and_voices(
         manifest.profile("missing")
     with pytest.raises(ValidationError, match="Unknown logical voice"):
         manifest.voice("missing")
+
+
+@pytest.mark.parametrize(
+    "output_root", ["build/yakbox", "build", "build/yakbox/nested"]
+)
+def test_target_output_directories_must_be_disjoint(
+    book_workspace: Path, output_root: str
+) -> None:
+    path = book_workspace / "yakbox.toml"
+    with path.open("a") as stream:
+        stream.write(
+            '\n[targets.alternate]\nprofile = "default"\n'
+            f'output_root = "{output_root}"\n'
+        )
+    with pytest.raises(ValidationError, match="overlapping output roots"):
+        manifests.load_manifest(path)

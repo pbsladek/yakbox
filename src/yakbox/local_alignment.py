@@ -187,8 +187,7 @@ class MlxWhisperAligner:
         clip: tuple[float, float] | None,
     ) -> AlignmentResult:
         module = self._load_module()
-        # The real loader accepts a decoded NumPy array. Decode once for all
-        # independent passes while retaining the injected adapter boundary.
+        # All recognition passes can reuse the same decoded audio.
         audio_input: object = str(audio)
         if getattr(module, "__name__", None) == "mlx_whisper":
             loader = importlib.import_module("mlx_whisper.audio")
@@ -333,8 +332,7 @@ class MlxWhisperAligner:
         audio_input: object,
         options: dict[str, object],
     ) -> Mapping[str, object]:
-        # Expected text is deliberately absent: prompted passes never populate
-        # or satisfy independent recognition evidence.
+        # Independent recognition must be reusable across expected transcripts.
         key = (sha256_file(audio), json.dumps(options, sort_keys=True))
         cached = self._authority_cache.get(key)
         if cached is not None:

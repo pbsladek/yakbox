@@ -10,6 +10,7 @@ import pytest
 from click.testing import CliRunner
 from jsonschema import ValidationError as SchemaError
 from tests.schema_helpers import validate_contract
+from tests.support.model_files import snapshot_files
 
 from yakbox import chatterbox_models
 from yakbox.chatterbox_models import (
@@ -22,42 +23,6 @@ from yakbox.cli import main
 from yakbox.errors import ModelIntegrityError, ValidationError
 from yakbox.speech.fingerprints import speech_request_fingerprint
 from yakbox.speech.models import ChatterboxSynthesisOptions, SpeechSynthesisRequest
-
-
-def snapshot_files(root: Path, variant: str = "original") -> Path:
-    root.mkdir(parents=True)
-    names = {
-        "original": (
-            "ve.safetensors",
-            "t3_cfg.safetensors",
-            "s3gen.safetensors",
-            "tokenizer.json",
-            "conds.pt",
-        ),
-        "turbo": (
-            "ve.safetensors",
-            "t3_turbo_v1.safetensors",
-            "s3gen_meanflow.safetensors",
-            "tokenizer_config.json",
-        ),
-        "mlx-turbo": (
-            "config.json",
-            "weights.safetensors",
-            "conds.safetensors",
-            "tokenizer_config.json",
-            "s3tokenizer/model.safetensors",
-        ),
-    }[variant]
-    for name in names:
-        (root / name).parent.mkdir(parents=True, exist_ok=True)
-        (root / name).write_bytes(
-            b'{"model_type":"chatterbox_turbo"}'
-            if name == "config.json"
-            else b"{}"
-            if name.endswith(".json")
-            else b"model fixture"
-        )
-    return root
 
 
 def test_mlx_snapshot_requires_main_weights_in_addition_to_conditioning(

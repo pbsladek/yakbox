@@ -11,7 +11,7 @@ import pytest
 
 from yakbox.audio.measurements import QualityCapture
 from yakbox.audio.processes import run_command, run_media
-from yakbox.audiobook.journal import target_lock
+from yakbox.audiobook.journal import target_lock, target_locked
 from yakbox.errors import ArtifactError
 
 _SLEEP_SCRIPT = (
@@ -185,7 +185,7 @@ def test_event_loop_shutdown_drains_writers_before_releasing_the_lock(
             loop.call_soon_threadsafe(started.set)
             if not release.wait(5):
                 raise RuntimeError("Writer was not released")
-            observed.append((tmp_path / "locks/default.lock").exists())
+            observed.append(target_locked(tmp_path, "default"))
 
         async def build() -> None:
             with target_lock(tmp_path, "default"):
@@ -202,7 +202,7 @@ def test_event_loop_shutdown_drains_writers_before_releasing_the_lock(
     finally:
         release.set()
     assert observed == [True]
-    assert not (tmp_path / "locks/default.lock").exists()
+    assert not target_locked(tmp_path, "default")
 
 
 def test_reader_failure_is_reported_to_the_caller() -> None:

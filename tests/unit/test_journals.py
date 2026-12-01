@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 from tests.schema_helpers import validate_contract
 
-from yakbox.audiobook.journal import RunJournal, target_lock
+from yakbox.audiobook.journal import RunJournal, target_lock, target_locked
 from yakbox.errors import BuildError
 
 
@@ -84,3 +86,24 @@ def test_journal_rejects_a_boolean_schema_version(tmp_path: Path) -> None:
     path.write_text(json.dumps(event) + "\n")
     with pytest.raises(BuildError, match="Unsupported journal record 1"):
         journal.events()
+
+
+def test_lock_recovers_from_abrupt_process_exit(tmp_path: Path) -> None:
+    state, output = tmp_path / "state", tmp_path / "artifacts"
+    script = (
+        "import os,sys\nfrom pathlib import Path\n"
+        "from yakbox.audiobook.journal import target_lock\n"
+        "with target_lock(Path(sys.argv[1]),'default',output_root=Path(sys.argv[2])):\n"
+        "    os._exit(0)\n"
+    )
+    subprocess.run(  # noqa: S603 - fixed crash fixture with temporary paths
+        [sys.executable, "-c", script, str(state), str(output)], check=True, timeout=10
+    )
+    assert not target_locked(state, "default")
+    with target_lock(state, "default", output_root=output):
+        assert target_locked(state, "default")
+        with (
+            pytest.raises(BuildError, match="locked"),
+            target_lock(tmp_path / "other", "different", output_root=output),
+        ):
+            pytest.fail("output directory has a live owner")

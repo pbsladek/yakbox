@@ -3,13 +3,12 @@ from __future__ import annotations
 import importlib
 import subprocess
 import sys
-import time
-import tracemalloc
 import wave
 from collections.abc import Callable
 from pathlib import Path
 
 import pytest
+from tests.support.benchmarks import measure_resources
 
 from yakbox.audio.crop import detect_speech_regions, wav_duration_seconds
 from yakbox.audio.inspect import AudioQualityPolicy, inspect_audio
@@ -32,22 +31,15 @@ def _write_constant_wave(path: Path, seconds: int) -> None:
 def test_ten_minute_duration_has_constant_memory_cost(tmp_path: Path) -> None:
     audio = tmp_path / "chapter.wav"
     _write_constant_wave(audio, 600)
-    tracemalloc.start()
-    started = time.perf_counter()
-    try:
+    with measure_resources() as usage:
         duration = wav_duration_seconds(audio)
-        elapsed = time.perf_counter() - started
-        _, peak = tracemalloc.get_traced_memory()
-    finally:
-        tracemalloc.stop()
     assert duration == 600
-    assert peak < 1024 * 1024
-    assert elapsed < 1
+    assert usage.peak_bytes < 1024 * 1024
+    assert usage.seconds < 1
 
 
 def test_large_tool_diagnostics_have_bounded_memory_cost() -> None:
-    tracemalloc.start()
-    try:
+    with measure_resources() as usage:
         result = run_command(
             [
                 sys.executable,
@@ -56,12 +48,9 @@ def test_large_tool_diagnostics_have_bounded_memory_cost() -> None:
             ],
             timeout=10,
         )
-        _, peak = tracemalloc.get_traced_memory()
-    finally:
-        tracemalloc.stop()
     assert result.returncode == 0
     assert len(result.stderr) <= 64 * 1024
-    assert peak < 2 * 1024 * 1024
+    assert usage.peak_bytes < 2 * 1024 * 1024
 
 
 def test_policy_changes_launch_one_probe_and_one_signal_scan(
@@ -102,16 +91,12 @@ def test_long_chapter_repair_has_bounded_python_memory(tmp_path: Path) -> None:
     )
     _write_constant_wave(source, 600)
     _write_constant_wave(replacement, 1)
-    tracemalloc.start()
-    try:
+    with measure_resources() as usage:
         splice_wav_region(
             source, replacement, output, start_seconds=299, end_seconds=300
         )
-        _, peak = tracemalloc.get_traced_memory()
-    finally:
-        tracemalloc.stop()
     assert 599 < wav_duration_seconds(output) <= 600
-    assert peak < 8 * 1024 * 1024
+    assert usage.peak_bytes < 8 * 1024 * 1024
 
 
 def test_signal_detection_does_not_expand_a_chapter_into_python_frames(
@@ -119,12 +104,8 @@ def test_signal_detection_does_not_expand_a_chapter_into_python_frames(
 ) -> None:
     source = tmp_path / "chapter.wav"
     _write_constant_wave(source, 120)
-    tracemalloc.start()
-    try:
+    with measure_resources() as usage:
         regions = detect_speech_regions(source)
-        _, peak = tracemalloc.get_traced_memory()
-    finally:
-        tracemalloc.stop()
     assert len(regions) == 1
     assert regions[0].end_seconds == 120
-    assert peak < 1024 * 1024
+    assert usage.peak_bytes < 1024 * 1024

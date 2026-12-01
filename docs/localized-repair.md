@@ -210,3 +210,7 @@ assembly order without assigning new seeds to every unchanged passage after it.
 If a paragraph itself is split into several model-sized chunks, edits within
 that paragraph may still change the identities of its later pieces. Other
 paragraphs remain reusable.
+
+Concurrent approvals for different chunks of the same target are merged.
+Yakbox verifies the candidate audio digest before publishing the approval.
+Approving the same candidate for two chunks stores one copy of its audio.

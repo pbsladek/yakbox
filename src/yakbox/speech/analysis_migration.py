@@ -257,7 +257,6 @@ def write_manifest_migration(
         source, destination=destination, backup=backup
     )
     payload = render_manifest_toml(preview.draft_manifest)
-    # Parse and revalidate the exact bytes before making any filesystem change.
     parsed = tomllib.loads(payload.decode("utf-8"))
     parse_draft_manifest_speech_analysis(parsed)
     pronunciation_path, pronunciation_bytes = _pronunciation_output(preview, target)

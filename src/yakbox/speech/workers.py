@@ -17,6 +17,8 @@ from typing import TextIO, cast
 from yakbox._files import atomic_write_json
 from yakbox.errors import BackendUnavailableError, BuildError, ValidationError
 from yakbox.speech.accelerator import AcceleratorLease, accelerator_operation
+from yakbox.speech.artifact_codec import decode_artifact as _artifact_from_result
+from yakbox.speech.artifact_codec import encode_artifact as _artifact_result
 from yakbox.speech.capabilities import BackendCapabilities
 from yakbox.speech.models import (
     AudioFormat,
@@ -599,45 +601,8 @@ def _read_results(path: Path) -> tuple[dict[str, object], ...]:
     return tuple(items)
 
 
-def _artifact_result(artifact: SpeechArtifact) -> dict[str, object]:
-    return {
-        "path": str(artifact.path),
-        "backend": artifact.backend,
-        "voice": artifact.voice,
-        "output_format": artifact.output_format.value,
-        "bytes_written": artifact.bytes_written,
-        "sha256": artifact.sha256,
-        "duration_seconds": artifact.duration_seconds,
-        "sample_rate": artifact.sample_rate,
-    }
-
-
-def _artifact_from_result(result: dict[str, object]) -> SpeechArtifact:
-    return SpeechArtifact(
-        path=Path(str(result["path"])),
-        backend=str(result["backend"]),
-        voice=str(result["voice"]),
-        output_format=AudioFormat(str(result["output_format"])),
-        bytes_written=_required_int(result, "bytes_written"),
-        sha256=str(result["sha256"]),
-        duration_seconds=_float_or_none(result.get("duration_seconds")),
-        sample_rate=_int_or_none(result.get("sample_rate")),
-    )
-
-
 def _int_or_none(value: object) -> int | None:
     return value if isinstance(value, int) else None
-
-
-def _required_int(value: dict[str, object], key: str) -> int:
-    item = value.get(key)
-    if not isinstance(item, int):
-        raise BuildError(f"Local worker result field {key!r} must be an integer")
-    return item
-
-
-def _float_or_none(value: object) -> float | None:
-    return float(value) if isinstance(value, int | float) else None
 
 
 async def _terminate_process(process: asyncio.subprocess.Process) -> None:

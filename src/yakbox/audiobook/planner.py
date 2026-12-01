@@ -3,11 +3,17 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from dataclasses import asdict, dataclass
+from collections.abc import Iterator
+from dataclasses import asdict, dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
 
 from yakbox._files import sha256_file
+from yakbox.audiobook.backend import (
+    chunk_request,
+    phoneme_policy_fingerprint,
+    render_fingerprint,
+)
 from yakbox.audiobook.manifest import (
     AudiobookManifest,
     BackendProfile,
@@ -29,7 +35,7 @@ from yakbox.audiobook.sources import (
 )
 from yakbox.contracts import runtime_metadata
 from yakbox.errors import ValidationError
-from yakbox.fingerprints import backend_fingerprint, media_tool_fingerprint
+from yakbox.fingerprints import media_tool_fingerprint
 from yakbox.speech.short_utterances import classify_short_utterance
 
 
@@ -129,18 +135,78 @@ class PlanNode:
     chunk_attribution_contexts: tuple[tuple[AttributionContext, ...], ...] = ()
     chunk_repair_fingerprints: tuple[str | None, ...] = ()
 
+    _parts: tuple[SpeechChunk | PauseChunk, ...] = field(
+        default=(), init=False, compare=False, repr=False
+    )
+
+    def iter_parts(self) -> Iterator[SpeechChunk | PauseChunk]:
+        """Iterate typed chunks for rendering, including v1 SDK-constructed nodes."""
+        if self._parts:
+            yield from self._parts
+            return
+        for index, identity in enumerate(effective_chunk_ids(self)):
+            source = self.chunk_sources[index] if self.chunk_sources else None
+            if (milliseconds := self.pause_milliseconds(index)) is not None:
+                yield PauseChunk(identity, milliseconds, source)
+            else:
+                yield SpeechChunk(
+                    identity,
+                    self.chunks[index],
+                    source,
+                    self.chunk_boundaries[index]
+                    if self.chunk_boundaries
+                    else ChunkBoundary.END.value,
+                    self.chunk_routes[index]
+                    if self.chunk_routes
+                    else ChunkRoute(None, None),
+                    self.chunk_short_utterances[index]
+                    if self.chunk_short_utterances
+                    else None,
+                    self.chunk_attribution_contexts[index]
+                    if self.chunk_attribution_contexts
+                    else (),
+                    self.chunk_repair_fingerprints[index]
+                    if self.chunk_repair_fingerprints
+                    else None,
+                    None,
+                )
+
+    def pause_milliseconds(self, index: int) -> int | None:
+        """Return the duration in milliseconds for a pause at this index."""
+        if self._parts:
+            part = self._parts[index]
+            return part.milliseconds if isinstance(part, PauseChunk) else None
+        if (
+            self.chunk_boundaries
+            and self.chunk_boundaries[index] != ChunkBoundary.EXPLICIT_PAUSE.value
+        ):
+            return None
+        match = re.fullmatch(r"__YAKBOX_PAUSE_MS=(\d+)__", self.chunks[index])
+        return int(match[1]) if match else None
+
 
 @dataclass(frozen=True, slots=True)
-class _PlannedSpeechChunks:
-    texts: tuple[str, ...]
-    ids: tuple[str, ...]
-    sources: tuple[SourceLocation, ...]
-    boundaries: tuple[str, ...]
-    routes: tuple[ChunkRoute, ...]
-    short_utterances: tuple[ShortUtteranceMarker | None, ...]
-    attribution_contexts: tuple[tuple[AttributionContext, ...], ...]
-    profile: BackendProfile
-    chunk_limit: int
+class SpeechChunk:
+    id: str
+    text: str
+    source: SourceLocation | None
+    boundary: str
+    route: ChunkRoute
+    short: ShortUtteranceMarker | None
+    contexts: tuple[AttributionContext, ...]
+    repair: str | None
+    request_fingerprint: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class PauseChunk:
+    id: str
+    milliseconds: int
+    source: SourceLocation | None
+
+    @property
+    def text(self) -> str:
+        return f"__YAKBOX_PAUSE_MS={self.milliseconds}__"
 
 
 @dataclass(frozen=True, slots=True)
@@ -183,69 +249,54 @@ class BuildPlan:
                     "dependencies": list(node.dependencies),
                     "output": path_value(node.output),
                     "chunks": [
-                        {
-                            "sha256": hashlib.sha256(chunk.encode()).hexdigest(),
-                            "id": chunk_id,
-                            "characters": len(chunk),
-                            "boundary": boundary,
-                            "speaker": route.speaker,
-                            "profile": route.profile,
-                            "performance": (
-                                {
-                                    "cfg_weight": route.cfg_weight,
-                                    "exaggeration": route.exaggeration,
-                                    "seed": route.seed,
-                                }
-                                if route.profile is not None
-                                else None
-                            ),
-                            "short_utterance": (
-                                asdict(short_utterance)
-                                if short_utterance is not None
-                                else None
-                            ),
-                            "repair_fingerprint": repair,
-                            "attribution_context": [
-                                {
-                                    "kind": context.kind.value,
-                                    "position": context.position.value,
-                                    "sha256": hashlib.sha256(
-                                        context.text.encode()
-                                    ).hexdigest(),
-                                }
-                                for context in attribution_context
-                            ],
-                            "source": {
-                                "path": path_value(source.path),
-                                "start_line": source.start_line,
-                                "end_line": source.end_line,
-                            },
-                        }
-                        for (
-                            chunk,
-                            chunk_id,
-                            source,
-                            boundary,
-                            route,
-                            short_utterance,
-                            attribution_context,
-                            repair,
-                        ) in zip(
-                            node.chunks,
-                            _chunk_ids(node),
-                            node.chunk_sources,
-                            _chunk_boundaries(node),
-                            _chunk_routes(node),
-                            _chunk_short_utterances(node),
-                            _chunk_attribution_contexts(node),
-                            _chunk_repairs(node),
-                            strict=True,
-                        )
+                        _chunk_document(part, root=root) for part in node.iter_parts()
                     ],
                 }
                 for node in self.nodes
             ],
         }
+
+
+def _chunk_document(
+    part: SpeechChunk | PauseChunk, *, root: Path | None
+) -> dict[str, object]:
+    speech = part if isinstance(part, SpeechChunk) else None
+    route = speech.route if speech is not None else ChunkRoute(None, None)
+    result: dict[str, object] = {
+        "sha256": hashlib.sha256(part.text.encode()).hexdigest(),
+        "id": part.id,
+        "characters": len(part.text),
+        "boundary": speech.boundary if speech else ChunkBoundary.EXPLICIT_PAUSE.value,
+        "speaker": route.speaker,
+        "profile": route.profile,
+        "performance": {
+            "cfg_weight": route.cfg_weight,
+            "exaggeration": route.exaggeration,
+            "seed": route.seed,
+        }
+        if route.profile is not None
+        else None,
+        "short_utterance": asdict(speech.short) if speech and speech.short else None,
+        "repair_fingerprint": speech.repair if speech else None,
+        "attribution_context": [
+            {
+                "kind": item.kind.value,
+                "position": item.position.value,
+                "sha256": hashlib.sha256(item.text.encode()).hexdigest(),
+            }
+            for item in (speech.contexts if speech else ())
+        ],
+    }
+    if part.source is not None:
+        path = part.source.path
+        if root is not None and path.is_relative_to(root):
+            path = path.relative_to(root)
+        result["source"] = {
+            "path": path.as_posix(),
+            "start_line": part.source.start_line,
+            "end_line": part.source.end_line,
+        }
+    return result
 
 
 def plan_audiobook(
@@ -294,91 +345,17 @@ def plan_audiobook(
     }
     nodes: list[PlanNode] = []
     for chapter in chapters:
-        chunk_items: list[str] = []
-        chunk_ids: list[str] = []
-        chunk_id_occurrences: dict[str, int] = {}
-        chunk_sources: list[SourceLocation] = []
-        chunk_boundaries: list[str] = []
-        chunk_routes: list[ChunkRoute] = []
-        chunk_short_utterances: list[ShortUtteranceMarker | None] = []
-        chunk_attribution_contexts: list[tuple[AttributionContext, ...]] = []
-        routed_profiles: list[BackendProfile] = []
-        routed_chunk_limits: list[int] = []
-        for item in chapter.segments:
-            if isinstance(item, SpeechSegment):
-                speech = _plan_speech_chunks(
-                    manifest,
-                    target,
-                    profile,
-                    item,
-                    chapter_key=chapter_keys[chapter.id],
-                )
-                chunk_items.extend(speech.texts)
-                chunk_ids.extend(
-                    _unique_chunk_ids(speech.ids, occurrences=chunk_id_occurrences)
-                )
-                chunk_sources.extend(speech.sources)
-                chunk_boundaries.extend(speech.boundaries)
-                chunk_routes.extend(speech.routes)
-                chunk_short_utterances.extend(speech.short_utterances)
-                chunk_attribution_contexts.extend(speech.attribution_contexts)
-                routed_profiles.append(speech.profile)
-                routed_chunk_limits.append(speech.chunk_limit)
-            elif isinstance(item, Pause):
-                _append_pause_chunk(
-                    chunk_items,
-                    chunk_ids,
-                    chunk_sources,
-                    chunk_boundaries,
-                    chunk_routes,
-                    short_utterances=chunk_short_utterances,
-                    attribution_contexts=chunk_attribution_contexts,
-                    pause=item,
-                )
-        chunks, ids, boundaries = (
-            tuple(chunk_items),
-            tuple(chunk_ids),
-            tuple(chunk_boundaries),
+        synthesis = _synthesis_node(
+            manifest,
+            target,
+            profile,
+            chapter,
+            chapter_key=chapter_keys[chapter.id],
+            approved=approved,
         )
-        routes, short_utterances, attribution_contexts = (
-            tuple(chunk_routes),
-            tuple(chunk_short_utterances),
-            tuple(chunk_attribution_contexts),
-        )
-        repairs = _planned_repairs(approved, ids, chunks, routes)
-        synthesis_fingerprint = _synthesis_fingerprint(
-            chapter.id,
-            chunks=chunks,
-            chunk_ids=ids,
-            boundaries=boundaries,
-            routes=routes,
-            short_utterances=short_utterances,
-            attribution_contexts=attribution_contexts,
-            repairs=repairs,
-            profiles=tuple(routed_profiles),
-            configured_chunk_limit=target.chunk_chars,
-            routed_chunk_limits=tuple(routed_chunk_limits),
-        )
-        raw_output = target.output_root / "raw" / f"{chapter.id}.wav"
-        synth_id = f"{chapter.id}:synthesize"
-        nodes.append(
-            PlanNode(
-                id=synth_id,
-                stage=BuildStage.SYNTHESIZE,
-                chapter_id=chapter.id,
-                fingerprint=synthesis_fingerprint,
-                dependencies=(),
-                output=raw_output,
-                chunks=chunks,
-                chunk_ids=ids,
-                chunk_sources=tuple(chunk_sources),
-                chunk_boundaries=boundaries,
-                chunk_routes=routes,
-                chunk_short_utterances=short_utterances,
-                chunk_attribution_contexts=attribution_contexts,
-                chunk_repair_fingerprints=repairs,
-            )
-        )
+        nodes.append(synthesis)
+        synth_id = synthesis.id
+        synthesis_fingerprint = synthesis.fingerprint
         master_fingerprint = _fingerprint(
             "master-v2",
             synthesis_fingerprint,
@@ -446,21 +423,61 @@ def plan_audiobook(
                 output=target.output_root / "reports" / f"{chapter.id}.inspection.json",
             )
         )
+    return _chapter_plan(
+        manifest,
+        document,
+        target.name,
+        profile.name,
+        tuple(nodes),
+        attribution_findings=attribution_findings,
+        complete_document=chapter_selector is None,
+    )
+
+
+def select_plan_chapters(
+    plan: BuildPlan,
+    manifest: AudiobookManifest,
+    document: NormalizedDocument,
+    ids: frozenset[str],
+) -> BuildPlan:
+    chapters = tuple(chapter for chapter in document.chapters if chapter.id in ids)
+    findings = _attribution_findings(manifest, chapters, manifest.profile(plan.profile))
+    return _chapter_plan(
+        manifest,
+        document,
+        plan.target,
+        plan.profile,
+        tuple(node for node in plan.nodes if node.chapter_id in ids),
+        attribution_findings=findings,
+        complete_document=False,
+    )
+
+
+def _chapter_plan(
+    manifest: AudiobookManifest,
+    document: NormalizedDocument,
+    target_name: str,
+    profile_name: str,
+    nodes: tuple[PlanNode, ...],
+    *,
+    attribution_findings: tuple[AttributionFinding, ...],
+    complete_document: bool,
+) -> BuildPlan:
     return BuildPlan(
         schema_version=1,
         target=target_name,
-        profile=profile.name,
+        profile=profile_name,
         document_sha256=document.sha256,
         fingerprint=_fingerprint(
             "audiobook-plan-v1",
             manifest.book.title,
             target_name,
-            profile.name,
+            profile_name,
             document.sha256,
             *(node.fingerprint for node in nodes),
         ),
-        nodes=tuple(nodes),
-        complete_document=chapter_selector is None,
+        nodes=nodes,
+        complete_document=complete_document,
         attribution_findings=attribution_findings,
     )
 
@@ -478,10 +495,16 @@ def _append_verification_node(
         return master_id, master_fingerprint
     verification_id = f"{chapter.id}:verify_manuscript"
     fingerprint = _fingerprint(
-        "verify-manuscript-v2",
+        "verify-manuscript-v3",
         master_fingerprint,
-        json.dumps(asdict(manifest.whisper_qa), sort_keys=True, default=str),
-        manifest.short_utterances.join_fingerprint,
+        manifest.book.language,
+        json.dumps(manifest.whisper_qa.manuscript_aliases),
+        manifest.short_utterances.alignment_backend,
+        manifest.short_utterances.alignment_model,
+        str(manifest.short_utterances.alignment_revision),
+        str(manifest.short_utterances.decode_consensus),
+        str(manifest.short_utterances.maximum_consensus_timing_delta_ms),
+        str(manifest.short_utterances.hallucination_silence_threshold),
     )
     node = PlanNode(
         id=verification_id,
@@ -497,118 +520,169 @@ def _append_verification_node(
     return verification_id, fingerprint
 
 
-def _synthesis_fingerprint(
-    chapter_id: str,
+def _synthesis_node(
+    manifest: AudiobookManifest,
+    target: BuildTarget,
+    profile: BackendProfile,
+    chapter: Chapter,
     *,
-    chunks: tuple[str, ...],
-    chunk_ids: tuple[str, ...],
-    boundaries: tuple[str, ...],
-    routes: tuple[ChunkRoute, ...],
-    short_utterances: tuple[ShortUtteranceMarker | None, ...],
-    attribution_contexts: tuple[tuple[AttributionContext, ...], ...],
-    repairs: tuple[str | None, ...],
-    profiles: tuple[BackendProfile, ...],
-    configured_chunk_limit: int,
-    routed_chunk_limits: tuple[int, ...],
-) -> str:
-    def short_identity(marker: ShortUtteranceMarker | None) -> object:
-        if marker is None:
-            return None
-        return {
-            "word_count": marker.word_count,
-            "reason": marker.reason,
-            "generation_fingerprint": marker.generation_fingerprint,
-            "extraction_fingerprint": marker.extraction_fingerprint,
-            "evaluation_fingerprint": marker.evaluation_fingerprint,
-        }
-
-    routing_payload = json.dumps(
-        tuple(
-            (
-                chunk_id,
-                chunk,
-                boundary,
-                asdict(route),
-                short_identity(short),
-                tuple(asdict(context) for context in context_items),
-                repair,
+    chapter_key: str,
+    approved: dict[tuple[str, str, str], str],
+) -> PlanNode:
+    parts: list[SpeechChunk | PauseChunk] = []
+    occurrences: dict[str, int] = {}
+    for item in chapter.segments:
+        if isinstance(item, Pause):
+            identity = _fingerprint(
+                "pause-chunk-v2",
+                chapter_key,
+                str(item.milliseconds),
+                item.source.path.relative_to(manifest.root).as_posix(),
+                str(item.source.start_line),
+            )[:24]
+            parts.append(PauseChunk(identity, item.milliseconds, item.source))
+        else:
+            routed = _segment_profile(manifest, item, profile)
+            _validate_routed_profile(profile, routed, item.speaker)
+            parts.extend(
+                _plan_speech_chunks(
+                    manifest,
+                    target,
+                    routed,
+                    item,
+                    chapter_key=chapter_key,
+                    occurrences=occurrences,
+                    approved=approved,
+                )
             )
-            for (
-                chunk_id,
-                chunk,
-                boundary,
-                route,
-                short,
-                context_items,
-                repair,
-            ) in zip(
-                chunk_ids,
-                chunks,
-                boundaries,
-                routes,
-                short_utterances,
-                attribution_contexts,
-                repairs,
-                strict=True,
-            )
+    fingerprint = _chapter_synthesis_identity(parts, manifest, profile)
+    node = PlanNode(
+        id=f"{chapter.id}:synthesize",
+        stage=BuildStage.SYNTHESIZE,
+        chapter_id=chapter.id,
+        fingerprint=fingerprint,
+        dependencies=(),
+        output=target.output_root / "raw" / f"{chapter.id}.wav",
+        chunks=tuple(p.text for p in parts),
+        chunk_ids=tuple(p.id for p in parts),
+        chunk_sources=tuple(p.source for p in parts if p.source is not None),
+        chunk_boundaries=tuple(
+            p.boundary
+            if isinstance(p, SpeechChunk)
+            else ChunkBoundary.EXPLICIT_PAUSE.value
+            for p in parts
         ),
-        sort_keys=True,
+        chunk_routes=tuple(
+            p.route if isinstance(p, SpeechChunk) else ChunkRoute(None, None)
+            for p in parts
+        ),
+        chunk_short_utterances=tuple(
+            p.short if isinstance(p, SpeechChunk) else None for p in parts
+        ),
+        chunk_attribution_contexts=tuple(
+            p.contexts if isinstance(p, SpeechChunk) else () for p in parts
+        ),
+        chunk_repair_fingerprints=tuple(
+            p.repair if isinstance(p, SpeechChunk) else None for p in parts
+        ),
     )
-    profile_payload = json.dumps(
-        tuple(asdict(item) for item in profiles),
-        sort_keys=True,
-        default=str,
-    )
-    synthesis_runtime = json.dumps(
-        sorted({backend_fingerprint(item) for item in profiles})
-    )
+    object.__setattr__(node, "_parts", tuple(parts))
+    return node
+
+
+def _chapter_synthesis_identity(
+    parts: list[SpeechChunk | PauseChunk],
+    manifest: AudiobookManifest,
+    primary: BackendProfile,
+) -> str:
+    identities: list[object] = []
+    for part in parts:
+        if isinstance(part, PauseChunk):
+            identities.append(("pause", part.id, part.milliseconds))
+            continue
+        marker = part.short
+        identities.append(
+            (
+                "speech",
+                part.id,
+                part.request_fingerprint,
+                part.boundary,
+                asdict(part.route),
+                (
+                    marker.generation_fingerprint,
+                    marker.extraction_fingerprint,
+                    marker.evaluation_fingerprint,
+                )
+                if marker
+                else None,
+                tuple(asdict(context) for context in part.contexts),
+                part.repair,
+            )
+        )
     return _fingerprint(
-        "synthesis-v5",
-        chapter_id,
-        routing_payload,
-        profile_payload,
-        synthesis_runtime,
-        str(configured_chunk_limit),
-        json.dumps(routed_chunk_limits),
+        "synthesis-v6",
+        json.dumps(identities, sort_keys=True),
+        str(_assembly_rate(primary)),
+        manifest.book.language,
+        manifest.short_utterances.join_fingerprint,
+        manifest.short_utterances.selection_fingerprint
+        if any(isinstance(p, SpeechChunk) and p.short for p in parts)
+        else "",
+        phoneme_policy_fingerprint(manifest),
+    )
+
+
+def _assembly_rate(profile: BackendProfile) -> int:
+    return (
+        24000
+        if isinstance(profile.options, ChatterboxOptions)
+        else profile.options.sample_rate
     )
 
 
 def _plan_speech_chunks(
     manifest: AudiobookManifest,
     target: BuildTarget,
-    default_profile: BackendProfile,
+    routed: BackendProfile,
     item: SpeechSegment,
     *,
     chapter_key: str,
-) -> _PlannedSpeechChunks:
-    routed_profile = _segment_profile(manifest, item, default_profile)
-    _validate_routed_profile(default_profile, routed_profile, item.speaker)
-    route = ChunkRoute.from_profile(item.speaker, routed_profile)
-    chunk_limit = _synthesis_chunk_limit(routed_profile.backend, target.chunk_chars)
-    chunks = plan_text_chunks(item.text, chunk_limit)
-    return _PlannedSpeechChunks(
-        texts=tuple(chunk.text for chunk in chunks),
-        ids=tuple(
-            _stable_chunk_id(item, chunk.text, index, chapter_key=chapter_key)
-            for index, chunk in enumerate(chunks, start=1)
-        ),
-        sources=tuple(item.source for _ in chunks),
-        boundaries=tuple(
-            (
-                item.boundary_after.value
-                if index == len(chunks) - 1
-                else chunk.boundary.value
-            )
-            for index, chunk in enumerate(chunks)
-        ),
-        routes=tuple(route for _ in chunks),
-        short_utterances=tuple(
-            _short_utterance_marker(chunk.text, manifest) for chunk in chunks
-        ),
-        attribution_contexts=tuple(item.attribution_context for _ in chunks),
-        profile=routed_profile,
-        chunk_limit=chunk_limit,
-    )
+    occurrences: dict[str, int],
+    approved: dict[tuple[str, str, str], str],
+) -> Iterator[SpeechChunk]:
+    route = ChunkRoute.from_profile(item.speaker, routed)
+    limit = _synthesis_chunk_limit(routed.backend, target.chunk_chars)
+    chunks = plan_text_chunks(item.text, limit)
+    for index, chunk in enumerate(chunks, start=1):
+        base = _stable_chunk_id(item, chunk.text, index, chapter_key=chapter_key)
+        occurrence = occurrences.get(base, 0) + 1
+        occurrences[base] = occurrence
+        identity = (
+            base
+            if occurrence == 1
+            else _fingerprint("duplicate-chunk-v1", base, str(occurrence))[:24]
+        )
+        request = chunk_request(
+            manifest,
+            item.chapter_id,
+            index=index - 1,
+            chunk_id=identity,
+            chunk=chunk.text,
+            profile=routed,
+        )
+        yield SpeechChunk(
+            identity,
+            chunk.text,
+            item.source,
+            item.boundary_after.value if index == len(chunks) else chunk.boundary.value,
+            route,
+            _short_utterance_marker(chunk.text, manifest),
+            item.attribution_context,
+            approved.get(
+                (identity, hashlib.sha256(chunk.text.encode()).hexdigest(), routed.name)
+            ),
+            render_fingerprint(request, routed),
+        )
 
 
 def _stable_chunk_id(
@@ -650,101 +724,13 @@ def _stable_chapter_keys(
     return result
 
 
-def _unique_chunk_ids(
-    values: tuple[str, ...],
-    *,
-    occurrences: dict[str, int],
-) -> tuple[str, ...]:
-    result: list[str] = []
-    for value in values:
-        occurrence = occurrences.get(value, 0) + 1
-        occurrences[value] = occurrence
-        result.append(
-            value
-            if occurrence == 1
-            else _fingerprint("duplicate-chunk-v1", value, str(occurrence))[:24]
-        )
-    return tuple(result)
-
-
-def _planned_repairs(
-    approved: dict[tuple[str, str, str], str],
-    chunk_ids: tuple[str, ...],
-    chunks: tuple[str, ...],
-    routes: tuple[ChunkRoute, ...],
-) -> tuple[str | None, ...]:
-    if not approved:
-        return (None,) * len(chunk_ids)
-    return tuple(
-        approved.get(
-            (chunk_id, hashlib.sha256(chunk.encode()).hexdigest(), route.profile)
-        )
-        if route.profile is not None
-        else None
-        for chunk_id, chunk, route in zip(
-            chunk_ids,
-            chunks,
-            routes,
-            strict=True,
-        )
-    )
-
-
-def _append_pause_chunk(
-    chunks: list[str],
-    chunk_ids: list[str],
-    sources: list[SourceLocation],
-    boundaries: list[str],
-    routes: list[ChunkRoute],
-    *,
-    short_utterances: list[ShortUtteranceMarker | None],
-    attribution_contexts: list[tuple[AttributionContext, ...]],
-    pause: Pause,
-) -> None:
-    chunks.append(f"__YAKBOX_PAUSE_MS={pause.milliseconds}__")
-    chunk_ids.append(
-        _fingerprint(
-            "pause-chunk-v1",
-            pause.chapter_id,
-            str(pause.milliseconds),
-            pause.source.path.as_posix(),
-            str(pause.source.start_line),
-        )[:24]
-    )
-    sources.append(pause.source)
-    boundaries.append(ChunkBoundary.EXPLICIT_PAUSE.value)
-    routes.append(ChunkRoute(None, None))
-    short_utterances.append(None)
-    attribution_contexts.append(())
-
-
 def _synthesis_chunk_limit(backend: str, configured: int) -> int:
     if backend.casefold() in {"local", "chatterbox", "chatterbox-local"}:
         return min(configured, CHATTERBOX_CHUNK_CHARACTERS)
     return configured
 
 
-def _chunk_boundaries(node: PlanNode) -> tuple[str, ...]:
-    if node.chunk_boundaries:
-        return node.chunk_boundaries
-    return tuple(ChunkBoundary.END.value for _ in node.chunks)
-
-
-def _chunk_routes(node: PlanNode) -> tuple[ChunkRoute, ...]:
-    if node.chunk_routes:
-        return node.chunk_routes
-    return tuple(ChunkRoute(None, None) for _ in node.chunks)
-
-
-def _chunk_short_utterances(
-    node: PlanNode,
-) -> tuple[ShortUtteranceMarker | None, ...]:
-    if node.chunk_short_utterances:
-        return node.chunk_short_utterances
-    return tuple(None for _ in node.chunks)
-
-
-def _chunk_ids(node: PlanNode) -> tuple[str, ...]:
+def effective_chunk_ids(node: PlanNode) -> tuple[str, ...]:
     if node.chunk_ids:
         return node.chunk_ids
     return tuple(
@@ -755,20 +741,6 @@ def _chunk_ids(node: PlanNode) -> tuple[str, ...]:
         )[:24]
         for chunk in node.chunks
     )
-
-
-def _chunk_attribution_contexts(
-    node: PlanNode,
-) -> tuple[tuple[AttributionContext, ...], ...]:
-    if node.chunk_attribution_contexts:
-        return node.chunk_attribution_contexts
-    return tuple(() for _ in node.chunks)
-
-
-def _chunk_repairs(node: PlanNode) -> tuple[str | None, ...]:
-    if node.chunk_repair_fingerprints:
-        return node.chunk_repair_fingerprints
-    return tuple(None for _ in node.chunks)
 
 
 def _short_utterance_marker(
@@ -800,6 +772,30 @@ def _primary_profile(
             fallback_profile=target_profile,
         )
     return manifest.profile(target_profile)
+
+
+def profile_from_route(
+    manifest: AudiobookManifest,
+    route: ChunkRoute,
+    default_profile: BackendProfile,
+) -> BackendProfile:
+    profile = (
+        manifest.profile(route.profile)
+        if route.profile is not None
+        else default_profile
+    )
+    options = profile.options
+    if not isinstance(options, ChatterboxOptions) or route.profile is None:
+        return profile
+    return replace(
+        profile,
+        options=replace(
+            options,
+            cfg_weight=route.cfg_weight,
+            exaggeration=route.exaggeration,
+            seed=route.seed,
+        ),
+    )
 
 
 def _speaker_profile(

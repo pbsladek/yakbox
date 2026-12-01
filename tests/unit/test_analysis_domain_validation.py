@@ -3,13 +3,13 @@ from __future__ import annotations
 from dataclasses import replace
 
 import pytest
-from tests.unit.test_speech_analysis_contracts import (
+from tests.support.speech_analysis import (
     SHA_A,
     SHA_B,
-    _alignment,
-    _execution,
-    _model,
-    _recognition,
+    make_execution,
+    make_forced_alignment,
+    make_model,
+    make_recognition,
 )
 
 import yakbox.speech.analysis_models as models
@@ -71,8 +71,8 @@ from yakbox.errors import ValidationError
 def test_domain_records_reject_invalid_provenance_timing_and_score_values(
     kind: str, field: str, value: object
 ) -> None:
-    model = _model("whisper")
-    recognition = _recognition("whisper", ("hello",))
+    model = make_model("whisper")
+    recognition = make_recognition("whisper", ("hello",))
     records = {
         "source": models.SourceTextSpan(SHA_A, 1, 0, 1, 5),
         "transform": models.TextTransform("pronunciation", 1, 0, 1, 0, 1, SHA_A),
@@ -80,10 +80,10 @@ def test_domain_records_reject_invalid_provenance_timing_and_score_values(
         "coordinates": models.FrameCoordinateMap(16000, 16000, 1600, 1600),
         "model": model,
         "conversion": model.conversion,
-        "execution": _execution(),
+        "execution": make_execution(),
         "token": recognition.tokens[0],
         "recognition": recognition,
-        "forced": _alignment(),
+        "forced": make_forced_alignment(),
         "unit": models.ForcedAlignmentUnit(SHA_A, 0, 100),
         "lexical": models.LexicalSpan(0, 1),
         "window": models.AnalysisWindow(

@@ -19,6 +19,7 @@ from yakbox.audiobook.cleanup import (
     purge_trash,
     restore_trash,
 )
+from yakbox.audiobook.journal import target_lock
 from yakbox.errors import ArtifactError, BuildError
 
 
@@ -98,14 +99,40 @@ def test_cleanup_revalidates_metadata_and_leaves_no_partial_trash(
     assert not (tmp_path / ".yakbox" / "trash" / plan.cleanup_id).exists()
 
 
+def test_cleanup_rolls_back_when_sidecar_move_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    artifact = _raw_artifact(tmp_path)
+    previous = _preview_artifact(tmp_path)
+    plan = plan_cleanup(tmp_path, tmp_path / "build", raw_until_release=False)
+    assert [item.path for item in plan.candidates] == [previous, artifact]
+    originals = {
+        path: path.read_bytes()
+        for item in plan.candidates
+        for path in (item.path, item.metadata_path)
+    }
+    replace_path = Path.replace
+
+    def fail_sidecar(path: Path, destination: Path) -> Path:
+        if path == plan.candidates[-1].metadata_path:
+            assert not artifact.exists()
+            raise OSError("sidecar move failed")
+        return replace_path(path, destination)
+
+    monkeypatch.setattr(Path, "replace", fail_sidecar)
+    with pytest.raises(OSError, match="sidecar move failed"):
+        apply_cleanup(plan)
+    assert {path: path.read_bytes() for path in originals} == originals
+    assert not (tmp_path / ".yakbox/trash" / plan.cleanup_id).exists()
+
+
 def test_cleanup_obeys_target_lock(tmp_path: Path) -> None:
     artifact = _raw_artifact(tmp_path)
     plan = plan_cleanup(tmp_path, tmp_path / "build", raw_until_release=False)
-    lock = tmp_path / ".yakbox" / "locks" / "default.lock"
-    lock.parent.mkdir(parents=True)
-    lock.write_text("held", encoding="utf-8")
-
-    with pytest.raises(BuildError, match="already locked"):
+    with (
+        target_lock(tmp_path / ".yakbox", "default"),
+        pytest.raises(BuildError, match="already locked"),
+    ):
         apply_cleanup(plan)
 
     assert artifact.is_file()

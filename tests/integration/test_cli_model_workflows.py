@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock
 import pytest
 from click.testing import CliRunner
 from tests.schema_helpers import validate_contract
-from tests.unit.test_short_review_workflow import _report
+from tests.support.short_speech import write_review_report
 
 from yakbox import cli_whisper
 from yakbox.cli import main
@@ -197,7 +197,7 @@ def test_voice_qualification_cli_retains_report_and_returns_correct_status(
 def test_short_review_play_cli_uses_checked_audio(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    report = _report(tmp_path)
+    report = write_review_report(tmp_path)
     paths: list[Path] = []
     monkeypatch.setattr(
         "yakbox.short_testing.subprocess.run",

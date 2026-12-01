@@ -176,8 +176,7 @@ class IsolatedAnalysisWorker:
         self.calibration_fingerprint = calibration_fingerprint
         self.worker_artifact_digest = worker_artifact_digest
         self.lock_digest = lock_digest
-        # Preserve a virtual-environment launcher symlink. Resolving it selects the
-        # base interpreter and silently drops the environment's installed packages.
+        # Resolving a venv symlink would discard its installed packages.
         self.python_executable = (python_executable or Path(sys.executable)).absolute()
         self.worker_artifact_path = (
             worker_artifact_path.absolute()

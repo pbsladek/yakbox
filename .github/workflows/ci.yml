@@ -84,6 +84,7 @@ jobs:
           --quiet
           --tb=line
           --maxfail=10
+          --durations=10
           --cov=yakbox
           --cov-branch
           --cov-fail-under=85

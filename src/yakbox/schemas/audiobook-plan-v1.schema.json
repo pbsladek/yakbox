@@ -13,6 +13,7 @@
     "profile": {"type": "string"},
     "document_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
     "fingerprint": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "full_plan_fingerprint": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
     "complete_document": {"type": "boolean"},
     "attribution_findings": {
       "type": "array",

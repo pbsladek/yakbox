@@ -149,6 +149,15 @@ class LocalChatterboxService:
             OrderedDict()
         )
 
+    def unload(self) -> None:
+        """Release models and reference conditioning held by this service."""
+        self._tts_model = None
+        self._default_conditioning = None
+        self._tts_reference_key = None
+        self._tts_conditioning_cache.clear()
+        self._model_identity = None
+        self._vc_model = None
+
     @property
     def model_loaded(self) -> bool:
         """Return whether the TTS weights are resident in this process."""
@@ -307,8 +316,7 @@ class LocalChatterboxService:
                 fingerprint=options.model_fingerprint,
             )
         if self._model_identity != identity:
-            # Drop the previous variant and its conditioning before allocating
-            # another model in the same persistent worker.
+            # Avoid holding two model variants in worker memory at once.
             self._tts_model = None
             self._default_conditioning = None
             self._tts_reference_key = None

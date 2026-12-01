@@ -6,10 +6,10 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from tests.unit.test_short_utterances import (
-    _ExpectedTextAligner,
-    _LongFakeSpeechService,
-    _rankable_candidate,
+from tests.support.short_speech import (
+    ExpectedTextAligner,
+    LongFakeSpeechService,
+    make_candidate,
 )
 
 from yakbox.errors import SpeechAnalysisError
@@ -28,7 +28,7 @@ from yakbox.speech.short_utterances import CarrierPosition, ShortUtterancePolicy
 async def test_candidate_ensemble_gate_preserves_projection_and_cache_provenance(
     tmp_path: Path, failure: str | None
 ) -> None:
-    candidate = _rankable_candidate(
+    candidate = make_candidate(
         tmp_path,
         index=1,
         position=CarrierPosition.MIDDLE,
@@ -38,7 +38,7 @@ async def test_candidate_ensemble_gate_preserves_projection_and_cache_provenance
     candidate = replace(
         candidate, recipe=replace(candidate.recipe, text="Before. No. After.")
     )
-    await _LongFakeSpeechService().synthesize_to_file(
+    await LongFakeSpeechService().synthesize_to_file(
         SpeechSynthesisRequest(text=candidate.recipe.text, voice="narrator"),
         candidate.full_audio,
     )
@@ -61,7 +61,7 @@ async def test_candidate_ensemble_gate_preserves_projection_and_cache_provenance
     result = await _apply_ensemble_gate(
         candidate,
         ensemble=ensemble,
-        aligner=_ExpectedTextAligner(),
+        aligner=ExpectedTextAligner(),
         target_text="No.",
         language="en",
         policy=ShortUtterancePolicy(),
@@ -90,7 +90,7 @@ async def test_candidate_ensemble_gate_preserves_projection_and_cache_provenance
 async def test_ensemble_gate_refuses_ambiguous_or_missing_target_before_inference(
     tmp_path: Path, carrier: str
 ) -> None:
-    candidate = _rankable_candidate(
+    candidate = make_candidate(
         tmp_path,
         index=1,
         position=CarrierPosition.MIDDLE,
@@ -103,7 +103,7 @@ async def test_ensemble_gate_refuses_ambiguous_or_missing_target_before_inferenc
     result = await _apply_ensemble_gate(
         candidate,
         ensemble=ensemble,
-        aligner=_ExpectedTextAligner(),
+        aligner=ExpectedTextAligner(),
         target_text="No.",
         language="en",
         policy=ShortUtterancePolicy(),
@@ -117,7 +117,7 @@ async def test_ensemble_gate_refuses_ambiguous_or_missing_target_before_inferenc
 async def test_ensemble_gate_never_revives_a_candidate_rejected_by_earlier_gates(
     tmp_path: Path,
 ) -> None:
-    candidate = _rankable_candidate(
+    candidate = make_candidate(
         tmp_path,
         index=1,
         position=CarrierPosition.MIDDLE,
@@ -131,7 +131,7 @@ async def test_ensemble_gate_never_revives_a_candidate_rejected_by_earlier_gates
     result = await _apply_ensemble_gate(
         candidate,
         ensemble=ensemble,
-        aligner=_ExpectedTextAligner(),
+        aligner=ExpectedTextAligner(),
         target_text="No.",
         language="en",
         policy=ShortUtterancePolicy(),

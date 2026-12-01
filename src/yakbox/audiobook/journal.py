@@ -1,18 +1,25 @@
 from __future__ import annotations
 
+import asyncio
+import fcntl
 import json
 import os
-from collections.abc import Generator
-from contextlib import contextmanager
+from collections.abc import AsyncGenerator, Generator
+from contextlib import (
+    AbstractContextManager,
+    ExitStack,
+    asynccontextmanager,
+    contextmanager,
+)
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
 from yakbox import __version__
-from yakbox._files import atomic_write_bytes
+from yakbox._files import atomic_write_bytes, safe_child
 from yakbox.contracts import schema_uri
-from yakbox.errors import BuildError
+from yakbox.errors import ArtifactError, BuildError
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,25 +120,114 @@ def new_run_id() -> str:
     return f"{timestamp}-{uuid4().hex[:8]}"
 
 
+class _LockBusyError(BuildError):
+    """Another owner holds an incompatible advisory lock."""
+
+
 @contextmanager
-def target_lock(state_root: Path, target: str) -> Generator[None]:
-    lock_dir = state_root / "locks"
-    lock_dir.mkdir(parents=True, exist_ok=True)
-    lock_path = lock_dir / f"{target}.lock"
-    try:
-        descriptor = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    except FileExistsError as error:
-        raise BuildError(
-            f"Target {target!r} is already locked; inspect {lock_path}"
-        ) from error
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            stream.write(f"pid={os.getpid()}\n")
-            stream.flush()
-            os.fsync(stream.fileno())
+def file_lock(
+    path: Path, *, wait: bool = False, shared: bool = False
+) -> Generator[None]:
+    """Lock a stable inode. The kernel releases it when the descriptor closes."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+b") as stream:
+        try:
+            mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+            fcntl.flock(stream, mode | (0 if wait else fcntl.LOCK_NB))
+        except BlockingIOError as error:
+            raise _LockBusyError(f"Resource is already locked: {path}") from error
         yield
-    finally:
-        lock_path.unlink(missing_ok=True)
+
+
+def _legacy_owner_active(marker: Path) -> bool:
+    """Recognize live PID markers left by a pre-flock Yakbox process."""
+    try:
+        record = marker.read_text(encoding="ascii")
+    except FileNotFoundError:
+        return False
+    except UnicodeError:
+        return True
+    if record.endswith("flock-v1\n"):
+        return False  # The stable flock is authoritative for this marker.
+    try:
+        pid = int(record.strip().removeprefix("pid="))
+        if pid > 0:
+            os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except ValueError, OverflowError, PermissionError:
+        pass
+    return True
+
+
+def target_locked(state_root: Path, target: str) -> bool:
+    """Read kernel lock ownership and recognize active pre-flock builds."""
+    locks = safe_child(state_root, state_root / "locks")
+    marker = safe_child(locks, locks / f"{target}.lock")
+    try:
+        with safe_child(locks, marker.with_suffix(".flock")).open("rb") as stream:
+            try:
+                fcntl.flock(stream, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            return _legacy_owner_active(marker)
+    except FileNotFoundError:
+        return _legacy_owner_active(marker)
+
+
+OUTPUT_LOCK_NAME = ".yakbox-output.lock"
+
+
+def synthesis_cache_lock(
+    workspace: Path, *, shared: bool, wait: bool = False
+) -> AbstractContextManager[None]:
+    """Allow concurrent chapter users, or one cleanup from recheck through deletion."""
+    path = safe_child(
+        workspace, workspace / ".yakbox" / "cache" / ".synthesis-maintenance.lock"
+    )
+    return file_lock(path, shared=shared, wait=wait)
+
+
+@asynccontextmanager
+async def chapter_cache_lock(workspace: Path) -> AsyncGenerator[None]:
+    """Wait for active cleanup without blocking other coroutines or cancellation."""
+    with ExitStack() as stack:
+        while True:
+            try:
+                stack.enter_context(synthesis_cache_lock(workspace, shared=True))
+                break
+            except _LockBusyError:
+                await asyncio.sleep(0.05)
+        yield
+
+
+def output_lock(root: Path) -> AbstractContextManager[None]:
+    return file_lock(safe_child(root, root / OUTPUT_LOCK_NAME))
+
+
+@contextmanager
+def target_lock(
+    state_root: Path, target: str, *, output_root: Path | None = None
+) -> Generator[None]:
+    locks = safe_child(state_root, state_root / "locks")
+    marker = safe_child(locks, locks / f"{target}.lock")
+    with ExitStack() as stack:
+        stack.enter_context(file_lock(safe_child(locks, marker.with_suffix(".flock"))))
+        if marker.exists():
+            if _legacy_owner_active(marker):
+                raise BuildError(f"Target is already locked: {marker}")
+            marker.unlink(missing_ok=True)
+        # Older clients use exclusive creation of this marker. Publish it whole.
+        try:
+            atomic_write_bytes(marker, f"pid={os.getpid()}\nflock-v1\n".encode())
+        except ArtifactError:
+            if marker.exists():
+                raise BuildError(f"Target is already locked: {marker}") from None
+            raise
+        stack.callback(marker.unlink, missing_ok=True)
+        if output_root is not None:
+            stack.enter_context(output_lock(output_root))
+        yield
 
 
 def _event_dict(record: JournalEvent) -> dict[str, object]:

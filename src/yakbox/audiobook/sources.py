@@ -12,6 +12,7 @@ from typing import cast
 from markdown_it import MarkdownIt
 from markdown_it.token import Token
 
+from yakbox.audiobook.manifest import AudiobookManifest
 from yakbox.contracts import schema_uri
 from yakbox.errors import ValidationError
 from yakbox.speech.chunking import (
@@ -373,6 +374,21 @@ class PronunciationAudit:
             "shadowed_matches": self.shadowed_matches,
             "rules": [rule.to_dict(root=root) for rule in self.rules],
         }
+
+
+def normalize_manifest(manifest: AudiobookManifest) -> NormalizedDocument:
+    """Apply the manifest's source, routing, and pronunciation policies."""
+    return normalize_sources(
+        manifest.sources,
+        pronunciations=manifest.pronunciations,
+        max_pause_ms=manifest.max_pause_ms,
+        strip_attribution_tags=manifest.dialogue.strip_attribution_tags,
+        dialogue_routes=manifest.dialogue.routes,
+        expressive_tag_handling=manifest.dialogue.expressive_tag_handling,
+        retain_first_attribution_per_scene=(
+            manifest.dialogue.retain_first_attribution_per_scene
+        ),
+    )
 
 
 def normalize_sources(

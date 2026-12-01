@@ -102,6 +102,11 @@ chapter/stage pairs. It can display an in-progress build before `run.json`
 exists and wait for the first build in a new project. An unfinished run with
 no target lock is shown as `stopped`.
 
+Builds, release snapshots, assembly, cleanup, and restore take an operating-system
+lock on both the target and its output directory. Give each target a separate
+output directory. If a process is killed, the kernel releases its locks and
+the next build can resume. Leave the lock files in place.
+
 Use `--interval SECONDS` to set a finite, positive refresh interval.
 `--exit-when-done` stops at the first terminal run snapshot, including a run
 that finished before watching began. It exits 0 for `complete` and 1 for
@@ -168,83 +173,32 @@ JSON) with guidance for correcting the input; errors do not quote its contents.
 
 ## Failure recovery
 
-Every build stage journals its start, completion, or failure. A failed or
-cancelled build releases its target lock and is resumed by the next ordinary
-`yakbox build`. Completed artifacts are reused only after their sidecar,
-planned path, identity, dependencies, fingerprint, size, and digest match.
-Sidecar paths must stay inside the target's managed output root.
-When a build needs a chunk again, an unreadable cache sidecar or a truncated
-cached WAV counts as a cache miss. Backend startup failures appear in run
-history and can be resumed. After a retry completes or reuses a previously
-failed stage, `yakbox build --failed` no longer selects it from the resumed run.
+Build failures identify the failed stage in the journal and progress stream.
+A synthesis failure includes the chunk number, source lines, and error category.
+Backend exception text stays out of these records because it can contain the
+submitted passage.
 
-Cancellation stops active FFmpeg/FFprobe processes and waits for background
-writers to finish before releasing the target lock. A filesystem copy already
-in progress must finish before cancellation returns; another build cannot
-start writing the same target during that interval. Mixed-format chunk
-conversion uses the same media concurrency limit as mastering and encoding,
-and skips chunks already in the required PCM format.
-
-Audio inspection and canonical analysis use the first audio stream (`a:0`)
-consistently, including files with multiple audio tracks. Quality measurements
-are cached independently of policy limits for an unchanged file within the
-current process. Changing a policy re-evaluates the stored measurements;
-changing the file invalidates them. Edge-silence limits below 250 ms are
-measured without the former 250 ms detection floor. Decimal and scientific
-notation in FFmpeg timestamps are supported, including silence starts within
-one sample of zero. Media diagnostics are drained continuously with a bounded
-in-memory tail; required quality metrics are extracted as they arrive.
-
-Existing mastered, delivery, and inspection artifacts need to rebuild under
-the updated media algorithms.
-
-Use these read-only checks before repairing anything:
+After a failure or interruption, inspect the workspace and rerun the build:
 
 ```console
 yakbox status
 yakbox artifacts verify
 yakbox doctor yakbox.toml
+yakbox build
 ```
 
-FFmpeg, FFprobe, local-worker, disk preflight, and stage failures retain the run journal and do not leave owned
-`.part` or chunk files. If valid audio was externally changed,
-`yakbox artifacts verify` reports the mismatch; rebuild from source rather
-than accepting unexplained bytes.
+Cancellation waits for active media processes and background writers before
+releasing the target lock. On resume, Yakbox checks completed artifacts against
+the plan and their sidecars. It regenerates unreadable or truncated cached
+chunks. If verification reports changed audio, investigate the mismatch before
+accepting it. See [Artifacts and releases](artifacts-and-releases.md).
 
-Local worker timeouts cover stalled request writes as well as waits for
-per-item progress. Analysis batch deadlines cover the worker handshake,
-request write, and response reads.
-Rejected analysis-worker handshakes and response frames discard the process,
-so the next request starts with a fresh handshake.
-
-Completed speech chunks share file storage with their synthesis-cache entry
-when the filesystem supports hard links. Normalization replaces its staging
-file, preserving the original cached audio.
-
-Persistent-runtime idle shutdown counts time since the latest completed
-speech operation, including failed operations. Status polling leaves the idle
-timer alone. The runtime stays alive while an operation is active.
-
-Persistent Chatterbox inference runs in a supervised child process. Status and
-stop requests remain responsive while it is busy. Shutdown cancels active
-synthesis, waits for its child process and writers, then removes the endpoint;
-queued requests cannot start new inference during shutdown. The memory limit
-uses the current memory of the server and its synthesis workers. On macOS,
-this includes the Metal allocations charged to each process. The runtime checks
-its limit between operations.
-
-Bounded Whisper inspection materializes only the requested PCM range plus one
-second of context on either side. Word, segment, signal, and clip coordinates
-are returned in the original chapter's time base. Its independent, unprompted
-transcription has a bounded in-process cache keyed by audio and decoder options;
-changing expected text never substitutes a prompted decode for that evidence.
-Decoded audio is shared by the passes for a request. The updated alignment
-fingerprint invalidates prior cached results.
-
-Repair assembly streams unchanged chapter sections and retains only a short
-output tail for crossfades. Speech-region detection also reads bounded PCM
-windows. Replacement audio is prepared once, and multi-repair assembly still
-uses the immutable source frame coordinates and one output commit.
+A persistent runtime stays active during synthesis and starts its idle timer
+when the operation finishes. Polling status leaves the timer alone. A stop
+request cancels active synthesis, waits for its workers and writers, and then
+removes the endpoint. On macOS the memory limit includes Metal memory charged
+to the server and workers. The runtime checks the limit between operations.
+See [Persistent local runtime](manifests-and-sources.md#persistent-local-runtime).
 
 ## Troubleshooting
 

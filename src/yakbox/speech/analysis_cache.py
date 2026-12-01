@@ -47,9 +47,7 @@ class RecognitionCacheIdentity:
 
     @property
     def fingerprint(self) -> str:
-        # Calibration and expected lexical policy are downstream concerns.  The
-        # two legacy fields remain constructor-compatible during the cutover but
-        # cannot invalidate independent recognition bytes.
+        # Changing lexical or calibration policy leaves raw recognition reusable.
         return semantic_fingerprint(
             "recognition-cache-v2",
             {

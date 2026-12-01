@@ -7,11 +7,11 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from tests.unit.test_speech_model_registry import (
-    _model_path,
-    _package,
-    _record,
-    _registry,
+from tests.support.model_files import (
+    make_model_record,
+    make_model_registry,
+    make_package,
+    model_path,
 )
 
 import yakbox.phoneme_models as phonemes
@@ -47,30 +47,32 @@ from yakbox.speech.model_registry import (
 def test_model_provenance_requires_licensed_pinned_allowlisted_artifacts(
     kind: str, field: str, value: object
 ) -> None:
-    model = _record("config.json", b"{}")
+    model = make_model_record("config.json", b"{}")
     values = {
-        "package": _package(),
+        "package": make_package(),
         "file": model.files[0],
         "model": model,
-        "registry": ModelRegistryData(1, "en", "2026-10-15", (_package(),), (model,)),
+        "registry": ModelRegistryData(
+            1, "en", "2026-10-15", (make_package(),), (model,)
+        ),
     }
     with pytest.raises(ValidationError):
         replace(values[kind], **{field: value})
 
 
 def test_model_registry_rejects_duplicate_file_and_engine_identities() -> None:
-    model = _record("config.json", b"{}")
+    model = make_model_record("config.json", b"{}")
     with pytest.raises(ValidationError, match="file paths must be unique"):
         replace(model, files=(model.files[0], model.files[0]), total_size_bytes=4)
     with pytest.raises(ValidationError, match="engine names must be unique"):
-        ModelRegistryData(1, "en", "2026-10-15", (_package(),), (model, model))
+        ModelRegistryData(1, "en", "2026-10-15", (make_package(),), (model, model))
 
 
 def test_model_registry_verifies_git_blob_digests_without_trusting_filenames(
     tmp_path: Path,
 ) -> None:
     payload = b'{"model_type":"fixture"}\n'
-    model = _record("config.json", payload)
+    model = make_model_record("config.json", payload)
     digest = hashlib.sha1(
         f"blob {len(payload)}\0".encode() + payload, usedforsecurity=False
     ).hexdigest()
@@ -78,9 +80,10 @@ def test_model_registry_verifies_git_blob_digests_without_trusting_filenames(
         model, files=(ModelFileRecord("config.json", len(payload), "git-sha1", digest),)
     )
     registry = ModelRegistry(
-        tmp_path, data=ModelRegistryData(1, "en", "2026-10-15", (_package(),), (model,))
+        tmp_path,
+        data=ModelRegistryData(1, "en", "2026-10-15", (make_package(),), (model,)),
     )
-    root = _model_path(tmp_path)
+    root = model_path(tmp_path)
     root.mkdir(parents=True)
     (root / "config.json").write_bytes(payload)
     assert registry.status("whisper").verified
@@ -91,8 +94,8 @@ def test_model_registry_verifies_git_blob_digests_without_trusting_filenames(
 def test_model_registry_refuses_non_directory_snapshots_and_unknown_engines(
     tmp_path: Path,
 ) -> None:
-    registry = _registry(tmp_path, "config.json", b"{}")
-    destination = _model_path(tmp_path)
+    registry = make_model_registry(tmp_path, "config.json", b"{}")
+    destination = model_path(tmp_path)
     destination.parent.mkdir(parents=True)
     destination.write_bytes(b"not-a-directory")
     assert "model_path_not_directory" in registry.status("whisper").issues

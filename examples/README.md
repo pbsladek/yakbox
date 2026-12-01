@@ -2,9 +2,8 @@
 
 - [Tiny book](tiny-book/README.md) — a complete two-chapter project using the
   fast offline fake backend.
-- [Local Chatterbox](local-chatterbox/README.md) — twenty-five qualified,
-  provenance-tracked voices
-  public-domain reference voices, auditions, and conservative worker controls.
+- [Local Chatterbox](local-chatterbox/README.md) — a character-routed book with
+  25 reference voices and local auditions.
 - [Multiple voices](multiple-voices/README.md) — compare profiles and build
   separate voice editions.
 - [Pronunciation-heavy](pronunciation-heavy/README.md) — reviewed

@@ -12,7 +12,7 @@ from types import ModuleType, SimpleNamespace
 from typing import ClassVar, Protocol, cast
 
 import pytest
-from tests.unit.test_chatterbox_models import snapshot_files
+from tests.support.model_files import snapshot_files
 
 from yakbox.chatterbox_models import record_snapshot
 from yakbox.errors import ArtifactError, ModelIntegrityError

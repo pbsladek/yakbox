@@ -10,9 +10,12 @@ import pytest
 from click.testing import CliRunner
 from tests.schema_helpers import validate_contract
 
+import yakbox.audiobook.backend as backend_module
 import yakbox.audiobook.build as build_module
 from yakbox.audio import AudioInspection, AudioQualityPolicy
 from yakbox.audiobook import build_audiobook, check_release, load_manifest
+from yakbox.audiobook import stages as stages_module
+from yakbox.audiobook.journal import target_locked
 from yakbox.audiobook.status import read_run_history, read_run_progress
 from yakbox.cli import main
 from yakbox.errors import ArtifactError, BuildError
@@ -34,8 +37,8 @@ class _TerminatedSynthesisService:
         *,
         overwrite: bool = False,
     ) -> SpeechArtifact:
-        del request, destination, overwrite
-        raise ProcessLookupError("simulated synthesis worker termination")
+        del destination, overwrite
+        raise ProcessLookupError(f"private backend diagnostic: {request.text}")
 
 
 @pytest.mark.asyncio
@@ -45,7 +48,7 @@ class _TerminatedSynthesisService:
         ("synthesize", None),
         ("master", "master_wav"),
         ("encode_mp3", "encode_mp3"),
-        ("inspect", "_write_inspection_report"),
+        ("inspect", "inspect_chapter"),
     ],
 )
 async def test_failure_at_every_build_stage_is_journaled_and_resumable(
@@ -65,18 +68,20 @@ async def test_failure_at_every_build_stage_is_journaled_and_resumable(
     ) -> AsyncGenerator[TextToSpeechService]:
         yield service
 
-    monkeypatch.setattr(build_module, "open_speech_backend", backend)
+    monkeypatch.setattr(backend_module, "open_speech_backend", backend)
+    owner = build_module if patched_name == "inspect_chapter" else stages_module
     original: Callable[..., object] | None = None
     if patched_name is not None:
-        original = getattr(build_module, patched_name)
+        original = getattr(owner, patched_name)
 
         def terminated(*_args: object, **_kwargs: object) -> None:
             raise ProcessLookupError(f"simulated {stage} process termination")
 
-        monkeypatch.setattr(build_module, patched_name, terminated)
+        monkeypatch.setattr(owner, patched_name, terminated)
 
-    with pytest.raises(BuildError, match="Build failed"):
-        await build_audiobook(manifest)
+    updates: list[build_module.BuildProgress] = []
+    with pytest.raises(BuildError, match="Build failed") as caught:
+        await build_audiobook(manifest, progress=updates.append)
 
     run_directory = next((book_workspace / ".yakbox" / "runs").iterdir())
     events = [
@@ -87,10 +92,19 @@ async def test_failure_at_every_build_stage_is_journaled_and_resumable(
     ]
     failed = [event for event in events if event["event"] == "node_failed"]
     assert len(failed) == 1
+    if stage == "synthesize":
+        detail = failed[0]["error"]
+        assert "chunk 1" in detail and "io_error" in detail
+        assert "private backend diagnostic" not in str(caught.value)
+        assert (
+            "A very brief opening."
+            not in (run_directory / "journal.ndjson").read_text()
+        )
+        assert [update.error for update in updates if update.error] == [detail]
     assert str(failed[0]["node_id"]).endswith(f":{stage}")
     summary = json.loads((run_directory / "run.json").read_text(encoding="utf-8"))
     assert summary["status"] == "failed"
-    assert not (book_workspace / ".yakbox" / "locks" / "default.lock").exists()
+    assert not target_locked(book_workspace / ".yakbox", "default")
     assert not tuple(book_workspace.rglob("*.part"))
     assert not tuple(book_workspace.rglob(".*.chunk-*.wav"))
 
@@ -100,10 +114,10 @@ async def test_failure_at_every_build_stage_is_journaled_and_resumable(
     ) -> AsyncGenerator[TextToSpeechService]:
         yield FakeSpeechService()
 
-    monkeypatch.setattr(build_module, "open_speech_backend", healthy_backend)
+    monkeypatch.setattr(backend_module, "open_speech_backend", healthy_backend)
     if patched_name is not None:
         assert original is not None
-        monkeypatch.setattr(build_module, patched_name, original)
+        monkeypatch.setattr(owner, patched_name, original)
 
     resumed = await build_audiobook(manifest)
     assert resumed.status == "complete"
@@ -114,10 +128,9 @@ async def test_failure_at_every_build_stage_is_journaled_and_resumable(
 
 @pytest.mark.asyncio
 async def test_corrupted_master_is_rejected_then_rebuilt(
-    book_workspace: Path,
+    built_book_workspace: Path,
 ) -> None:
-    manifest = load_manifest(book_workspace / "yakbox.toml")
-    await build_audiobook(manifest)
+    manifest = load_manifest(built_book_workspace / "yakbox.toml")
     master = next(manifest.target("default").output_root.glob("mastered/*.wav"))
     master.write_bytes(b"corrupted")
 
@@ -135,13 +148,13 @@ async def test_backend_start_failure_is_visible_and_resumable(
     book_workspace: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     manifest = load_manifest(book_workspace / "yakbox.toml")
-    original = build_module.open_speech_backend
+    original = backend_module.open_speech_backend
     backend = BuildError("private diagnostic")
 
     def unavailable(_name: str, **_options: object) -> None:
         raise backend
 
-    monkeypatch.setattr(build_module, "open_speech_backend", unavailable)
+    monkeypatch.setattr(backend_module, "open_speech_backend", unavailable)
     with pytest.raises(BuildError, match="private diagnostic"):
         await build_audiobook(manifest, through_stage="synthesize")
     progress = read_run_progress(book_workspace, "default")
@@ -152,19 +165,17 @@ async def test_backend_start_failure_is_visible_and_resumable(
     assert summary["status"] == "failed"
     validate_contract("audiobook-run", summary)
 
-    monkeypatch.setattr(build_module, "open_speech_backend", original)
+    monkeypatch.setattr(backend_module, "open_speech_backend", original)
     completed = await build_audiobook(manifest, through_stage="synthesize")
     assert completed.resumed
     assert completed.run_directory == run
 
 
-@pytest.mark.asyncio
-async def test_release_check_reports_corrupt_sidecars_in_json_cli(
-    book_workspace: Path,
+def test_release_check_reports_corrupt_sidecars_in_json_cli(
+    built_book_workspace: Path,
 ) -> None:
-    manifest_path = book_workspace / "yakbox.toml"
+    manifest_path = built_book_workspace / "yakbox.toml"
     manifest = load_manifest(manifest_path)
-    await build_audiobook(manifest)
     master = next(manifest.target("default").output_root.glob("mastered/*.wav"))
     sidecar = master.with_suffix(".wav.artifact.json")
     original = json.loads(sidecar.read_bytes())
@@ -179,11 +190,16 @@ async def test_release_check_reports_corrupt_sidecars_in_json_cli(
             json.dumps({**original, "path": "wrong.wav"}).encode(),
             "invalid artifact manifest",
         ),
+        (json.dumps({**original, "id": "another:master"}).encode(), "stale"),
+        (json.dumps({**original, "kind": "raw"}).encode(), "stale"),
+        (json.dumps({**original, "dependencies": []}).encode(), "stale"),
         (json.dumps({**original, "size": 1}).encode(), "size mismatch"),
     )
     for payload, issue in cases:
         sidecar.write_bytes(payload)
-        assert any(issue in diagnostic for diagnostic in check_release(manifest).issues)
+        check = check_release(manifest, write_manifest=True)
+        assert check.release_manifest is None
+        assert any(issue in diagnostic for diagnostic in check.issues)
     result = CliRunner().invoke(
         main, ["--json", "release", "check", str(manifest_path)]
     )
@@ -228,7 +244,7 @@ async def test_final_inspections_share_media_budget_after_speech_release(
     rendezvous = threading.Barrier(slots)
     lock = threading.Lock()
     active = 0
-    inspect = build_module.inspect_audio
+    inspect = stages_module.inspect_audio
     inspected: list[str] = []
 
     @asynccontextmanager
@@ -254,8 +270,8 @@ async def test_final_inspections_share_media_budget_after_speech_release(
             with lock:
                 active -= 1
 
-    monkeypatch.setattr(build_module, "open_speech_backend", backend)
-    monkeypatch.setattr(build_module, "inspect_audio", inspect_file)
+    monkeypatch.setattr(backend_module, "open_speech_backend", backend)
+    monkeypatch.setattr(stages_module, "inspect_audio", inspect_file)
     await build_audiobook(load_manifest(config))
     assert sorted(inspected) == [".mp3", ".wav"]
     report = next((book_workspace / "build/yakbox/reports").glob("*.inspection.json"))

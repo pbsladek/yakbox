@@ -15,11 +15,14 @@ from typing import cast
 import pytest
 from tests.schema_helpers import validate_contract
 
+import yakbox.audiobook.alignment as alignment_module
+import yakbox.audiobook.backend as backend_module
 import yakbox.audiobook.build as build_module
 from yakbox.audio.crop import SpeechRegion
 from yakbox.audiobook import (
     AudiobookManifest,
     BackendProfile,
+    BuildStage,
     apply_cache_cleanup,
     apply_cleanup,
     assemble_release,
@@ -37,7 +40,11 @@ from yakbox.audiobook import (
     restore_trash,
     select_build_chapters,
 )
-from yakbox.audiobook.artifacts import ArtifactKind
+from yakbox.audiobook import stages as stages_module
+from yakbox.audiobook import synthesis as synthesis_module
+from yakbox.audiobook.artifacts import ArtifactKind, repair_artifact_metadata
+from yakbox.audiobook.backend import chunk_chatterbox
+from yakbox.audiobook.journal import target_locked
 from yakbox.audiobook.planner import ChunkRoute, PlanNode, plan_audiobook
 from yakbox.audiobook.shards import (
     export_shard_manifests,
@@ -69,13 +76,13 @@ from yakbox.speech.short_utterances import CarrierRecipe
 def test_chatterbox_chunk_seeds_are_stable_and_distinct() -> None:
     options = ChatterboxSynthesisOptions(seed=42)
 
-    first = build_module._chunk_chatterbox(
+    first = chunk_chatterbox(
         options, chapter_id="chapter", chunk_index=1, text="First."
     )
-    repeated = build_module._chunk_chatterbox(
+    repeated = chunk_chatterbox(
         options, chapter_id="chapter", chunk_index=1, text="First."
     )
-    second = build_module._chunk_chatterbox(
+    second = chunk_chatterbox(
         options, chapter_id="chapter", chunk_index=2, text="Second."
     )
 
@@ -99,7 +106,7 @@ def test_short_utterance_retry_profile_changes_candidate_seed_material() -> None
         chatterbox=ChatterboxSynthesisOptions(seed=4_321),
     )
 
-    ordinary = build_module._short_utterance_seed_material(
+    ordinary = synthesis_module._short_utterance_seed_material(
         manifest,
         ChunkRoute("liora", "liora", seed=42),
         default_profile,
@@ -107,7 +114,7 @@ def test_short_utterance_retry_profile_changes_candidate_seed_material() -> None
         chapter_id="chapter",
         chunk_index=46,
     )
-    retry = build_module._short_utterance_seed_material(
+    retry = synthesis_module._short_utterance_seed_material(
         manifest,
         ChunkRoute("liora", "liora-retry", seed=43),
         default_profile,
@@ -122,12 +129,15 @@ def test_short_utterance_retry_profile_changes_candidate_seed_material() -> None
 
 def test_short_utterance_context_prefers_stripped_tags_at_the_dialogue_edge() -> None:
     route = ChunkRoute("wren", "wren")
-    node = cast(
-        PlanNode,
-        SimpleNamespace(
-            chunks=("He stayed beside the sealed door.", "No.", "Leave it alone."),
-            chunk_routes=(route, route, route),
-        ),
+    node = PlanNode(
+        id="one:synthesize",
+        stage=BuildStage.SYNTHESIZE,
+        chapter_id="one",
+        fingerprint="a" * 64,
+        dependencies=(),
+        output=Path("one.wav"),
+        chunks=("He stayed beside the sealed door.", "No.", "Leave it alone."),
+        chunk_routes=(route, route, route),
     )
     context = (
         AttributionContext(
@@ -137,7 +147,7 @@ def test_short_utterance_context_prefers_stripped_tags_at_the_dialogue_edge() ->
         ),
     )
 
-    previous, following = build_module._short_utterance_context(
+    previous, following = synthesis_module._short_utterance_context(
         node,
         1,
         route,
@@ -203,7 +213,7 @@ async def test_manuscript_verification_is_a_managed_release_gate(
     )
     aligner = _ChapterVerificationAligner()
     monkeypatch.setattr(
-        build_module, "open_local_aligner", lambda *_args, **_kwargs: aligner
+        alignment_module, "open_local_aligner", lambda *_args, **_kwargs: aligner
     )
     manifest = load_manifest(manifest_path)
 
@@ -219,6 +229,78 @@ async def test_manuscript_verification_is_a_managed_release_gate(
     assert verification.is_file()
     assert json.loads(verification.read_text(encoding="utf-8"))["accepted"]
     assert check_release(manifest).complete
+    sidecar = verification.with_suffix(".json.artifact.json")
+    original = json.loads(sidecar.read_bytes())
+    for field, value in (("id", "other:verify_manuscript"), ("dependencies", [])):
+        sidecar.write_text(json.dumps({**original, field: value}))
+        check = check_release(manifest, write_manifest=True)
+        assert check.release_manifest is None
+        assert any("stale manuscript verification" in issue for issue in check.issues)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("verification", [False, True])
+async def test_repaired_master_rebuilds_only_its_consumers(
+    book_workspace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    verification: bool,
+) -> None:
+    config = book_workspace / "yakbox.toml"
+    with (book_workspace / "source/book.md").open("a") as source:
+        source.write("\n# Another Chapter\n\nSome different audio.\n")
+    if verification:
+        with config.open("a") as manifest_file:
+            manifest_file.write("\n[whisper_qa]\nchapter_verification=true\n")
+    aligner = _ChapterVerificationAligner()
+    monkeypatch.setattr(
+        alignment_module, "open_local_aligner", lambda *_args, **_kwargs: aligner
+    )
+    manifest = load_manifest(config)
+    first = await build_audiobook(manifest)
+    master, other = (r for r in first.artifacts if r.kind is ArtifactKind.MASTER)
+    chapter = master.path.stem
+    master.path.write_bytes(other.path.read_bytes())
+    repaired = repair_artifact_metadata(
+        master, root=manifest.target("default").output_root
+    )
+    assert repaired.sha256 != master.sha256
+    release = check_release(manifest, write_manifest=True)
+    assert not release.complete and release.release_manifest is None
+    pending = {f"{chapter}:encode_mp3", f"{chapter}:inspect"}
+    if verification:
+        pending.add(f"{chapter}:verify_manuscript")
+        with pytest.raises(BuildError, match="prerequisites"):
+            await build_audiobook(manifest, from_stage="encode_mp3")
+    reusable = {r.id for r in first.artifacts} - pending
+    assert set(preflight_audiobook_build(manifest).reusable_node_ids) == reusable
+    second = await build_audiobook(manifest)
+    assert set(second.reused_nodes) == reusable
+    before = {r.id: r for r in first.artifacts}
+    after = {r.id: r for r in second.artifacts}
+    assert (
+        before[f"{chapter}:encode_mp3"].sha256 != after[f"{chapter}:encode_mp3"].sha256
+    )
+    assert all(after[node].master_sha256 == repaired.sha256 for node in pending)
+    assert check_release(manifest, write_manifest=True).complete
+
+
+@pytest.mark.asyncio
+async def test_legacy_delivery_without_master_digest_requires_one_rebuild(
+    built_book_workspace: Path,
+) -> None:
+    manifest = load_manifest(built_book_workspace / "yakbox.toml")
+    records = inventory_artifacts(manifest.target("default").output_root).records
+    delivery = next(r for r in records if r.kind is ArtifactKind.DELIVERY)
+    sidecar = delivery.path.with_suffix(".mp3.artifact.json")
+    value = json.loads(sidecar.read_bytes())
+    del value["master_sha256"]
+    sidecar.write_text(json.dumps(value))
+    assert not check_release(manifest).complete
+    second = await build_audiobook(manifest)
+    assert delivery.id not in second.reused_nodes
+    assert check_release(manifest).complete
+    third = await build_audiobook(manifest)
+    assert delivery.id in third.reused_nodes
 
 
 @pytest.mark.asyncio
@@ -234,7 +316,7 @@ async def test_failed_manuscript_verification_prevents_delivery_encoding(
     )
     aligner = _ChapterVerificationAligner(mismatch=True)
     monkeypatch.setattr(
-        build_module, "open_local_aligner", lambda *_args, **_kwargs: aligner
+        alignment_module, "open_local_aligner", lambda *_args, **_kwargs: aligner
     )
     manifest = load_manifest(manifest_path)
 
@@ -569,7 +651,7 @@ async def test_local_preview_and_audition_use_isolated_backend(
         backend_options.append(options)
         yield service
 
-    monkeypatch.setattr(build_module, "open_speech_backend", backend)
+    monkeypatch.setattr(backend_module, "open_speech_backend", backend)
     text = "Complete sentence. " + "word " * 200
 
     await preview_audiobook(load_manifest(manifest_path), text=text)
@@ -645,16 +727,16 @@ async def test_opt_in_short_utterance_build_routes_verified_crop_and_reuses_cach
         )
 
     monkeypatch.setattr(
-        build_module,
+        alignment_module,
         "open_local_aligner",
         open_aligner,
     )
     monkeypatch.setattr(
-        build_module,
+        synthesis_module,
         "synthesize_short_utterance",
         short_synthesis,
     )
-    monkeypatch.setattr(build_module, "inspect_joins", join_inspection)
+    monkeypatch.setattr(synthesis_module, "inspect_joins", join_inspection)
     manifest = load_manifest(manifest_path)
 
     first = await build_audiobook(manifest, through_stage="synthesize")
@@ -699,7 +781,7 @@ async def test_explicit_preview_and_audition_apply_manifest_pronunciations(
     ) -> AsyncGenerator[TextToSpeechService]:
         yield service
 
-    monkeypatch.setattr(build_module, "open_speech_backend", backend)
+    monkeypatch.setattr(backend_module, "open_speech_backend", backend)
     manifest = load_manifest(book_workspace / "yakbox.toml")
 
     await preview_audiobook(manifest, text="A short preview.")
@@ -718,7 +800,7 @@ async def test_audition_matrix_is_deterministic_and_reports_persistable_settings
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     manifest = load_manifest(book_workspace / "yakbox.toml")
-    original_open = build_module.open_speech_backend
+    original_open = backend_module.open_speech_backend
     opened = 0
 
     @asynccontextmanager
@@ -733,7 +815,7 @@ async def test_audition_matrix_is_deterministic_and_reports_persistable_settings
         async with original_open(name, device=device) as service:
             yield service
 
-    monkeypatch.setattr(build_module, "open_speech_backend", tracked_open)
+    monkeypatch.setattr(backend_module, "open_speech_backend", tracked_open)
     records = await audition_audiobook(
         manifest,
         profiles=("default",),
@@ -807,7 +889,7 @@ async def test_failed_build_resumes_same_run_and_reuses_verified_nodes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     manifest = load_manifest(book_workspace / "yakbox.toml")
-    original = build_module.master_wav
+    original = stages_module.master_wav
     calls = 0
 
     def fail_once(
@@ -828,7 +910,7 @@ async def test_failed_build_resumes_same_run_and_reuses_verified_nodes(
             overwrite=overwrite,
         )
 
-    monkeypatch.setattr(build_module, "master_wav", fail_once)
+    monkeypatch.setattr(stages_module, "master_wav", fail_once)
     with pytest.raises(BuildError, match="Build failed"):
         await build_audiobook(manifest)
     failed_runs = tuple((book_workspace / ".yakbox" / "runs").iterdir())
@@ -987,6 +1069,7 @@ class _AlternatingRateFakeService(FakeSpeechService):
 
 class _CapturingFakeService(FakeSpeechService):
     def __init__(self) -> None:
+        self.rendered_samples: list[tuple[int, bytes]] = []
         self.texts: list[str] = []
         self.captured_requests: list[SpeechSynthesisRequest] = []
 
@@ -999,11 +1082,16 @@ class _CapturingFakeService(FakeSpeechService):
     ) -> SpeechArtifact:
         self.texts.append(request.text)
         self.captured_requests.append(request)
-        return await super().synthesize_to_file(
+        artifact = await super().synthesize_to_file(
             replace(request, sample_rate=24_000),
             destination,
             overwrite=overwrite,
         )
+        with wave.open(str(destination), "rb") as wav:
+            offset = wav.getnframes() // 2
+            wav.setpos(offset)
+            self.rendered_samples.append((offset, wav.readframes(128)))
+        return artifact
 
 
 class _FailingFakeService(FakeSpeechService):
@@ -1042,7 +1130,7 @@ async def test_cancelled_audiobook_run_is_resumable_and_releases_lock(
     ) -> AsyncGenerator[TextToSpeechService]:
         yield service
 
-    monkeypatch.setattr(build_module, "open_speech_backend", blocking_backend)
+    monkeypatch.setattr(backend_module, "open_speech_backend", blocking_backend)
     manifest = load_manifest(book_workspace / "yakbox.toml")
     task = asyncio.create_task(build_audiobook(manifest))
     await service.started.wait()
@@ -1058,7 +1146,7 @@ async def test_cancelled_audiobook_run_is_resumable_and_releases_lock(
         .splitlines()
     ]
     assert events[-1]["event"] == "run_interrupted"
-    assert not (book_workspace / ".yakbox" / "locks" / "default.lock").exists()
+    assert not target_locked(book_workspace / ".yakbox", "default")
 
     @asynccontextmanager
     async def fake_backend(
@@ -1066,7 +1154,7 @@ async def test_cancelled_audiobook_run_is_resumable_and_releases_lock(
     ) -> AsyncGenerator[TextToSpeechService]:
         yield FakeSpeechService()
 
-    monkeypatch.setattr(build_module, "open_speech_backend", fake_backend)
+    monkeypatch.setattr(backend_module, "open_speech_backend", fake_backend)
     resumed = await build_audiobook(manifest)
     assert resumed.resumed
     assert resumed.run_directory == run_directory
@@ -1094,7 +1182,7 @@ async def test_local_chapter_chunks_share_one_isolated_worker_request(
     ) -> AsyncGenerator[TextToSpeechService]:
         yield service
 
-    monkeypatch.setattr(build_module, "open_speech_backend", backend)
+    monkeypatch.setattr(backend_module, "open_speech_backend", backend)
     result = await build_audiobook(
         load_manifest(manifest_path),
         through_stage="synthesize",
@@ -1122,6 +1210,7 @@ async def test_character_routes_switch_voice_reference_and_performance_per_chunk
         "<!-- yakbox:speech:speaker name=mara -->\n\n"
         '"I have spent twelve years wondering why it called my name. I will not '
         'let fear answer for me again," Mara said.\n\n'
+        "<!-- yakbox:speech:pause ms=100 -->\n\n"
         "The signal sharpened into a thin, impossible chord, and every dark "
         "screen in the room woke at once.\n",
         encoding="utf-8",
@@ -1166,7 +1255,7 @@ async def test_character_routes_switch_voice_reference_and_performance_per_chunk
     ) -> AsyncGenerator[TextToSpeechService]:
         yield service
 
-    monkeypatch.setattr(build_module, "open_speech_backend", backend)
+    monkeypatch.setattr(backend_module, "open_speech_backend", backend)
     manifest = load_manifest(manifest_path)
     first = await build_audiobook(manifest)
     second = await build_audiobook(manifest)
@@ -1212,13 +1301,43 @@ async def test_character_routes_switch_voice_reference_and_performance_per_chunk
 
     plan = json.loads((first.run_directory / "plan.json").read_text(encoding="utf-8"))
     chunks = plan["nodes"][0]["chunks"]
-    assert [chunk["speaker"] for chunk in chunks] == [
+    assert [chunk["speaker"] for chunk in chunks if chunk["speaker"] is not None] == [
         "narrator",
         "wren",
         "narrator",
         "mara",
         "narrator",
         "narrator",
+    ]
+    _assert_routed_audio(tmp_path, service)
+
+
+def _assert_routed_audio(workspace: Path, service: _CapturingFakeService) -> None:
+    timeline_path = next((workspace / ".yakbox/assemblies/default").glob("*.json"))
+    timeline = json.loads(timeline_path.read_bytes())
+    expected = zip(service.captured_requests, service.rendered_samples, strict=True)
+    with wave.open(str(workspace / timeline["raw_audio"]), "rb") as chapter:
+        for part in timeline["chunks"]:
+            start, end = part["start_frame"], part["end_frame"]
+            if part["kind"] == "explicit_pause":
+                assert end - start == chapter.getframerate() // 10
+                chapter.setpos(start)
+                assert chapter.readframes(end - start) == bytes((end - start) * 2)
+                continue
+            request, (offset, sample) = next(expected)
+            assert part["profile"] == request.profile
+            assert (
+                part["text_sha256"] == hashlib.sha256(request.text.encode()).hexdigest()
+            )
+            # Compare the backend's own interior PCM beyond the fades at joins.
+            chapter.setpos(start + offset)
+            assert any(sample)
+            assert chapter.readframes(128) == sample
+    assert next(expected, None) is None
+    assert [part["kind"] for part in timeline["chunks"]] == [
+        *(["speech"] * 5),
+        "explicit_pause",
+        "speech",
     ]
 
 
@@ -1245,7 +1364,7 @@ async def test_chatterbox_native_rate_is_used_for_explicit_pauses(
     ) -> AsyncGenerator[TextToSpeechService]:
         yield _NativeRateFakeService()
 
-    monkeypatch.setattr(build_module, "open_speech_backend", backend)
+    monkeypatch.setattr(backend_module, "open_speech_backend", backend)
     result = await build_audiobook(
         load_manifest(manifest_path), through_stage="synthesize"
     )
@@ -1282,7 +1401,7 @@ async def test_mismatched_backend_chunks_are_normalized_before_join(
     ) -> AsyncGenerator[TextToSpeechService]:
         yield service
 
-    monkeypatch.setattr(build_module, "open_speech_backend", backend)
+    monkeypatch.setattr(backend_module, "open_speech_backend", backend)
     result = await build_audiobook(
         load_manifest(manifest_path), through_stage="synthesize"
     )
@@ -1330,9 +1449,9 @@ async def test_failed_chapter_resumes_from_verified_file_backed_chunk_cache(
     ) -> AsyncGenerator[TextToSpeechService]:
         yield next(services)
 
-    monkeypatch.setattr(build_module, "open_speech_backend", backend)
+    monkeypatch.setattr(backend_module, "open_speech_backend", backend)
 
-    with pytest.raises(BuildError, match=r"book\.md:\d+-\d+.*injected chunk failure"):
+    with pytest.raises(BuildError, match=r"book\.md:\d+-\d+.*build_error"):
         await build_audiobook(manifest, through_stage="synthesize")
     cached = tuple((book_workspace / ".yakbox" / "cache" / "synthesis").rglob("*.wav"))
     assert len(cached) == 1
@@ -1431,3 +1550,42 @@ def _assert_audition_input(path: Path, text: str, *, token_count: int) -> None:
     assert payload["input_text_sha256"] == hashlib.sha256(text.encode()).hexdigest()
     assert payload["input_token_count"] == token_count
     validate_contract("audiobook-audition", payload)
+
+
+@pytest.mark.asyncio
+async def test_release_speech_before_master_when_last_chapter_is_cached(
+    book_workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (book_workspace / "source/book.md").write_text(
+        "# One\n\nFirst chapter.\n\n# Two\n\nLast chapter.\n"
+    )
+    manifest = load_manifest(book_workspace / "yakbox.toml")
+    await build_audiobook(manifest, chapter_selector="2", through_stage="synthesize")
+    events: list[str] = []
+
+    @asynccontextmanager
+    async def traced_backend(
+        *_args: object, **_kwargs: object
+    ) -> AsyncGenerator[TextToSpeechService]:
+        events.append("open")
+        try:
+            yield FakeSpeechService()
+        finally:
+            events.append("close")
+
+    master = stages_module.master_wav
+
+    def traced_master(
+        source: Path, destination: Path, *, sample_rate: int, overwrite: bool
+    ) -> None:
+        events.append("master")
+        master(source, destination, sample_rate=sample_rate, overwrite=overwrite)
+
+    monkeypatch.setattr(backend_module, "open_speech_backend", traced_backend)
+    monkeypatch.setattr(stages_module, "master_wav", traced_master)
+    result = await build_audiobook(manifest, through_stage="master")
+    assert "0002-two:synthesize" in result.reused_nodes
+    assert events == ["open", "close", "master", "master"]
+    events.clear()
+    await build_audiobook(manifest, through_stage="master")
+    assert not events

@@ -116,6 +116,7 @@ jobs:
       - name: Test
         run: >-
           uv run pytest --quiet --tb=line --maxfail=10
+          --durations=10
           --cov=yakbox --cov-branch
           --cov-report=xml:coverage.xml --junitxml=test-results.xml
       - name: Upload test diagnostics

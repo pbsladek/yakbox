@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from tests.unit.test_whisper_tooling import _alignment
+from tests.support.alignment import make_whisper_alignment
 
 from yakbox.diagnostics import checks, run_doctor
 from yakbox.errors import BackendUnavailableError
@@ -16,7 +16,7 @@ from yakbox.errors import BackendUnavailableError
 async def test_doctor_deep_whisper_smoke_is_bounded_and_reports_model_failures(
     monkeypatch: pytest.MonkeyPatch, failure: bool
 ) -> None:
-    align = AsyncMock(return_value=_alignment())
+    align = AsyncMock(return_value=make_whisper_alignment())
     if failure:
         align.side_effect = BackendUnavailableError("Runtime unavailable")
     factory = Mock(return_value=SimpleNamespace(align=align))

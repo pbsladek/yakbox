@@ -86,8 +86,7 @@ def prepare_turbo_reference(model: object, path: str, exaggeration: float) -> No
     def normalize_float32(wav: object, sr: int, target_lufs: int = -27) -> _Samples:
         return normalize(wav, sr, target_lufs).astype("float32", copy=False)
 
-    # Upstream 0.1.7 applies a NumPy float64 gain before the MPS tokenizer.
-    # Override only this instance's normalization for this reference encoding.
+    # The upstream gain promotes samples to float64, which MPS cannot use.
     attributes = vars(encoder)
     previous = attributes.get("norm_loudness")
     attributes["norm_loudness"] = normalize_float32

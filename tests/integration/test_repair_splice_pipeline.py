@@ -8,33 +8,16 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from tests.unit.test_short_utterances import (
-    _ExpectedTextAligner,
-    _LongFakeSpeechService,
+from tests.support.short_speech import (
+    LongFakeSpeechService,
+    WindowAligner,
 )
 
 from yakbox._files import sha256_file
 from yakbox.audiobook import load_manifest, repair
 from yakbox.audiobook.repair_cache import RepairCacheEvent, RepairStageCache
 from yakbox.errors import BuildError
-from yakbox.speech.alignment import AlignmentResult
 from yakbox.speech.models import SpeechSynthesisRequest
-
-
-class _WindowAligner(_ExpectedTextAligner):
-    async def align_window(
-        self,
-        audio: Path,
-        expected_text: str,
-        *,
-        language: str,
-        start_seconds: float,
-        end_seconds: float,
-    ) -> AlignmentResult:
-        result = await self.align(audio, expected_text, language=language)
-        return replace(
-            result, clip_start_seconds=start_seconds, clip_end_seconds=end_seconds
-        )
 
 
 @pytest.fixture
@@ -60,7 +43,7 @@ async def test_subchunk_repair_splices_real_pcm_and_reuses_verified_dsp_stages(
 ) -> None:
     manifest, plan = splice_inputs
     chunk = plan.chunks[0]
-    service = _LongFakeSpeechService()
+    service = LongFakeSpeechService()
     original = manifest.root / "original.wav"
     request = SpeechSynthesisRequest(text=chunk.text, voice="narrator")
     await service.synthesize_to_file(request, original)
@@ -81,7 +64,7 @@ async def test_subchunk_repair_splices_real_pcm_and_reuses_verified_dsp_stages(
             chunk,
             request=request,
             service=service,
-            aligner=_WindowAligner(),
+            aligner=WindowAligner(),
             destination=destination,
             stage_cache=cache,
             cache_events=events,
@@ -110,7 +93,7 @@ async def test_subchunk_repair_refuses_failed_quality_gates_and_cleans_temporary
 ) -> None:
     manifest, plan = splice_inputs
     chunk = plan.chunks[0]
-    service = _LongFakeSpeechService()
+    service = LongFakeSpeechService()
     original = manifest.root / "original.wav"
     request = SpeechSynthesisRequest(text=chunk.text, voice="narrator")
     await service.synthesize_to_file(request, original)
@@ -134,7 +117,7 @@ async def test_subchunk_repair_refuses_failed_quality_gates_and_cleans_temporary
             chunk,
             request=request,
             service=service,
-            aligner=_WindowAligner(),
+            aligner=WindowAligner(),
             destination=destination,
             stage_cache=RepairStageCache(manifest.root / "cache"),
             cache_events=[],
@@ -169,8 +152,8 @@ async def test_full_chunk_sentence_repair_still_requires_qa(
             plan,
             chunk,
             request=SpeechSynthesisRequest(text=chunk.text, voice="narrator"),
-            service=_LongFakeSpeechService(),
-            aligner=_WindowAligner(),
+            service=LongFakeSpeechService(),
+            aligner=WindowAligner(),
             destination=destination,
             stage_cache=RepairStageCache(manifest.root / "cache"),
             cache_events=[],

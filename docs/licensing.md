@@ -137,10 +137,8 @@ package versions and hashes, immutable model revisions, file allowlists,
 checksums, source URLs, conversion recipes, and license identifiers. The
 qualification candidates use the same controls in
 `src/yakbox/data/speech-model-candidates-v1.toml` but carry no default-model
-authority. The
-qualification record in `docs/speech-analysis-qualification.md` states which
-runtime and corpus gates have actually been run. A pinned artifact is not
-automatically a qualified artifact.
+authority. See [speech-analysis qualification](speech-analysis-qualification.md)
+for conversion evidence and the checks required to change the selected model.
 
 ## Optional phoneme forced alignment
 
@@ -165,4 +163,4 @@ files; it does not independently determine their licensing or consent status.
 Model weights remain user-managed and are not bundled in Yakbox distributions.
 MLX conversions and the auxiliary S3TokenizerV2 snapshot require their own
 source/revision/license review before recording the combined local file set.
-See [keeping Chatterbox usable](chatterbox-maintenance.md).
+See [Archived models](backends-and-speech.md#archived-models).

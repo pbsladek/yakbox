@@ -10,12 +10,13 @@ from typing import NoReturn, Protocol
 import click
 
 from yakbox._files import atomic_write_bytes
-from yakbox.audiobook import load_manifest, normalize_sources, plan_audiobook
+from yakbox.audiobook import load_manifest, plan_audiobook
 from yakbox.audiobook.dialogue import (
     dialogue_transformation_report,
     render_dialogue_routes,
     suggest_dialogue_routes,
 )
+from yakbox.audiobook.sources import normalize_manifest
 from yakbox.errors import ValidationError, YakboxError
 
 
@@ -127,17 +128,7 @@ def dialogue_routes_check_command(manifest: Path) -> None:
         loaded = load_manifest(manifest)
         if loaded.dialogue.routes is None:
             raise ValidationError("dialogue.routes is not configured")
-        document = normalize_sources(
-            loaded.sources,
-            pronunciations=loaded.pronunciations,
-            max_pause_ms=loaded.max_pause_ms,
-            strip_attribution_tags=loaded.dialogue.strip_attribution_tags,
-            dialogue_routes=loaded.dialogue.routes,
-            expressive_tag_handling=loaded.dialogue.expressive_tag_handling,
-            retain_first_attribution_per_scene=(
-                loaded.dialogue.retain_first_attribution_per_scene
-            ),
-        )
+        document = normalize_manifest(loaded)
         plan_audiobook(loaded, document)
     except YakboxError as error:
         _fail(error)

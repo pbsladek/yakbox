@@ -2,25 +2,44 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 import tomllib
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from click.testing import CliRunner
 from tests.schema_helpers import validate_contract
 
+import yakbox.audiobook.build as build_module
 from yakbox.cli import main
 from yakbox.speech.analysis_migration import preview_manifest_migration
 from yakbox.speech.analysis_runtime_install import AnalysisRuntimeInstaller
 
 
 def test_help_does_not_import_torch() -> None:
-    runner = CliRunner()
-    result = runner.invoke(main, ["--help"])
-    assert result.exit_code == 0
-    assert "build" in result.output
-    assert "chatterbox" not in result.output.casefold()
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """import sys
+attempts = []
+def record_import(event, args):
+    if event == "import":
+        attempts.append(args[0])
+sys.addaudithook(record_import)
+from yakbox.cli import main
+main(args=["--help"], standalone_mode=False)
+assert "torch" not in attempts and "torch" not in sys.modules
+""",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=True,
+    )
+    assert "build" in result.stdout
 
 
 def test_whisper_calibration_cli_emits_versioned_metrics() -> None:
@@ -909,3 +928,36 @@ def test_report_failures_publish_the_effective_exit_code(
         assert payload["status"] == "partial_failure"
         assert payload["exit_code"] == result.exit_code
         validate_contract("cli-output", payload)
+
+
+def test_bounded_plan_shares_build_fingerprint_and_prepares_once(
+    book_workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = book_workspace / "yakbox.toml"
+    with path.open("a") as stream:
+        stream.write('through_stage = "synthesize"\n')
+    normalize = Mock(wraps=build_module.normalize_manifest)
+    plan = Mock(wraps=build_module.plan_audiobook)
+    monkeypatch.setattr(build_module, "normalize_manifest", normalize)
+    monkeypatch.setattr(build_module, "plan_audiobook", plan)
+    runner = CliRunner()
+    planned = runner.invoke(main, ["--json", "plan", str(path)])
+    assert planned.exit_code == 0, planned.output
+    graph = json.loads(planned.output)["data"]
+    normalize.assert_called_once()
+    plan.assert_called_once()
+    validate_contract("audiobook-plan", graph)
+    assert graph["execution"]["node_ids"] == ["0001-chapter-one:synthesize"]
+    assert graph["full_plan_fingerprint"] != graph["fingerprint"]
+    for options in ([], ["--missing"]):
+        normalize.reset_mock()
+        plan.reset_mock()
+        built = runner.invoke(
+            main, ["--json", "build", str(path), "--dry-run", *options]
+        )
+        assert built.exit_code == 0, built.output
+        assert (
+            json.loads(built.output)["data"]["plan_fingerprint"] == graph["fingerprint"]
+        )
+        normalize.assert_called_once()
+        plan.assert_called_once()

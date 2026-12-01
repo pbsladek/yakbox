@@ -4,7 +4,9 @@ import json
 import math
 import struct
 import wave
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 from typing import cast
 
 import pytest
@@ -23,6 +25,7 @@ from yakbox.audiobook.assembly_manifest import (
     assembly_manifest_path,
     locate_assembly_time,
 )
+from yakbox.audiobook.backend import chunk_chatterbox
 from yakbox.audiobook.planner import PlanNode
 from yakbox.audiobook.repair import (
     RepairMode,
@@ -36,7 +39,7 @@ from yakbox.audiobook.repair import (
     plan_repair,
     stage_repair_batch_entry,
 )
-from yakbox.audiobook.repairs import load_approved_repairs
+from yakbox.audiobook.repairs import install_approved_repair, load_approved_repairs
 from yakbox.errors import ValidationError
 from yakbox.speech import ChatterboxSynthesisOptions
 
@@ -53,7 +56,7 @@ def test_chunk_identity_and_seed_survive_earlier_paragraph_insertion(
     first = _synthesis_node(manifest)
     stable_index = first.chunks.index("The passage that must stay stable.")
     stable_id = first.chunk_ids[stable_index]
-    first_seed = build_module._chunk_chatterbox(
+    first_seed = chunk_chatterbox(
         ChatterboxSynthesisOptions(seed=42),
         chunk_id=stable_id,
         chapter_id=first.chapter_id,
@@ -68,7 +71,7 @@ def test_chunk_identity_and_seed_survive_earlier_paragraph_insertion(
     )
     second = _synthesis_node(manifest)
     moved_index = second.chunks.index("The passage that must stay stable.")
-    second_seed = build_module._chunk_chatterbox(
+    second_seed = chunk_chatterbox(
         ChatterboxSynthesisOptions(seed=42),
         chunk_id=second.chunk_ids[moved_index],
         chapter_id=second.chapter_id,
@@ -448,3 +451,32 @@ def _synthesis_node(manifest: AudiobookManifest) -> PlanNode:
         for node in plan_audiobook(manifest, document).nodes
         if node.stage.value == "synthesize"
     )
+
+
+def test_concurrent_approvals_merge_and_share_audio(tmp_path: Path) -> None:
+    candidate = tmp_path / "candidate.wav"
+    candidate.write_bytes(b"shared candidate")
+    barrier = Barrier(2)
+
+    def approve(chunk_id: str) -> None:
+        barrier.wait(timeout=5)
+        install_approved_repair(
+            tmp_path,
+            "default",
+            chunk_id=chunk_id,
+            text_sha256="a" * 64,
+            profile="default",
+            source_path="book.md",
+            source_start_line=1,
+            source_end_line=2,
+            repair_id="session",
+            take=1,
+            candidate_audio=candidate,
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(approve, ("one", "two")))
+    one, two = load_approved_repairs(tmp_path, "default")
+    assert (one.chunk_id, two.chunk_id) == ("one", "two")
+    assert one.audio_path == two.audio_path
+    assert one.audio_path.read_bytes() == candidate.read_bytes()

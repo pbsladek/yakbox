@@ -2,14 +2,13 @@ from __future__ import annotations
 
 import hashlib
 import json
-import wave
 from pathlib import Path
 
 import httpx
 import pytest
 from jsonschema import Draft202012Validator
+from tests.support.corpus import write_voice, write_voice_registry
 
-from yakbox._files import sha256_file
 from yakbox.errors import ValidationError
 from yakbox.schemas import load_schema
 from yakbox.speech.analysis_corpus_archives import (
@@ -32,56 +31,6 @@ from yakbox.speech.analysis_corpus_text_sources import (
 )
 
 
-def _voice(path: Path, *, seconds: int = 20) -> None:
-    rate = 16_000
-    with wave.open(str(path), "wb") as writer:
-        writer.setnchannels(1)
-        writer.setsampwidth(2)
-        writer.setframerate(rate)
-        for second in range(seconds):
-            amplitude = 0 if second in {6, 13} else 2_000
-            writer.writeframesraw(
-                b"".join(
-                    int(amplitude).to_bytes(2, "little", signed=True)
-                    for _ in range(rate)
-                )
-            )
-
-
-def _registry(
-    path: Path,
-    audio: Path,
-    *,
-    source_digest: str = "a" * 64,
-    source_url: str = "https://example.invalid/source.wav",
-) -> None:
-    digest = sha256_file(audio)
-    path.write_text(
-        f'''schema_version = 1
-rights_policy = "Public domain only"
-
-[voices.reader-one]
-file = "voice.wav"
-sha256 = "{digest}"
-reader = "Reader One"
-reader_url = "https://example.invalid/reader"
-source_work = "Example"
-catalog_url = "https://example.invalid/catalog"
-source_url = "{source_url}"
-source_sha256 = "{source_digest}"
-license_id = "LicenseRef-LibriVox-Public-Domain-US"
-rights_url = "https://librivox.org/pages/public-domain/"
-source_start_seconds = 0
-duration_seconds = 20
-sample_rate_hz = 16000
-channels = 1
-pcm_bits = 16
-filters = []
-''',
-        encoding="utf-8",
-    )
-
-
 def test_source_inventory_is_deterministic_licensed_and_schema_valid(
     tmp_path: Path,
 ) -> None:
@@ -89,8 +38,8 @@ def test_source_inventory_is_deterministic_licensed_and_schema_valid(
     registry = tmp_path / "voices.toml"
     output = tmp_path / "corpus"
     report = output / "inventory.json"
-    _voice(audio)
-    _registry(registry, audio)
+    write_voice(audio)
+    write_voice_registry(registry, audio)
 
     first = prepare_corpus_source_inventory(
         registry,
@@ -126,8 +75,8 @@ def test_source_inventory_loader_rejects_tampered_audio(
     registry = tmp_path / "voices.toml"
     output = tmp_path / "corpus"
     report = output / "inventory.json"
-    _voice(audio)
-    _registry(registry, audio)
+    write_voice(audio)
+    write_voice_registry(registry, audio)
     inventory = prepare_corpus_source_inventory(
         registry,
         repository_root=tmp_path,
@@ -150,8 +99,8 @@ def test_source_archives_download_once_and_verify_registered_digest(
     report = output / "archives.json"
     payload = b"digest-pinned public-domain source"
     source_digest = hashlib.sha256(payload).hexdigest()
-    _voice(audio)
-    _registry(registry, audio, source_digest=source_digest)
+    write_voice(audio)
+    write_voice_registry(registry, audio, source_digest=source_digest)
     requests: list[httpx.Request] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -192,8 +141,8 @@ def test_public_domain_source_texts_are_discovered_pinned_and_reverified(
     words = ("alpha beta gamma delta epsilon " * 30).strip() + "\n"
     payload = words.encode()
     requests: list[httpx.Request] = []
-    _voice(audio)
-    _registry(registry, audio)
+    write_voice(audio)
+    write_voice_registry(registry, audio)
 
     def handler(request: httpx.Request) -> httpx.Response:
         requests.append(request)
@@ -256,8 +205,8 @@ def test_collection_source_text_is_selected_by_title_and_reader(
     registry = tmp_path / "voices.toml"
     output = tmp_path / "texts"
     payload = ("collection source words " * 50).encode()
-    _voice(audio)
-    _registry(registry, audio)
+    write_voice(audio)
+    write_voice_registry(registry, audio)
     registry.write_text(
         registry.read_text(encoding="utf-8").replace(
             'source_work = "Example"',
@@ -311,11 +260,11 @@ def test_expanded_passages_are_independent_quiet_bounded_clusters(
     registry = tmp_path / "voices.toml"
     archive_root = tmp_path / "archives"
     output = tmp_path / "expanded"
-    _voice(prompt)
-    _voice(source_audio, seconds=40)
+    write_voice(prompt)
+    write_voice(source_audio, seconds=40)
     payload = source_audio.read_bytes()
     source_digest = hashlib.sha256(payload).hexdigest()
-    _registry(
+    write_voice_registry(
         registry,
         prompt,
         source_digest=source_digest,

@@ -3,6 +3,8 @@ from __future__ import annotations
 import importlib
 import inspect
 import re
+import subprocess
+import sys
 from contextlib import suppress
 from dataclasses import is_dataclass
 from enum import Enum
@@ -140,3 +142,20 @@ def test_error_codes_are_stable() -> None:
 
 def test_typed_distribution_marker_exists() -> None:
     assert (ROOT / "src" / "yakbox" / "py.typed").is_file()
+
+
+def test_manifest_import_leaves_execution_and_models_unloaded() -> None:
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys\nfrom yakbox.audiobook import load_manifest\n"
+            "names = ('build','synthesis','repair')\n"
+            "assert all('yakbox.audiobook.' + n not in sys.modules for n in names)\n"
+            "assert 'torch' not in sys.modules\n"
+            "from yakbox.audiobook import build_audiobook\n"
+            "assert callable(build_audiobook)\n",
+        ],
+        check=True,
+        timeout=15,
+    )

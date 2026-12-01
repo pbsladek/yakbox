@@ -4,7 +4,7 @@ import json
 from dataclasses import replace
 
 import pytest
-from tests.unit.test_speech_analysis_contracts import _alignment
+from tests.support.speech_analysis import make_forced_alignment
 
 from yakbox.errors import ValidationError, WorkerProtocolError
 from yakbox.speech.analysis_models import AlignmentPurpose, AudioSpan, VerifiedTextSpan
@@ -260,7 +260,7 @@ def test_forced_alignment_result_roundtrips_as_an_independently_committable_item
         "batch-1",
         0,
         SHA_A,
-        _alignment(),
+        make_forced_alignment(),
         OperationMetrics(16000, 16000, 100, 100, 0, False, 1),
     )
     assert parse_worker_response(encode_worker_response(item)) == item

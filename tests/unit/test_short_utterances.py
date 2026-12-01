@@ -9,6 +9,11 @@ from pathlib import Path
 from typing import override
 
 import pytest
+from tests.support.short_speech import (
+    ExpectedTextAligner,
+    LongFakeSpeechService,
+    make_candidate,
+)
 
 from yakbox._files import sha256_file
 from yakbox.audio.crop import (
@@ -34,7 +39,6 @@ from yakbox.speech.models import AudioFormat, SpeechArtifact, SpeechSynthesisReq
 from yakbox.speech.phonemes import PhonemeAlignmentResult, PhonemeToken
 from yakbox.speech.services import FakeSpeechService
 from yakbox.speech.short_synthesis import (
-    CandidateEvaluation,
     _acoustic_reason_codes,
     _apply_phoneme_gate,
     _rank_candidates,
@@ -43,7 +47,6 @@ from yakbox.speech.short_synthesis import (
 )
 from yakbox.speech.short_utterances import (
     CarrierPosition,
-    CarrierRecipe,
     ShortUtterancePolicy,
     ShortUtteranceStrategy,
     adapt_target_punctuation,
@@ -52,63 +55,25 @@ from yakbox.speech.short_utterances import (
 )
 
 
-def _rankable_candidate(
-    tmp_path: Path,
-    *,
-    index: int,
-    position: CarrierPosition,
-    confidence: float,
-    leading_ms: float,
-    natural: bool = False,
-    regions: tuple[SpeechRegion, ...] | None = None,
-) -> CandidateEvaluation:
-    audio = tmp_path / f"candidate-{index}.wav"
-    resolved_regions = regions or (SpeechRegion(leading_ms / 1_000, 0.95),)
-    primary = SpeechRegion(
-        resolved_regions[0].start_seconds,
-        resolved_regions[-1].end_seconds,
-    )
-    evidence = SpeechIslandEvidence(
-        duration_seconds=1.0,
-        regions=resolved_regions,
-        islands=(primary,),
-        primary_island=primary,
-        detached_prefix=(),
-        detached_suffix=(),
-        leading_silence_ms=primary.start_seconds * 1_000,
-        trailing_silence_ms=(1.0 - primary.end_seconds) * 1_000,
-    )
-    return CandidateEvaluation(
-        recipe=CarrierRecipe(index, "No.", "No.", "test", position, natural, index),
-        accepted=True,
-        reason_codes=(),
-        full_audio=audio,
-        extracted_audio=audio,
-        confidence=confidence,
-        crop=None,
-        acoustic=evidence,
-    )
-
-
 def test_ranking_uses_confidence_without_a_context_strategy_bias(
     tmp_path: Path,
 ) -> None:
     policy = ShortUtterancePolicy(prefer_natural_context=False)
-    direct = _rankable_candidate(
+    direct = make_candidate(
         tmp_path,
         index=1,
         position=CarrierPosition.DIRECT,
         confidence=0.9,
         leading_ms=35,
     )
-    contextual = _rankable_candidate(
+    contextual = make_candidate(
         tmp_path,
         index=2,
         position=CarrierPosition.MIDDLE,
         confidence=0.8,
         leading_ms=30,
     )
-    higher_confidence_context = _rankable_candidate(
+    higher_confidence_context = make_candidate(
         tmp_path,
         index=3,
         position=CarrierPosition.MIDDLE,
@@ -126,14 +91,14 @@ def test_ranking_uses_confidence_without_a_context_strategy_bias(
 def test_ranking_prefers_natural_context_within_confidence_tolerance(
     tmp_path: Path,
 ) -> None:
-    direct = _rankable_candidate(
+    direct = make_candidate(
         tmp_path,
         index=1,
         position=CarrierPosition.DIRECT,
         confidence=0.90,
         leading_ms=30,
     )
-    natural = _rankable_candidate(
+    natural = make_candidate(
         tmp_path,
         index=2,
         position=CarrierPosition.MIDDLE,
@@ -155,7 +120,7 @@ def test_ranking_prefers_natural_context_within_confidence_tolerance(
 def test_ranking_penalizes_internal_pauses_within_confidence_tolerance(
     tmp_path: Path,
 ) -> None:
-    continuous = _rankable_candidate(
+    continuous = make_candidate(
         tmp_path,
         index=1,
         position=CarrierPosition.MIDDLE,
@@ -163,7 +128,7 @@ def test_ranking_penalizes_internal_pauses_within_confidence_tolerance(
         leading_ms=30,
         regions=(SpeechRegion(0.03, 0.95),),
     )
-    fragmented = _rankable_candidate(
+    fragmented = make_candidate(
         tmp_path,
         index=2,
         position=CarrierPosition.MIDDLE,
@@ -704,35 +669,7 @@ def test_crop_does_not_expand_across_one_continuous_carrier_region(
     assert wav_duration_seconds(target) < 0.35
 
 
-class _LongFakeSpeechService(FakeSpeechService):
-    @override
-    async def synthesize_to_file(
-        self,
-        request: SpeechSynthesisRequest,
-        destination: Path,
-        *,
-        overwrite: bool = False,
-    ) -> SpeechArtifact:
-        if destination.exists() and not overwrite:
-            raise ArtifactError(f"Output already exists: {destination}")
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        rate = 16_000
-        with wave.open(str(destination), "wb") as writer:
-            writer.setparams((1, 2, rate, 0, "NONE", "not compressed"))
-            writer.writeframes(struct.pack("<h", 1_000) * rate * 5)
-        return SpeechArtifact(
-            path=destination,
-            backend="fake",
-            voice=request.voice,
-            output_format=AudioFormat.WAV,
-            bytes_written=destination.stat().st_size,
-            sha256=sha256_file(destination),
-            duration_seconds=5.0,
-            sample_rate=rate,
-        )
-
-
-class _CountingLongFakeSpeechService(_LongFakeSpeechService):
+class _CountingLongFakeSpeechService(LongFakeSpeechService):
     def __init__(self) -> None:
         self.calls = 0
 
@@ -800,41 +737,6 @@ class _RefinementAligner:
         step = (end - start) / len(words)
         tokens = tuple(
             AlignmentToken(word, start + index * step, start + (index + 1) * step, 0.99)
-            for index, word in enumerate(words)
-        )
-        return AlignmentResult(tokens, (), "fake", "fake", self.fingerprint)
-
-
-class _ExpectedTextAligner:
-    def __init__(self, *, prefix: str | None = None) -> None:
-        self.prefix = prefix
-        self.calls = 0
-
-    @property
-    def fingerprint(self) -> str:
-        return "a" * 64
-
-    async def align(
-        self,
-        audio: Path,
-        expected_text: str,
-        *,
-        language: str,
-    ) -> AlignmentResult:
-        del language
-        self.calls += 1
-        words = lexical_tokens(expected_text)
-        if self.prefix is not None:
-            words = (self.prefix, *words)
-        duration = wav_duration_seconds(audio)
-        step = duration * 0.8 / max(1, len(words))
-        tokens = tuple(
-            AlignmentToken(
-                word,
-                duration * 0.1 + index * step,
-                duration * 0.1 + index * step + step * 0.45,
-                0.99,
-            )
             for index, word in enumerate(words)
         )
         return AlignmentResult(tokens, (), "fake", "fake", self.fingerprint)
@@ -943,10 +845,10 @@ async def test_candidate_pipeline_prefers_verified_context_and_writes_safe_repor
     recipes = carrier_recipes(request.text, policy, seed_material="chapter:1")
     destination = tmp_path / "selected.wav"
     qa = tmp_path / "qa"
-    aligner = _ExpectedTextAligner()
+    aligner = ExpectedTextAligner()
 
     result = await synthesize_short_utterance(
-        service=_LongFakeSpeechService(),
+        service=LongFakeSpeechService(),
         aligner=aligner,
         request=request,
         destination=destination,
@@ -984,7 +886,7 @@ async def test_candidate_generation_cache_survives_evaluation_policy_change(
 
     first = await synthesize_short_utterance(
         service=service,
-        aligner=_ExpectedTextAligner(),
+        aligner=ExpectedTextAligner(),
         request=request,
         destination=tmp_path / "first.wav",
         recipes=recipes,
@@ -997,7 +899,7 @@ async def test_candidate_generation_cache_survives_evaluation_policy_change(
     changed = replace(base, minimum_alignment_confidence=0.45)
     second = await synthesize_short_utterance(
         service=service,
-        aligner=_ExpectedTextAligner(),
+        aligner=ExpectedTextAligner(),
         request=request,
         destination=tmp_path / "second.wav",
         recipes=recipes,
@@ -1029,9 +931,9 @@ async def test_candidate_evaluation_cache_skips_alignment_on_identical_rerun(
     recipes = carrier_recipes(request.text, policy, seed_material="chapter:stages")
     cache = tmp_path / "candidate-cache"
 
-    first_aligner = _ExpectedTextAligner()
+    first_aligner = ExpectedTextAligner()
     await synthesize_short_utterance(
-        service=_LongFakeSpeechService(),
+        service=LongFakeSpeechService(),
         aligner=first_aligner,
         request=request,
         destination=tmp_path / "first.wav",
@@ -1041,9 +943,9 @@ async def test_candidate_evaluation_cache_skips_alignment_on_identical_rerun(
         qa_directory=tmp_path / "qa-first",
         candidate_cache_directory=cache,
     )
-    second_aligner = _ExpectedTextAligner()
+    second_aligner = ExpectedTextAligner()
     result = await synthesize_short_utterance(
-        service=_LongFakeSpeechService(),
+        service=LongFakeSpeechService(),
         aligner=second_aligner,
         request=request,
         destination=tmp_path / "second.wav",
@@ -1075,8 +977,8 @@ async def test_candidate_extraction_cache_survives_evaluation_policy_change(
     recipes = carrier_recipes(request.text, base, seed_material="chapter:extract")
     cache = tmp_path / "candidate-cache"
     await synthesize_short_utterance(
-        service=_LongFakeSpeechService(),
-        aligner=_ExpectedTextAligner(),
+        service=LongFakeSpeechService(),
+        aligner=ExpectedTextAligner(),
         request=request,
         destination=tmp_path / "first.wav",
         recipes=recipes,
@@ -1088,8 +990,8 @@ async def test_candidate_extraction_cache_survives_evaluation_policy_change(
 
     changed = replace(base, minimum_extracted_confidence=0.1)
     result = await synthesize_short_utterance(
-        service=_LongFakeSpeechService(),
-        aligner=_ExpectedTextAligner(),
+        service=LongFakeSpeechService(),
+        aligner=ExpectedTextAligner(),
         request=request,
         destination=tmp_path / "second.wav",
         recipes=recipes,
@@ -1124,8 +1026,8 @@ async def test_candidate_evaluation_cache_survives_ranking_policy_change(
     recipes = carrier_recipes(request.text, base, seed_material="chapter:select")
     cache = tmp_path / "candidate-cache"
     await synthesize_short_utterance(
-        service=_LongFakeSpeechService(),
-        aligner=_ExpectedTextAligner(),
+        service=LongFakeSpeechService(),
+        aligner=ExpectedTextAligner(),
         request=request,
         destination=tmp_path / "first.wav",
         recipes=recipes,
@@ -1136,9 +1038,9 @@ async def test_candidate_evaluation_cache_survives_ranking_policy_change(
     )
 
     changed = replace(base, candidate_confidence_tolerance=0.1)
-    aligner = _ExpectedTextAligner()
+    aligner = ExpectedTextAligner()
     result = await synthesize_short_utterance(
-        service=_LongFakeSpeechService(),
+        service=LongFakeSpeechService(),
         aligner=aligner,
         request=request,
         destination=tmp_path / "second.wav",
@@ -1199,8 +1101,8 @@ async def test_candidate_pipeline_rejects_weak_final_phoneme(
 
     with pytest.raises(BuildError, match="low_phoneme_confidence"):
         await synthesize_short_utterance(
-            service=_LongFakeSpeechService(),
-            aligner=_ExpectedTextAligner(),
+            service=LongFakeSpeechService(),
+            aligner=ExpectedTextAligner(),
             phoneme_aligner=_LowFinalConsonantAligner(),
             minimum_phoneme_confidence=0.2,
             request=request,
@@ -1220,7 +1122,7 @@ async def test_candidate_pipeline_rejects_weak_final_phoneme(
 async def test_phoneme_edge_can_clear_underestimated_whisper_suffix(
     tmp_path: Path,
 ) -> None:
-    evaluation = _rankable_candidate(
+    evaluation = make_candidate(
         tmp_path,
         index=3,
         position=CarrierPosition.MIDDLE,
@@ -1251,7 +1153,7 @@ async def test_phoneme_edge_can_clear_underestimated_whisper_suffix(
 async def test_phoneme_edge_does_not_clear_speech_beyond_word_tail_cap(
     tmp_path: Path,
 ) -> None:
-    evaluation = _rankable_candidate(
+    evaluation = make_candidate(
         tmp_path,
         index=3,
         position=CarrierPosition.MIDDLE,
@@ -1282,7 +1184,7 @@ async def test_phoneme_edge_does_not_clear_speech_beyond_word_tail_cap(
 async def test_strong_full_phoneme_path_can_clear_only_low_asr_confidence(
     tmp_path: Path,
 ) -> None:
-    evaluation = _rankable_candidate(
+    evaluation = make_candidate(
         tmp_path,
         index=3,
         position=CarrierPosition.DIRECT,
@@ -1313,7 +1215,7 @@ async def test_strong_full_phoneme_path_can_clear_only_low_asr_confidence(
 async def test_strong_one_word_boundary_can_clear_marginal_asr_confidence(
     tmp_path: Path,
 ) -> None:
-    evaluation = _rankable_candidate(
+    evaluation = make_candidate(
         tmp_path,
         index=1,
         position=CarrierPosition.DIRECT,
@@ -1343,7 +1245,7 @@ async def test_strong_one_word_boundary_can_clear_marginal_asr_confidence(
 
 @pytest.mark.asyncio
 async def test_phoneme_failure_rejects_only_its_candidate(tmp_path: Path) -> None:
-    evaluation = _rankable_candidate(
+    evaluation = make_candidate(
         tmp_path,
         index=1,
         position=CarrierPosition.DIRECT,
@@ -1379,8 +1281,8 @@ async def test_candidate_pipeline_rejects_every_prefixed_transcript(
 
     with pytest.raises(BuildError, match="No short-utterance candidate"):
         await synthesize_short_utterance(
-            service=_LongFakeSpeechService(),
-            aligner=_ExpectedTextAligner(prefix="or"),
+            service=LongFakeSpeechService(),
+            aligner=ExpectedTextAligner(prefix="or"),
             request=request,
             destination=tmp_path / "selected.wav",
             recipes=carrier_recipes(request.text, policy, seed_material="chapter:1"),
@@ -1409,8 +1311,8 @@ async def test_one_word_candidate_stops_for_review_without_committing(
 
     with pytest.raises(BuildError, match="requires listening review"):
         await synthesize_short_utterance(
-            service=_LongFakeSpeechService(),
-            aligner=_ExpectedTextAligner(),
+            service=LongFakeSpeechService(),
+            aligner=ExpectedTextAligner(),
             request=request,
             destination=tmp_path / "selected.wav",
             recipes=carrier_recipes(request.text, policy, seed_material="chapter:2"),
@@ -1431,8 +1333,8 @@ async def test_one_word_candidate_stops_for_review_without_committing(
         encoding="utf-8",
     )
     result = await synthesize_short_utterance(
-        service=_LongFakeSpeechService(),
-        aligner=_ExpectedTextAligner(),
+        service=LongFakeSpeechService(),
+        aligner=ExpectedTextAligner(),
         request=request,
         destination=tmp_path / "selected.wav",
         recipes=carrier_recipes(request.text, policy, seed_material="chapter:2"),

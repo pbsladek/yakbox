@@ -2,14 +2,22 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
+import re
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from yakbox._files import safe_child, sha256_file
+from yakbox._files import atomic_write_json, safe_child, sha256_file
+from yakbox.audio.crop import wav_duration_seconds
+from yakbox.audio.master import copy_audio
+from yakbox.audiobook.journal import synthesis_cache_lock
 from yakbox.errors import ArtifactError
+from yakbox.fingerprints import backend_runtime_fingerprint
+from yakbox.speech.models import SpeechSynthesisRequest
 
 _CACHE_PATH = Path(".yakbox/cache/synthesis")
 _WORKSPACE_PARENT_INDEX = len(_CACHE_PATH.parts) - 1
@@ -100,21 +108,38 @@ def inventory_synthesis_cache(workspace: Path) -> CacheInventory:
         return CacheInventory(())
     entries: list[CacheEntry] = []
     pinned = _pinned_fingerprints(workspace)
-    for audio in sorted(root.glob("*/*.wav")):
+    audio_paths = set(root.glob("*/*.wav"))
+    audio_paths.update(
+        path.with_suffix(".wav")
+        for path in root.glob("*/*.json")
+        if re.fullmatch(r"[0-9a-f]{64}", path.stem)
+        and path.parent.name == path.stem[:2]
+    )
+    for audio in sorted(audio_paths):
         metadata = audio.with_suffix(".json")
         safe_child(root, audio)
         safe_child(root, metadata)
-        status = audio.stat()
+        if audio.parent.is_symlink():
+            raise ArtifactError(f"Cache shard directory is a symlink: {audio.parent}")
+        try:
+            if audio.is_file():
+                status = audio.stat()
+            elif not audio.exists() and metadata.is_file():
+                status = metadata.stat()
+            else:
+                continue
+        except FileNotFoundError:
+            continue
         fingerprint = audio.stem
         details = _entry_details(metadata)
         entries.append(
             CacheEntry(
                 fingerprint=fingerprint,
-                audio_path=audio.resolve(),
-                metadata_path=metadata.resolve(),
+                audio_path=audio,
+                metadata_path=metadata,
                 size=status.st_size,
                 modified_at=datetime.fromtimestamp(status.st_mtime, tz=UTC),
-                valid=_valid_entry(audio, metadata, fingerprint),
+                valid=cache_miss_reason(audio, metadata, fingerprint, details) is None,
                 pinned=fingerprint in pinned,
                 synthesis_kind=_string_or_none(details.get("synthesis_kind")),
                 text_sha256=_request_string(details, "text_sha256"),
@@ -173,23 +198,24 @@ def plan_cache_cleanup(
 
 def apply_cache_cleanup(plan: CacheCleanupPlan) -> int:
     """Apply a previously computed cache plan and return removed entry count."""
-    _validate_cleanup_plan(plan)
-    root = plan.cache_root.resolve()
-    removed = 0
-    for entry in plan.candidates:
-        audio = entry.audio_path.resolve()
-        metadata = entry.metadata_path.resolve()
-        if not audio.is_relative_to(root) or not metadata.is_relative_to(root):
-            raise ArtifactError("Cache cleanup candidate escapes the cache root")
-        if audio.exists():
-            audio.unlink()
-            removed += 1
-        metadata.unlink(missing_ok=True)
-    for directory in sorted(root.glob("*"), reverse=True):
-        if directory.is_dir():
-            with suppress(OSError):
-                directory.rmdir()
-    return removed
+    if len(plan.cache_root.parents) <= _WORKSPACE_PARENT_INDEX:
+        raise ArtifactError("Invalid synthesis cache cleanup root")
+    workspace = plan.cache_root.parents[_WORKSPACE_PARENT_INDEX]
+    if plan.cache_root != _cache_root(workspace):
+        raise ArtifactError("Invalid synthesis cache cleanup root")
+    if not plan.candidates and not plan.cache_root.exists():
+        return 0
+    with synthesis_cache_lock(workspace, shared=False):
+        _validate_cleanup_plan(plan, workspace)
+        for entry in plan.candidates:
+            for path in (entry.audio_path, entry.metadata_path):
+                safe_child(plan.cache_root, path)
+                path.unlink(missing_ok=True)
+        for directory in sorted(plan.cache_root.glob("*"), reverse=True):
+            if directory.is_dir():
+                with suppress(OSError):
+                    directory.rmdir()
+        return len(plan.candidates)
 
 
 def _cache_root(workspace: Path) -> Path:
@@ -199,12 +225,7 @@ def _cache_root(workspace: Path) -> Path:
     return root
 
 
-def _validate_cleanup_plan(plan: CacheCleanupPlan) -> None:
-    if len(plan.cache_root.parents) <= _WORKSPACE_PARENT_INDEX:
-        raise ArtifactError("Invalid synthesis cache cleanup root")
-    workspace = plan.cache_root.parents[_WORKSPACE_PARENT_INDEX]
-    if plan.cache_root != _cache_root(workspace):
-        raise ArtifactError("Invalid synthesis cache cleanup root")
+def _validate_cleanup_plan(plan: CacheCleanupPlan, workspace: Path) -> None:
     current = {
         entry.audio_path: entry
         for entry in inventory_synthesis_cache(workspace).entries
@@ -216,20 +237,46 @@ def _validate_cleanup_plan(plan: CacheCleanupPlan) -> None:
             )
 
 
-def _valid_entry(audio: Path, metadata: Path, fingerprint: str) -> bool:
-    if not metadata.is_file() or audio.stat().st_size == 0:
-        return False
+def chunk_cache_paths(workspace: Path, fingerprint: str) -> tuple[Path, Path]:
+    root = _cache_root(workspace)
+    audio = safe_child(root, root / fingerprint[:2] / f"{fingerprint}.wav")
+    return audio, safe_child(root, audio.with_suffix(".json"))
+
+
+def cache_miss_reason(
+    audio: Path,
+    metadata: Path,
+    fingerprint: str,
+    details: dict[str, object] | None = None,
+) -> str | None:
     try:
-        raw = json.loads(metadata.read_text(encoding="utf-8"))
-    except OSError, UnicodeDecodeError, json.JSONDecodeError:
-        return False
-    return bool(
-        isinstance(raw, dict)
-        and raw.get("schema_version") == 1
-        and raw.get("fingerprint") == fingerprint
-        and raw.get("size") == audio.stat().st_size
-        and raw.get("sha256") == sha256_file(audio)
-    )
+        if not audio.exists() and not metadata.exists():
+            return "cache_entry_missing"
+        if not audio.is_file() or not metadata.is_file():
+            return "cache_entry_incomplete"
+        if details is None:
+            details = _entry_details(metadata)
+        if (
+            type(details.get("schema_version")) is not int
+            or details.get("schema_version") != 1
+            or details.get("fingerprint") != fingerprint
+            or details.get("size") != audio.stat().st_size
+            or details.get("sha256") != sha256_file(audio)
+        ):
+            return "cache_metadata_mismatch"
+        wav_duration_seconds(audio)
+    except ArtifactError:
+        return "cache_wav_invalid"
+    except OSError:
+        return "cache_entry_unreadable"
+    return None
+
+
+def cached_chunk(workspace: Path, fingerprint: str) -> Path | None:
+    audio, metadata = chunk_cache_paths(workspace, fingerprint)
+    if cache_miss_reason(audio, metadata, fingerprint) is None:
+        return audio
+    return None
 
 
 def _entry_details(path: Path) -> dict[str, object]:
@@ -290,3 +337,55 @@ def _assembly_audio_is_current(value: object, workspace: Path) -> bool:
         and resolved.is_file()
         and sha256_file(resolved) == digest
     )
+
+
+def store_cached_chunk(
+    workspace: Path,
+    fingerprint: str,
+    source: Path,
+    *,
+    request: SpeechSynthesisRequest | None = None,
+    synthesis_kind: str = "unknown",
+) -> None:
+    audio, metadata = chunk_cache_paths(workspace, fingerprint)
+    audio.parent.mkdir(parents=True, exist_ok=True)
+    # A hard link is safe because normalization replaces the staging file.
+    if source.is_symlink():
+        copy_audio(source, audio, overwrite=True)
+    else:
+        materialize_cached_chunk(source, audio)
+    value: dict[str, object] = {
+        "schema_version": 1,
+        "kind": "synthesis_chunk",
+        "synthesis_kind": synthesis_kind,
+        "fingerprint": fingerprint,
+        "sha256": sha256_file(audio),
+        "size": audio.stat().st_size,
+    }
+    if request is not None:
+        value["request"] = _cache_request_metadata(request)
+    atomic_write_json(metadata, value)
+
+
+def _cache_request_metadata(request: SpeechSynthesisRequest) -> dict[str, object]:
+    chatterbox = request.chatterbox
+    return {
+        "text_sha256": hashlib.sha256(request.text.encode()).hexdigest(),
+        "characters": len(request.text),
+        "backend": request.backend,
+        "backend_runtime": backend_runtime_fingerprint(request.backend),
+        "profile": request.profile,
+        "voice": request.voice,
+        "sample_rate": request.sample_rate,
+        "reference_audio_sha256": (
+            sha256_file(request.reference_audio) if request.reference_audio else None
+        ),
+        "chatterbox": chatterbox.to_dict() if chatterbox is not None else None,
+    }
+
+
+def materialize_cached_chunk(source: Path, destination: Path) -> None:
+    try:
+        os.link(source, destination)
+    except OSError:
+        copy_audio(source, destination, overwrite=True)

@@ -12,19 +12,16 @@ The package uses a `src` layout and is managed with `uv`.
 - `src/yakbox/`: application and public Python package
 - `src/yakbox/audiobook/`: manifests, planning, builds, artifacts, and cleanup
 - `src/yakbox/audio/`: FFmpeg/FFprobe-backed processing
-- `src/yakbox/cloud/`: hosted-provider clients and batch execution
 - `src/yakbox/speech/`: backend-neutral speech contracts and workers
 - `src/yakbox/schemas/`: packaged JSON Schemas for machine-readable contracts
 - `tests/unit/`: fast component and contract tests
 - `tests/integration/`: CLI and end-to-end tests using controlled fixtures
+- `tests/support/`: shared test builders, backend doubles, and QA measurements
 - `tests/live/`: explicitly opted-in provider or real-model tests
 - `tests/performance/`: scheduled performance baselines
-- `docs/`: user documentation and the architecture plan
+- `docs/`: user and contributor guides
 - `examples/`: runnable audiobook projects
 
-The current code, tests, and user documentation describe shipped behavior.
-`docs/AUDIOBOOK_BUILD_SYSTEM_PLAN.md` also contains later-phase plans; do not
-treat an unimplemented roadmap item as current functionality.
 The enforceable engineering rules live in `docs/code-quality.md`.
 
 ## Development workflow

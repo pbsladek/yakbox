@@ -404,8 +404,7 @@ def wav_duration_seconds(path: Path) -> float:
                 or count < 1
             ):
                 raise ArtifactError(f"Unsupported or empty PCM WAV: {path}")
-            # Seek to the final frame to detect truncation without decoding the
-            # payload. A second frame also exposes a partial trailing frame.
+            # Reading two frames here also detects a partial trailing frame.
             reader.setpos(count - 1)
             if len(reader.readframes(2)) != channels * width:
                 raise ArtifactError(

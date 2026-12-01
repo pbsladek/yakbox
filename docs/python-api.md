@@ -88,6 +88,11 @@ Builds use a target lock, append-only journal, atomic file commits, and
 digest-verified reuse. `BuildProgressEvent`, `BuildStage`, and `BuildStatus`
 define the stable state values returned to callers.
 
+The CLI plan and saved run plan include an `execution` object with the stage
+bounds and ordered node IDs. Their `fingerprint` matches the build result for
+those bounds. Use `full_plan_fingerprint` to compare the same chapter selection
+across different stage bounds.
+
 The audiobook facade also exposes focused services for pronunciation audits,
 preflight, selective rebuilds, previews, auditions, cleanup, cache management,
 sharding, and immutable releases. Cleanup follows a plan/apply model:
@@ -257,5 +262,5 @@ CLI.
 positional parameters. Additive options select `variant`, `model_directory`,
 `model_fingerprint`, `temperature`, `top_p`, and `repetition_penalty`.
 `ChatterboxSynthesisOptions.to_dict()` and `.from_dict()` use the same typed,
-validated representation as the local workers. See the [model preservation
-guide](chatterbox-maintenance.md) for supported variants and snapshot provenance.
+validated representation as the local workers. See the [archived model
+guide](backends-and-speech.md#archived-models) for supported variants and snapshot provenance.
