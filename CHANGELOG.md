@@ -2,6 +2,13 @@
 
 Release Please maintains this file from Conventional Commits.
 
+## [0.7.0](https://github.com/pbsladek/yakbox/compare/v0.6.0...v0.7.0) (2026-12-01)
+
+
+### Features
+
+* improve audiobook build reliability and resource use ([#51](https://github.com/pbsladek/yakbox/issues/51)) ([0f4cdb9](https://github.com/pbsladek/yakbox/commit/0f4cdb971d2d913ea0301f0da3e7a206dced9e20))
+
 ## [0.6.0](https://github.com/pbsladek/yakbox/compare/v0.5.0...v0.6.0) (2026-12-01)
 
 

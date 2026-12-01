@@ -14,7 +14,7 @@ from yakbox.errors import (
 try:
     __version__ = version("yakbox")
 except PackageNotFoundError:  # pragma: no cover - source tree without install
-    __version__ = "0.6.0"
+    __version__ = "0.7.0"
 
 __all__ = [
     "ArtifactError",
