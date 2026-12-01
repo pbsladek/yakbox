@@ -23,7 +23,15 @@
     "segments": {"type": "array", "items": {"type": "object"}},
     "speech_islands": {"type": "object"},
     "signal_quality": {"type": "object"},
-    "edge_speech": {"type": "object"}
+    "edge_speech": {
+      "type": "object",
+      "properties": {
+        "before_first_word_ms": {"type": ["number", "null"], "minimum": 0, "description": "Elapsed time before the first word, including silence."},
+        "after_last_word_ms": {"type": ["number", "null"], "minimum": 0, "description": "Elapsed time after the last word, including silence."},
+        "detected_before_first_word_ms": {"type": ["number", "null"], "minimum": 0, "description": "Detected speech before the first word within the inspected range."},
+        "detected_after_last_word_ms": {"type": ["number", "null"], "minimum": 0, "description": "Detected speech after the last word within the inspected range."}
+      }
+    }
   },
   "additionalProperties": true
 }

@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import cast
 
 from yakbox._files import atomic_write_json, safe_child
+from yakbox._process_memory import process_memory_bytes
 from yakbox.audio.crop import SpeechRegion
 from yakbox.contracts import runtime_metadata, schema_uri
 from yakbox.errors import BuildError, ValidationError
@@ -36,7 +37,7 @@ from yakbox.speech.models import (
     SpeechArtifact,
     SpeechSynthesisRequest,
 )
-from yakbox.speech.services import TextToSpeechService
+from yakbox.speech.services import BatchTextToSpeechService, TextToSpeechService
 from yakbox.speech.workers import IsolatedLocalSpeechService
 
 RUNTIME_PROTOCOL_VERSION = 1
@@ -80,6 +81,7 @@ class LocalRuntimeStatus:
     conditioning_cache_entries: int = 0
     resident_memory_bytes: int | None = None
     maximum_memory_bytes: int | None = None
+    memory_usage_bytes: int | None = None
 
     def to_dict(self) -> dict[str, object]:
         """Serialize runtime health without exposing its authentication token."""
@@ -140,6 +142,8 @@ class PersistentLocalSpeechService:
         """Synthesize an ordered request batch without reloading local models."""
         if not requests:
             return ()
+        if any(request.output_format is not AudioFormat.WAV for request, _ in requests):
+            raise ValidationError("Local Chatterbox currently writes WAV")
         items = []
         for request, destination in requests:
             resolved_destination = safe_child(self.workspace, destination)
@@ -616,7 +620,6 @@ class _RuntimeServer:
             request = await self._read_request(reader)
             if request is None:
                 return
-            self.last_activity = time.monotonic()
             operation = request.get("operation")
             if operation == "status":
                 response = self.status()
@@ -633,7 +636,7 @@ class _RuntimeServer:
                         response = await operation_task
                     finally:
                         self.operations.discard(operation_task)
-                    self.last_activity = time.monotonic()
+                        self.last_activity = time.monotonic()
             await self._write(writer, {"ok": True, **response})
         except ConnectionError:
             pass
@@ -696,14 +699,18 @@ class _RuntimeServer:
         values = request.get("items")
         if not isinstance(values, list) or not values:
             raise ValidationError("Runtime synthesis batch must not be empty")
-        artifacts = []
-        for value in values:
-            item = _runtime_item(self.workspace, value)
-            artifact = await service.synthesize_to_file(
-                item[0], item[1], overwrite=bool(request.get("overwrite", False))
+        items = tuple(_runtime_item(self.workspace, value) for value in values)
+        overwrite = bool(request.get("overwrite", False))
+        if isinstance(service, BatchTextToSpeechService):
+            artifacts = await service.synthesize_many_to_files(
+                items, overwrite=overwrite
             )
-            artifacts.append(_artifact_to_runtime(artifact))
-        return {"items": artifacts}
+        else:
+            artifacts = [
+                await service.synthesize_to_file(item, path, overwrite=overwrite)
+                for item, path in items
+            ]
+        return {"items": [_artifact_to_runtime(artifact) for artifact in artifacts]}
 
     async def _align(self, request: dict[str, object]) -> dict[str, object]:
         from yakbox.local_alignment import open_local_aligner  # noqa: PLC0415 - heavy
@@ -766,6 +773,7 @@ class _RuntimeServer:
                 else 0
             ),
             "resident_memory_bytes": _resident_memory_bytes(),
+            "memory_usage_bytes": self._memory_usage_bytes(),
             "maximum_memory_bytes": self.options.maximum_memory_bytes,
         }
 
@@ -776,13 +784,22 @@ class _RuntimeServer:
 
     def _memory_limit_exceeded(self) -> bool:
         maximum = self.options.maximum_memory_bytes
-        current = _resident_memory_bytes()
-        if current is not None:
-            current += sum(
-                getattr(service, "resident_memory_bytes", None) or 0
-                for service in self.tts_services.values()
-            )
-        return maximum is not None and current is not None and current > maximum
+        if maximum is None:
+            return False
+        current = self._memory_usage_bytes()
+        return current is not None and current > maximum
+
+    def _memory_usage_bytes(self) -> int | None:
+        total = process_memory_bytes(os.getpid())
+        if total is None:
+            return None
+        for service in self.tts_services.values():
+            if (pid := getattr(service, "worker_pid", None)) is not None:
+                worker = process_memory_bytes(pid)
+                if worker is None:
+                    return None
+                total += worker
+        return total
 
     async def _write(
         self, writer: asyncio.StreamWriter, payload: dict[str, object]
@@ -987,6 +1004,7 @@ def _status_from_response(response: dict[str, object]) -> LocalRuntimeStatus:
         or 0,
         resident_memory_bytes=_optional_int(response.get("resident_memory_bytes")),
         maximum_memory_bytes=_optional_int(response.get("maximum_memory_bytes")),
+        memory_usage_bytes=_optional_int(response.get("memory_usage_bytes")),
     )
 
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -10,6 +11,7 @@ from click.testing import CliRunner
 from tests.schema_helpers import validate_contract
 
 import yakbox.audiobook.build as build_module
+from yakbox.audio import AudioInspection, AudioQualityPolicy
 from yakbox.audiobook import build_audiobook, check_release, load_manifest
 from yakbox.audiobook.status import read_run_history, read_run_progress
 from yakbox.cli import main
@@ -213,3 +215,51 @@ def test_release_snapshot_disk_exhaustion_fails_before_copy(
         build_module._validate_release_storage(target, (master, delivery))
     release_root = target.output_root / "release"
     assert {path.name for path in release_root.iterdir() if path.is_dir()} == {"mp3"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("slots", [1, 2])
+async def test_final_inspections_share_media_budget_after_speech_release(
+    book_workspace: Path, monkeypatch: pytest.MonkeyPatch, slots: int
+) -> None:
+    config = book_workspace / "yakbox.toml"
+    config.write_text(config.read_text() + f"media_concurrency = {slots}\n")
+    released = threading.Event()
+    rendezvous = threading.Barrier(slots)
+    lock = threading.Lock()
+    active = 0
+    inspect = build_module.inspect_audio
+    inspected: list[str] = []
+
+    @asynccontextmanager
+    async def backend(
+        _name: str, **_options: object
+    ) -> AsyncGenerator[TextToSpeechService]:
+        try:
+            yield FakeSpeechService()
+        finally:
+            released.set()
+
+    def inspect_file(path: Path, *, quality: AudioQualityPolicy) -> AudioInspection:
+        nonlocal active
+        assert released.is_set()
+        with lock:
+            active += 1
+            assert active <= slots
+            inspected.append(path.suffix)
+        try:
+            rendezvous.wait(timeout=5)
+            return inspect(path, quality=quality)
+        finally:
+            with lock:
+                active -= 1
+
+    monkeypatch.setattr(build_module, "open_speech_backend", backend)
+    monkeypatch.setattr(build_module, "inspect_audio", inspect_file)
+    await build_audiobook(load_manifest(config))
+    assert sorted(inspected) == [".mp3", ".wav"]
+    report = next((book_workspace / "build/yakbox/reports").glob("*.inspection.json"))
+    assert [
+        Path(row["path"]).suffix
+        for row in json.loads(report.read_text())["inspections"]
+    ] == [".wav", ".mp3"]

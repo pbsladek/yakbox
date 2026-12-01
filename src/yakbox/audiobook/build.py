@@ -9,7 +9,7 @@ import os
 import re
 import shutil
 import wave
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -19,6 +19,7 @@ from typing import cast
 
 from yakbox._files import atomic_write_json, safe_child, sha256_file
 from yakbox.audio import (
+    AudioInspection,
     AudioQualityPolicy,
     assemble_m4b,
     encode_mp3,
@@ -693,28 +694,31 @@ async def build_audiobook(
         else:
             journal.append("run_started", fingerprint=plan.fingerprint)
         try:
-            async with (
-                open_speech_backend(
-                    profile.backend,
-                    isolated_local=_is_local_backend(profile.backend),
-                    device=_profile_device(profile),
-                    local_worker_timeout_seconds=_profile_worker_timeout(profile),
-                    local_threads_per_process=_profile_threads(profile),
-                    local_worker_log_path=run_directory / "logs" / "local-worker.log",
-                    local_runtime_workspace=(
-                        manifest.root if manifest.runtime.enabled else None
-                    ),
-                    local_runtime_idle_timeout_seconds=(
-                        manifest.runtime.idle_timeout_seconds
-                    ),
-                    local_conditioning_cache_size=(
-                        manifest.runtime.conditioning_cache_size
-                    ),
-                    local_runtime_maximum_memory_bytes=(
-                        manifest.runtime.maximum_memory_bytes
-                    ),
-                ) as service,
-            ):
+            async with AsyncExitStack() as speech_stack:
+                service = await speech_stack.enter_async_context(
+                    open_speech_backend(
+                        profile.backend,
+                        isolated_local=_is_local_backend(profile.backend),
+                        device=_profile_device(profile),
+                        local_worker_timeout_seconds=_profile_worker_timeout(profile),
+                        local_threads_per_process=_profile_threads(profile),
+                        local_worker_log_path=run_directory
+                        / "logs"
+                        / "local-worker.log",
+                        local_runtime_workspace=(
+                            manifest.root if manifest.runtime.enabled else None
+                        ),
+                        local_runtime_idle_timeout_seconds=(
+                            manifest.runtime.idle_timeout_seconds
+                        ),
+                        local_conditioning_cache_size=(
+                            manifest.runtime.conditioning_cache_size
+                        ),
+                        local_runtime_maximum_memory_bytes=(
+                            manifest.runtime.maximum_memory_bytes
+                        ),
+                    )
+                )
                 outcome = await _execute_node_chain(
                     execution_nodes,
                     plan=plan,
@@ -725,6 +729,7 @@ async def build_audiobook(
                     journal=journal,
                     media_semaphore=asyncio.Semaphore(target.media_concurrency),
                     progress=progress_tracker,
+                    release_speech=speech_stack.aclose,
                 )
                 artifacts.extend(outcome.records)
                 reused.extend(outcome.reused)
@@ -917,10 +922,14 @@ async def _execute_node_chain(
     journal: RunJournal,
     media_semaphore: asyncio.Semaphore,
     progress: _BuildProgressTracker,
+    release_speech: Callable[[], Awaitable[None]],
 ) -> _ExecutionOutcome:
     target = manifest.target(plan.target)
     records: list[ArtifactRecord] = []
     reused: list[str] = []
+    last_synthesis = next(
+        (node for node in reversed(nodes) if node.stage is BuildStage.SYNTHESIZE), None
+    )
     for node in nodes:
         existing = _matching_artifact(
             node,
@@ -928,6 +937,8 @@ async def _execute_node_chain(
             artifact_root=target.output_root,
         )
         if existing is not None:
+            if node is last_synthesis:
+                await release_speech()
             expected_voices = _node_logical_voice_names(plan, node, manifest)
             if existing.logical_voices != expected_voices:
                 existing = replace(existing, logical_voices=expected_voices)
@@ -959,6 +970,7 @@ async def _execute_node_chain(
                 run_id=run_id,
                 service=service,
                 media_semaphore=media_semaphore,
+                release_speech=release_speech if node is last_synthesis else None,
             )
         except Exception as error:  # noqa: BLE001 - node boundary records safe failure
             journal.append(
@@ -2013,6 +2025,7 @@ async def _execute_node(
     run_id: str,
     service: TextToSpeechService,
     media_semaphore: asyncio.Semaphore,
+    release_speech: Callable[[], Awaitable[None]] | None,
 ) -> ArtifactRecord:
     target = manifest.target(plan.target)
     profile = manifest.profile(plan.profile)
@@ -2020,7 +2033,13 @@ async def _execute_node(
     logical_voices = _node_logical_voice_names(plan, node, manifest)
     if node.stage is BuildStage.SYNTHESIZE:
         await _synthesize_node(
-            node, profile, target, manifest, service, media_semaphore=media_semaphore
+            node,
+            profile,
+            target,
+            manifest,
+            service,
+            media_semaphore=media_semaphore,
+            release_speech=release_speech,
         )
         kind = ArtifactKind.RAW
         protected = False
@@ -2110,13 +2129,7 @@ async def _execute_node(
         protected = False
         media_type = "audio/mpeg"
     elif node.stage is BuildStage.INSPECT:
-        async with media_semaphore:
-            await run_media(
-                _write_inspection_report,
-                node,
-                plan,
-                target,
-            )
+        await _write_inspection_report(node, plan, target, media_semaphore)
         kind = ArtifactKind.REPORT
         protected = False
         media_type = "application/json"
@@ -2157,6 +2170,7 @@ async def _synthesize_node(
     service: TextToSpeechService,
     *,
     media_semaphore: asyncio.Semaphore,
+    release_speech: Callable[[], Awaitable[None]] | None,
 ) -> None:
     primary_sample_rate = _resolved_speech(profile, manifest)[1]
     chunk_paths = [
@@ -2227,6 +2241,8 @@ async def _synthesize_node(
             )
         except Exception as error:
             raise _chunk_failure(node, chunk_paths, manifest.root, error) from error
+        if release_speech is not None:
+            await release_speech()
         async with media_semaphore:
             wav_params = await run_media(
                 _normalize_synthesis_chunks,
@@ -2250,24 +2266,19 @@ async def _synthesize_node(
                 strict=True,
             )
         )
-        affected_joins = _incremental_affected_joins(
-            manifest,
-            target=target,
-            node=node,
-            cache_fingerprints=prepared.cache_fingerprints,
-        )
-        changed_chunks = _incremental_changed_chunks(
-            manifest,
-            target=target,
-            node=node,
-            cache_fingerprints=prepared.cache_fingerprints,
-        )
         async with media_semaphore:
             await run_media(concatenate_wavs, join_parts, node.output, overwrite=True)
         if (
             aligner is not None
             and manifest.whisper_qa.chapter_verification
-            and changed_chunks
+            and (
+                changed_chunks := _incremental_changed_chunks(
+                    manifest,
+                    target=target,
+                    node=node,
+                    cache_fingerprints=prepared.cache_fingerprints,
+                )
+            )
             and len(changed_chunks) < len(node.chunks)
         ):
             await _verify_changed_synthesis_chunks(
@@ -2285,7 +2296,12 @@ async def _synthesize_node(
                 aligner=aligner,
                 manifest=manifest,
                 target=target,
-                join_indices=affected_joins,
+                join_indices=_incremental_affected_joins(
+                    manifest,
+                    target=target,
+                    node=node,
+                    cache_fingerprints=prepared.cache_fingerprints,
+                ),
             )
         write_assembly_manifest(
             create_assembly_manifest(
@@ -3205,18 +3221,27 @@ def _short_utterance_qa_directory(
     )
 
 
-def _write_inspection_report(
+async def _write_inspection_report(
     node: PlanNode,
     plan: BuildPlan,
     target: BuildTarget,
+    media_semaphore: asyncio.Semaphore,
 ) -> None:
-    master = _dependency_output(plan, node, BuildStage.MASTER)
-    mp3 = _dependency_output(plan, node, BuildStage.ENCODE_MP3)
     policy = _quality_policy(target)
-    inspected = (
-        inspect_audio(master, quality=policy),
-        inspect_audio(mp3, quality=policy),
-    )
+
+    async def inspect(stage: BuildStage) -> AudioInspection:
+        path = _dependency_output(plan, node, stage)
+        async with media_semaphore:
+            return await run_media(inspect_audio, path, quality=policy)
+
+    try:
+        async with asyncio.TaskGroup() as tasks:
+            master = tasks.create_task(inspect(BuildStage.MASTER))
+            mp3 = tasks.create_task(inspect(BuildStage.ENCODE_MP3))
+    except ExceptionGroup as error:
+        # Keep the underlying media failure in the build journal.
+        raise error.exceptions[0] from error
+    inspected = (master.result(), mp3.result())
     invalid = tuple(
         issue
         for inspection in inspected
@@ -3497,7 +3522,12 @@ def _store_cached_chunk(
 ) -> None:
     audio, metadata = _chunk_cache_paths(workspace, fingerprint)
     audio.parent.mkdir(parents=True, exist_ok=True)
-    copy_audio(source, audio, overwrite=True)
+    # Rendered staging files are immutable. Normalization replaces a staging
+    # path atomically and the chapter cleanup unlinks it after assembly.
+    if source.is_symlink():
+        copy_audio(source, audio, overwrite=True)
+    else:
+        _materialize_cached_chunk(source, audio)
     value: dict[str, object] = {
         "schema_version": 1,
         "kind": "synthesis_chunk",

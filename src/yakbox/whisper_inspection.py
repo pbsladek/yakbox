@@ -16,6 +16,7 @@ from yakbox.errors import ValidationError
 from yakbox.local_alignment import MlxWhisperAligner
 from yakbox.speech.alignment import (
     AlignmentResult,
+    _speech_duration,
     lexical_tokens,
     validate_extracted_alignment,
 )
@@ -49,10 +50,6 @@ class WhisperInspection:
         """Serialize the complete explicit inspection result."""
         acoustic = inspect_speech_islands(self.path)
         signal = inspect_signal_quality(self.path)
-        first = self.result.tokens[0].start_seconds if self.result.tokens else None
-        last = self.result.tokens[-1].end_seconds if self.result.tokens else None
-        evidence_start = self.result.clip_start_seconds or 0.0
-        evidence_end = self.result.clip_end_seconds or self.duration_seconds
         return {
             **runtime_metadata("whisper-inspection"),
             "path": str(self.path),
@@ -78,16 +75,7 @@ class WhisperInspection:
             "speech_regions": [asdict(region) for region in self.result.speech_regions],
             "speech_islands": asdict(acoustic),
             "signal_quality": asdict(signal),
-            "edge_speech": {
-                "before_first_word_ms": (
-                    max(0.0, first - evidence_start) * 1_000
-                    if first is not None
-                    else None
-                ),
-                "after_last_word_ms": (
-                    max(0.0, evidence_end - last) * 1_000 if last is not None else None
-                ),
-            },
+            "edge_speech": _edge_evidence(self.result, self.duration_seconds),
         }
 
 
@@ -133,13 +121,20 @@ async def inspect_with_whisper(
     )
     reasons = list(confidence.reason_codes)
     if expected_text is not None:
+        profile = confidence.profile
         decision = validate_extracted_alignment(
             result,
             target_text=expected,
-            minimum_confidence=0.2,
+            minimum_confidence=profile.minimum_word_confidence,
             maximum_extra_speech_ms=60,
             minimum_duration_seconds=0.06 * max(1, len(expected_tokens)),
             maximum_duration_seconds=1.6 + 0.75 * (len(expected_tokens) - 1),
+            minimum_average_log_probability=profile.minimum_average_log_probability,
+            maximum_compression_ratio=profile.maximum_compression_ratio,
+            maximum_no_speech_probability=profile.maximum_no_speech_probability,
+            maximum_temperature=profile.maximum_temperature,
+            maximum_internal_token_gap_ms=profile.maximum_internal_gap_ms,
+            maximum_token_duration_ms=profile.maximum_token_duration_ms,
         )
         reasons.extend(decision.reason_codes)
         if recognized_tokens != expected_tokens:
@@ -149,7 +144,11 @@ async def inspect_with_whisper(
         expected_text=expected_text,
         result=result,
         duration_seconds=wav_duration_seconds(path),
-        token_diff=_token_diff(expected_tokens, recognized_tokens),
+        token_diff=(
+            _token_diff(expected_tokens, recognized_tokens)
+            if expected_text is not None
+            else ()
+        ),
         reason_codes=tuple(dict.fromkeys(reasons)),
         confidence=confidence,
     )
@@ -164,6 +163,31 @@ def _token_diff(
         for opcode in matcher.get_opcodes()
         if opcode[0] != "equal"
     )
+
+
+def _edge_evidence(result: AlignmentResult, duration: float) -> dict[str, float | None]:
+    first = result.tokens[0].start_seconds if result.tokens else None
+    last = result.tokens[-1].end_seconds if result.tokens else None
+    start = result.clip_start_seconds or 0.0
+    end = result.clip_end_seconds or duration
+    return {
+        "before_first_word_ms": max(0.0, first - start) * 1_000
+        if first is not None
+        else None,
+        "after_last_word_ms": max(0.0, end - last) * 1_000
+        if last is not None
+        else None,
+        "detected_before_first_word_ms": (
+            _speech_duration(result.speech_regions, start, first) * 1_000
+            if first is not None
+            else None
+        ),
+        "detected_after_last_word_ms": (
+            _speech_duration(result.speech_regions, last, end) * 1_000
+            if last is not None
+            else None
+        ),
+    }
 
 
 def _diff_entry(

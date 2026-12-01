@@ -43,41 +43,49 @@ class WavJoinBoundary:
     adjacent_to_explicit_pause: bool
 
 
-def wav_join_boundaries(
-    parts: tuple[WavJoinPart, ...],
-) -> tuple[WavJoinBoundary, ...]:
-    """Calculate every physical part transition using source frame counts."""
+@dataclass(frozen=True, slots=True)
+class WavPartTiming:
+    sample_rate: int
+    start_frame: int
+    end_frame: int
+    pause_after_frames: int
+
+
+def wav_part_timings(parts: tuple[WavJoinPart, ...]) -> Generator[WavPartTiming]:
+    """Read each compatible part once and count frames exactly as the writer does."""
     if not parts:
         raise ArtifactError("Synthesis produced no chunks")
     params: tuple[int, int, int] | None = None
-    elapsed_frames = 0
-    result: list[WavJoinBoundary] = []
+    start = 0
     for index, part in enumerate(parts):
         with _open_part(part.path, params) as (source, params):
-            current_rate = params[2]
-            frame_count = source.getnframes()
-            final_frames = min(1, frame_count)
-            source.setpos(frame_count - final_frames)
+            rate = params[2]
+            frames = source.getnframes()
+            final_frames = min(1, frames)
+            source.setpos(frames - final_frames)
             _read_frames(source, final_frames, final=True)
-        elapsed_frames += frame_count
-        if index >= len(parts) - 1:
-            continue
-        previous_end_seconds = elapsed_frames / current_rate
-        pause_ms = _boundary_pause(index, parts)
-        elapsed_frames += _pause_frames(current_rate, pause_ms)
-        result.append(
-            WavJoinBoundary(
-                part_index=index + 1,
-                previous_end_seconds=previous_end_seconds,
-                at_seconds=elapsed_frames / current_rate,
-                boundary=part.boundary,
-                inserted_pause_ms=pause_ms,
-                adjacent_to_explicit_pause=(
-                    part.explicit_pause or parts[index + 1].explicit_pause
-                ),
-            )
+        end = start + frames
+        pause = _pause_frames(rate, _boundary_pause(index, parts))
+        yield WavPartTiming(rate, start, end, pause)
+        start = end + pause
+
+
+def wav_join_boundaries(parts: tuple[WavJoinPart, ...]) -> tuple[WavJoinBoundary, ...]:
+    """Calculate every physical part transition using source frame counts."""
+    return tuple(
+        WavJoinBoundary(
+            part_index=index + 1,
+            previous_end_seconds=timing.end_frame / timing.sample_rate,
+            at_seconds=(timing.end_frame + timing.pause_after_frames)
+            / timing.sample_rate,
+            boundary=parts[index].boundary,
+            inserted_pause_ms=_boundary_pause(index, parts),
+            adjacent_to_explicit_pause=parts[index].explicit_pause
+            or parts[index + 1].explicit_pause,
         )
-    return tuple(result)
+        for index, timing in enumerate(wav_part_timings(parts))
+        if index + 1 < len(parts)
+    )
 
 
 def concatenate_wavs(

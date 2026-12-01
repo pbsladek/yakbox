@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from yakbox.audiobook.assembly_manifest import create_assembly_manifest
 from yakbox.errors import ArtifactError
 from yakbox.speech.waves import (
     WavJoinPart,
@@ -195,3 +196,33 @@ def test_negative_silence_is_rejected_before_opening_output(tmp_path: Path) -> N
     with pytest.raises(ArtifactError, match="silence duration"):
         write_silence(output, -1, sample_rate=24_000)
     assert not output.exists()
+
+
+def test_assembly_manifest_counts_fractional_frame_pauses_at_native_rate(
+    tmp_path: Path,
+) -> None:
+    part = tmp_path / "voice.wav"
+    _tone(part, frames=150, rate=22051)
+    parts = (WavJoinPart(part, "paragraph"), WavJoinPart(part))
+    output = tmp_path / "chapter.wav"
+    concatenate_wavs(parts, output)
+    manifest = create_assembly_manifest(
+        workspace=tmp_path,
+        target="default",
+        chapter_id="one",
+        synthesis_fingerprint="sample",
+        raw_audio=output,
+        chunk_ids=("first", "second"),
+        texts=("One.", "Two."),
+        speakers=("reader",) * 2,
+        profiles=("voice",) * 2,
+        source_paths=(tmp_path / "book.md",) * 2,
+        source_lines=((1, 1), (2, 2)),
+        boundaries=("paragraph", "end"),
+        cache_fingerprints=(None, None),
+        parts=parts,
+    )
+    first, second = manifest.chunks
+    assert first.inserted_pause_after_frames == 5512
+    assert first.end_frame + first.inserted_pause_after_frames == second.start_frame
+    assert second.end_frame == manifest.total_frames

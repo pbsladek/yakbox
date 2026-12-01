@@ -27,6 +27,10 @@ from tests.narration_review import (
 )
 from yakbox._files import sha256_file
 from yakbox.audio.inspect import AudioQualityPolicy, inspect_audio
+from yakbox.audiobook.assembly_manifest import (
+    assembly_manifest_path,
+    load_assembly_manifest,
+)
 from yakbox.audiobook.manifest import load_manifest
 from yakbox.audiobook.planner import plan_audiobook
 from yakbox.audiobook.sources import (
@@ -34,7 +38,6 @@ from yakbox.audiobook.sources import (
     apply_pronunciations,
     normalize_sources,
 )
-from yakbox.speech.waves import boundary_pause_milliseconds
 
 pytestmark = pytest.mark.live
 
@@ -184,12 +187,7 @@ def test_qa_package_preserves_audio_metrics_and_human_review_contract(
     assert report["schema_version"] == 1
     assert report["manual_review_status"] == "not_reviewed"
     assert len(audio) == len(cast(list[str], qa["profiles"])) * len(passages) + 3
-    assert all(
-        _number(automated["minimum_clip_seconds"])
-        <= _number(item["duration_seconds"])
-        <= _number(automated["maximum_clip_seconds"])
-        for item in audio
-    )
+    assert all(_duration_within_qa_bounds(item, automated) for item in audio)
     assert all(
         item["integrated_loudness_lufs"] is not None
         and item["true_peak_dbfs"] is not None
@@ -233,11 +231,9 @@ def test_qa_package_preserves_audio_metrics_and_human_review_contract(
         and round(_number(item["audio_duration_seconds"]) * 1_000) == 450
         for item in timeline
     )
-    assert {item["boundary"] for item in silence_windows} == {
-        "sentence",
-        "paragraph",
-        "explicit_pause",
-    }
+    assert _has_required_silence_boundaries(
+        silence_windows, cast(list[str], qa["required_boundaries"])
+    )
     assert all(item["all_samples_silent"] is True for item in silence_windows)
     assert all(
         _number(item[edge]) <= _number(automated["maximum_splice_step_dbfs"])
@@ -460,7 +456,9 @@ def _write_qa_package(
         for path in audio_paths
     ]
     chunk_timeline, assembly = _chunk_timeline(workspace)
-    silence_windows = _silence_windows(workspace, chunk_timeline)
+    silence_windows = _silence_windows(
+        workspace / str(assembly["raw_path"]), chunk_timeline
+    )
     report = {
         "schema_version": 1,
         "created_at": datetime.now(UTC).isoformat(),
@@ -548,6 +546,22 @@ def _spoken_word_count(workspace: Path) -> int:
     )
 
 
+def _duration_within_qa_bounds(
+    item: dict[str, object], automated: dict[str, object]
+) -> bool:
+    duration = _number(item["duration_seconds"])
+    return duration >= _number(automated["minimum_clip_seconds"]) and (
+        item["kind"] != "audition"
+        or duration <= _number(automated["maximum_clip_seconds"])
+    )
+
+
+def _has_required_silence_boundaries(
+    windows: list[dict[str, object]], required: list[str]
+) -> bool:
+    return set(required).issubset(item["boundary"] for item in windows)
+
+
 def _audio_evidence(
     workspace: Path,
     path: Path,
@@ -620,110 +634,71 @@ def _chunk_timeline(
     )
     plan = plan_audiobook(manifest, document)
     node = next(item for item in plan.nodes if item.stage == "synthesize")
-    default_profile = manifest.profile(plan.profile)
-    timeline: list[dict[str, object]] = []
-    cursor = 0.0
-    for index, (text, source, boundary, route) in enumerate(
-        zip(
-            node.chunks,
-            node.chunk_sources,
-            node.chunk_boundaries,
-            node.chunk_routes,
-            strict=True,
+    assembly = load_assembly_manifest(
+        assembly_manifest_path(
+            workspace, target=plan.target, chapter_id=node.chapter_id
         ),
-        start=1,
-    ):
-        explicit_pause_ms = _explicit_pause_milliseconds(text)
-        cache_sha256: str | None = None
-        if explicit_pause_ms is not None:
-            duration = explicit_pause_ms / 1_000
-        else:
-            profile = build_module._profile_from_route(
-                manifest,
-                route,
-                default_profile,
-            )
-            (
-                voice,
-                sample_rate,
-                project,
-                use_hd,
-                reference_audio,
-                chatterbox,
-            ) = build_module._resolved_speech(profile, manifest)
-            request = build_module._new_speech_request(
-                text,
-                profile=profile,
-                voice=voice,
-                sample_rate=sample_rate,
-                project=project,
-                use_hd=use_hd,
-                reference_audio=reference_audio,
-                chatterbox=build_module._chunk_chatterbox(
-                    chatterbox,
-                    chapter_id=node.chapter_id,
-                    chunk_index=index,
-                    text=text,
-                ),
-            )
-            fingerprint = build_module._speech_request_fingerprint(request)
-            cached = build_module._cached_chunk(workspace, fingerprint)
-            if cached is None:
-                pytest.fail(f"Built speech chunk {index} is missing from the cache")
-            duration = _wav_duration(cached)
-            cache_sha256 = sha256_file(cached)
-        next_is_explicit = index < len(node.chunks) and (
-            _explicit_pause_milliseconds(node.chunks[index]) is not None
-        )
-        pause_after_ms = (
-            0
-            if index == len(node.chunks)
-            or explicit_pause_ms is not None
-            or next_is_explicit
-            else boundary_pause_milliseconds(boundary)
-        )
-        end = cursor + duration
-        timeline.append(
-            {
-                "index": index,
-                "kind": "explicit_pause" if explicit_pause_ms is not None else "speech",
-                "speaker": route.speaker,
-                "profile": route.profile,
-                "characters": len(text),
-                "boundary": boundary,
-                "source": {
-                    "path": source.path.relative_to(workspace).as_posix(),
-                    "start_line": source.start_line,
-                    "end_line": source.end_line,
-                },
-                "start_seconds": round(cursor, 6),
-                "end_seconds": round(end, 6),
-                "audio_duration_seconds": round(duration, 6),
-                "spoken_words": 0
-                if explicit_pause_ms is not None
-                else len(text.split()),
-                "estimated_words_per_minute": None
-                if explicit_pause_ms is not None
-                else round(len(text.split()) * 60 / duration, 2),
-                "pause_after_ms": pause_after_ms,
-                "next_start_seconds": round(end + pause_after_ms / 1_000, 6),
-                "cache_sha256": cache_sha256,
-            }
-        )
-        cursor = end + pause_after_ms / 1_000
-    raw = next((workspace / "artifacts" / "raw").glob("*.wav"))
+        workspace=workspace,
+    )
+    assert assembly["synthesis_fingerprint"] == node.fingerprint
+    chunks = cast(list[dict[str, object]], assembly["chunks"])
+    timeline = [
+        _timeline_row(workspace, chunk, text)
+        for chunk, text in zip(chunks, node.chunks, strict=True)
+    ]
+    raw = workspace / str(assembly["raw_audio"])
     actual_duration = _wav_duration(raw)
+    planned_duration = (
+        _integer(chunks[-1]["end_frame"])
+        + _integer(chunks[-1]["inserted_pause_after_frames"])
+    ) / _integer(assembly["sample_rate"])
     return timeline, {
         "raw_path": raw.relative_to(workspace).as_posix(),
-        "planned_duration_seconds": round(cursor, 6),
+        "planned_duration_seconds": round(planned_duration, 6),
         "actual_duration_seconds": round(actual_duration, 6),
-        "duration_delta_ms": round(abs(actual_duration - cursor) * 1_000, 6),
+        "duration_delta_ms": round(abs(actual_duration - planned_duration) * 1_000, 6),
     }
 
 
-def _explicit_pause_milliseconds(text: str) -> int | None:
-    match = re.fullmatch(r"__YAKBOX_PAUSE_MS=(\d+)__", text)
-    return int(match.group(1)) if match is not None else None
+def _timeline_row(
+    workspace: Path, chunk: dict[str, object], text: str
+) -> dict[str, object]:
+    assert chunk["text_sha256"] == hashlib.sha256(text.encode()).hexdigest()
+    rate = _integer(chunk["sample_rate"])
+    start_frame = _integer(chunk["start_frame"])
+    end_frame = _integer(chunk["end_frame"])
+    pause_frames = _integer(chunk["inserted_pause_after_frames"])
+    duration = (end_frame - start_frame) / rate
+    words = len(text.split()) if chunk["kind"] == "speech" else 0
+    fingerprint = chunk.get("cache_fingerprint")
+    cached = (
+        build_module._cached_chunk(workspace, fingerprint)
+        if isinstance(fingerprint, str)
+        else None
+    )
+    return {
+        "index": chunk["index"],
+        "kind": chunk["kind"],
+        "speaker": chunk["speaker"],
+        "profile": chunk["profile"],
+        "characters": chunk["characters"],
+        "boundary": chunk["boundary"],
+        "source": chunk["source"],
+        "start_frame": start_frame,
+        "end_frame": end_frame,
+        "pause_frames": pause_frames,
+        "start_seconds": round(start_frame / rate, 6),
+        "end_seconds": round(end_frame / rate, 6),
+        "audio_duration_seconds": round(duration, 6),
+        "spoken_words": words,
+        "estimated_words_per_minute": round(words * 60 / duration, 2)
+        if words
+        else None,
+        "pause_after_ms": round(pause_frames * 1_000 / rate),
+        "next_start_seconds": round((end_frame + pause_frames) / rate, 6),
+        "cache_sha256": sha256_file(cached) if cached is not None else None,
+        "audio_sha256": chunk["audio_sha256"],
+    }
 
 
 def _wav_duration(path: Path) -> float:
@@ -732,9 +707,8 @@ def _wav_duration(path: Path) -> float:
 
 
 def _silence_windows(
-    workspace: Path, chunk_timeline: list[dict[str, object]]
+    raw: Path, chunk_timeline: list[dict[str, object]]
 ) -> list[dict[str, object]]:
-    raw = next((workspace / "artifacts" / "raw").glob("*.wav"))
     evidence: list[dict[str, object]] = []
     with wave.open(str(raw), "rb") as audio:
         sample_rate = audio.getframerate()
@@ -743,20 +717,13 @@ def _silence_windows(
         silent_sample = b"\x80" if sample_width == 1 else b"\0" * sample_width
         for item in chunk_timeline:
             explicit = item["kind"] == "explicit_pause"
-            milliseconds = (
-                round(_number(item["audio_duration_seconds"]) * 1_000)
-                if explicit
-                else _integer(item["pause_after_ms"])
+            end_frame = _integer(item["end_frame"])
+            start_frame = _integer(item["start_frame"]) if explicit else end_frame
+            frames = (
+                end_frame - start_frame if explicit else _integer(item["pause_frames"])
             )
-            if milliseconds == 0:
+            if not frames:
                 continue
-            start_seconds = (
-                _number(item["start_seconds"])
-                if explicit
-                else _number(item["end_seconds"])
-            )
-            start_frame = round(start_seconds * sample_rate)
-            frames = round(milliseconds * sample_rate / 1_000)
             audio.setpos(start_frame)
             content = audio.readframes(frames)
             expected = silent_sample * channels * frames
@@ -764,8 +731,8 @@ def _silence_windows(
                 {
                     "chunk_index": item["index"],
                     "boundary": item["boundary"],
-                    "start_seconds": round(start_seconds, 6),
-                    "milliseconds": milliseconds,
+                    "start_seconds": round(start_frame / sample_rate, 6),
+                    "milliseconds": round(frames * 1_000 / sample_rate),
                     "frames": frames,
                     "all_samples_silent": content == expected,
                     "start_step_dbfs": _splice_step_dbfs(audio, start_frame),

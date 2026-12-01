@@ -41,6 +41,7 @@ from yakbox.speech.phonemes import (
     validate_phoneme_alignment,
 )
 from yakbox.whisper_calibration import calibrate_frozen_corpus
+from yakbox.whisper_inspection import inspect_with_whisper
 from yakbox.whisper_models import model_status, require_model_path
 from yakbox.whisper_qa import (
     JoinSpecification,
@@ -1092,6 +1093,107 @@ async def test_consensus_prompt_sensitivity_and_targeted_options_are_retained(
     assert result.consensus_reason_codes == ("decode_consensus_mismatch",)
     assert result.prompt_sensitivity == "stable_match"
     assert result.timing_source == "prompted_exact_match"
+    assert result.speech_regions == (SpeechRegion(0.5, 0.8), SpeechRegion(1.2, 1.5))
+
+
+@pytest.mark.asyncio
+async def test_whisper_inspection_uses_chapter_calibration_for_exact_text(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    audio = tmp_path / "chapter.wav"
+    _write_join_wav(audio)
+    result = replace(
+        _alignment("long", "word"),
+        tokens=(
+            AlignmentToken("long", 0.1, 1.45, 0.19),
+            AlignmentToken("word", 1.48, 1.80, 0.19),
+        ),
+        speech_regions=(SpeechRegion(0.1, 1.80),),
+    )
+    monkeypatch.setattr(
+        "yakbox.whisper_inspection.MlxWhisperAligner",
+        lambda **_options: _FakeQaAligner(result),
+    )
+
+    report = await inspect_with_whisper(
+        audio,
+        expected_text="Long word.",
+        language="en",
+        model="fixture",
+        revision=None,
+        clip_type=WhisperClipType.CHAPTER,
+    )
+
+    assert report.confidence.accepted
+    assert report.accepted, report.reason_codes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("expected", [None, ""])
+async def test_whisper_token_diff_requires_an_explicit_expected_transcript(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, expected: str | None
+) -> None:
+    audio = tmp_path / "inspect.wav"
+    _write_join_wav(audio)
+    result = _alignment("hello")
+    monkeypatch.setattr(
+        "yakbox.whisper_inspection.MlxWhisperAligner",
+        lambda **_options: _FakeQaAligner(result),
+    )
+    report = await inspect_with_whisper(
+        audio,
+        expected_text=expected,
+        language="en",
+        model="fixture",
+        revision=None,
+    )
+    if expected is None:
+        assert report.token_diff == ()
+    else:
+        (difference,) = report.token_diff
+        assert difference["operation"] == "insert"
+        assert difference["recognized"] == ["hello"]
+
+
+@pytest.mark.asyncio
+async def test_whisper_edge_speech_excludes_silence_and_outside_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    audio = tmp_path / "edges.wav"
+    _write_join_wav(audio)
+    result = replace(
+        _alignment("word"),
+        tokens=(AlignmentToken("word", 0.75, 1.25, 0.9),),
+        speech_regions=(
+            SpeechRegion(0.1, 0.3),
+            SpeechRegion(0.7, 1.3),
+            SpeechRegion(1.7, 1.9),
+        ),
+        clip_start_seconds=0.5,
+        clip_end_seconds=1.5,
+    )
+    monkeypatch.setattr(
+        "yakbox.whisper_inspection.MlxWhisperAligner",
+        lambda **_options: _FakeQaAligner(result),
+    )
+    report = await inspect_with_whisper(
+        audio,
+        expected_text=None,
+        language="en",
+        model="fixture",
+        revision=None,
+        start_seconds=0.5,
+        end_seconds=1.5,
+    )
+    data = report.to_dict()
+    assert data["edge_speech"] == pytest.approx(
+        {
+            "before_first_word_ms": 250.0,
+            "after_last_word_ms": 250.0,
+            "detected_before_first_word_ms": 50.0,
+            "detected_after_last_word_ms": 50.0,
+        }
+    )
 
 
 @pytest.mark.asyncio

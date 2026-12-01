@@ -13,7 +13,7 @@ from typing import cast
 from yakbox._files import atomic_write_json, sha256_file
 from yakbox.contracts import runtime_metadata, schema_uri
 from yakbox.errors import ArtifactError, ValidationError
-from yakbox.speech.waves import WavJoinPart, wav_join_boundaries
+from yakbox.speech.waves import WavJoinPart, wav_part_timings
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,18 +129,6 @@ def create_assembly_manifest(
     )
     if len({len(value) for value in values}) != 1 or not parts:
         raise ArtifactError("Assembly timeline inputs must have equal non-zero lengths")
-    joins = wav_join_boundaries(parts)
-    starts = (
-        0,
-        *(round(item.at_seconds * _sample_rate(parts[0].path)) for item in joins),
-    )
-    pauses = (
-        *(
-            round(item.inserted_pause_ms * _sample_rate(parts[0].path) / 1_000)
-            for item in joins
-        ),
-        0,
-    )
     chunks: list[AssemblyChunk] = []
     for index, values_for_chunk in enumerate(
         zip(
@@ -153,8 +141,7 @@ def create_assembly_manifest(
             boundaries,
             cache_fingerprints,
             parts,
-            starts,
-            pauses,
+            wav_part_timings(parts),
             strict=True,
         ),
         start=1,
@@ -169,10 +156,8 @@ def create_assembly_manifest(
             boundary,
             cache_fingerprint,
             part,
-            start_frame,
-            pause_frames,
+            timing,
         ) = values_for_chunk
-        frame_count, sample_rate = _wave_frames(part.path)
         chunks.append(
             AssemblyChunk(
                 id=chunk_id,
@@ -188,10 +173,10 @@ def create_assembly_manifest(
                 boundary=boundary,
                 cache_fingerprint=cache_fingerprint,
                 audio_sha256=sha256_file(part.path),
-                sample_rate=sample_rate,
-                start_frame=start_frame,
-                end_frame=start_frame + frame_count,
-                inserted_pause_after_frames=pause_frames,
+                sample_rate=timing.sample_rate,
+                start_frame=timing.start_frame,
+                end_frame=timing.end_frame,
+                inserted_pause_after_frames=timing.pause_after_frames,
             )
         )
     with wave.open(str(raw_audio), "rb") as source:
@@ -300,18 +285,6 @@ def locate_assembly_time(
             value for value in (index - 1, index) if 0 <= value < len(chunks) - 1
         ],
     }
-
-
-def _wave_frames(path: Path) -> tuple[int, int]:
-    try:
-        with wave.open(str(path), "rb") as source:
-            return source.getnframes(), source.getframerate()
-    except (OSError, EOFError, wave.Error) as error:
-        raise ArtifactError(f"Cannot read assembly chunk WAV: {path}") from error
-
-
-def _sample_rate(path: Path) -> int:
-    return _wave_frames(path)[1]
 
 
 def _relative_path(path: Path, workspace: Path) -> str:

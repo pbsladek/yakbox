@@ -14,9 +14,10 @@ from yakbox.audiobook.manifest import (
     BuildTarget,
     ChatterboxOptions,
 )
-from yakbox.audiobook.repairs import repair_fingerprint
+from yakbox.audiobook.repairs import load_approved_repairs
 from yakbox.audiobook.sources import (
     CHATTERBOX_CHUNK_CHARACTERS,
+    DIALOGUE_QUOTE_PATTERN,
     AttributionContext,
     Chapter,
     ChunkBoundary,
@@ -262,7 +263,7 @@ def plan_audiobook(
         _select_chapters(document.chapters, chapter_selector),
         _stable_chapter_keys(document, workspace=manifest.root),
     )
-    attribution_findings = _attribution_findings(manifest, chapters)
+    attribution_findings = _attribution_findings(manifest, chapters, profile)
     _validate_attribution_policy(manifest, attribution_findings)
     media_runtime = media_tool_fingerprint()
     book_payload = json.dumps(
@@ -287,6 +288,10 @@ def plan_audiobook(
         },
         sort_keys=True,
     )
+    approved = {
+        (repair.chunk_id, repair.text_sha256, repair.profile): repair.fingerprint
+        for repair in load_approved_repairs(manifest.root, target.name)
+    }
     nodes: list[PlanNode] = []
     for chapter in chapters:
         chunk_items: list[str] = []
@@ -340,7 +345,7 @@ def plan_audiobook(
             tuple(chunk_short_utterances),
             tuple(chunk_attribution_contexts),
         )
-        repairs = _planned_repairs(manifest, target, ids, chunks, routes)
+        repairs = _planned_repairs(approved, ids, chunks, routes)
         synthesis_fingerprint = _synthesis_fingerprint(
             chapter.id,
             chunks=chunks,
@@ -441,20 +446,19 @@ def plan_audiobook(
                 output=target.output_root / "reports" / f"{chapter.id}.inspection.json",
             )
         )
-    plan_fingerprint = _fingerprint(
-        "audiobook-plan-v1",
-        manifest.book.title,
-        target_name,
-        profile.name,
-        document.sha256,
-        *(node.fingerprint for node in nodes),
-    )
     return BuildPlan(
         schema_version=1,
         target=target_name,
         profile=profile.name,
         document_sha256=document.sha256,
-        fingerprint=plan_fingerprint,
+        fingerprint=_fingerprint(
+            "audiobook-plan-v1",
+            manifest.book.title,
+            target_name,
+            profile.name,
+            document.sha256,
+            *(node.fingerprint for node in nodes),
+        ),
         nodes=tuple(nodes),
         complete_document=chapter_selector is None,
         attribution_findings=attribution_findings,
@@ -577,11 +581,7 @@ def _plan_speech_chunks(
     *,
     chapter_key: str,
 ) -> _PlannedSpeechChunks:
-    routed_profile = (
-        manifest.profile(item.profile_override)
-        if item.profile_override is not None
-        else _speaker_profile(manifest, item.speaker, default_profile)
-    )
+    routed_profile = _segment_profile(manifest, item, default_profile)
     _validate_routed_profile(default_profile, routed_profile, item.speaker)
     route = ChunkRoute.from_profile(item.speaker, routed_profile)
     chunk_limit = _synthesis_chunk_limit(routed_profile.backend, target.chunk_chars)
@@ -668,20 +668,19 @@ def _unique_chunk_ids(
 
 
 def _planned_repairs(
-    manifest: AudiobookManifest,
-    target: BuildTarget,
+    approved: dict[tuple[str, str, str], str],
     chunk_ids: tuple[str, ...],
     chunks: tuple[str, ...],
     routes: tuple[ChunkRoute, ...],
 ) -> tuple[str | None, ...]:
+    if not approved:
+        return (None,) * len(chunk_ids)
     return tuple(
-        repair_fingerprint(
-            manifest.root,
-            target.name,
-            chunk_id=chunk_id,
-            text_sha256=hashlib.sha256(chunk.encode()).hexdigest(),
-            profile=route.profile,
+        approved.get(
+            (chunk_id, hashlib.sha256(chunk.encode()).hexdigest(), route.profile)
         )
+        if route.profile is not None
+        else None
         for chunk_id, chunk, route in zip(
             chunk_ids,
             chunks,
@@ -813,6 +812,16 @@ def _speaker_profile(
     return manifest.profile_for_speaker(speaker, fallback_profile=primary.name)
 
 
+def _segment_profile(
+    manifest: AudiobookManifest, item: SpeechSegment, primary: BackendProfile
+) -> BackendProfile:
+    return (
+        manifest.profile(item.profile_override)
+        if item.profile_override is not None
+        else _speaker_profile(manifest, item.speaker, primary)
+    )
+
+
 def _validate_routed_profile(
     primary: BackendProfile,
     routed: BackendProfile,
@@ -838,6 +847,7 @@ def _validate_routed_profile(
 def _attribution_findings(
     manifest: AudiobookManifest,
     chapters: tuple[Chapter, ...],
+    primary: BackendProfile,
 ) -> tuple[AttributionFinding, ...]:
     if not manifest.characters or manifest.dialogue.attribution_assistance == "off":
         return ()
@@ -884,7 +894,7 @@ def _attribution_findings(
                         source=item.source,
                     )
                 )
-            if _shared_voice_transition(manifest, previous, item):
+            if _shared_voice_transition(manifest, previous, item, primary):
                 findings.append(
                     AttributionFinding(
                         code="shared-voice-transition",
@@ -905,6 +915,7 @@ def _shared_voice_transition(
     manifest: AudiobookManifest,
     previous: SpeechSegment | None,
     current: SpeechSegment,
+    primary: BackendProfile,
 ) -> bool:
     if (
         previous is None
@@ -912,18 +923,15 @@ def _shared_voice_transition(
         or current.speaker == "narrator"
     ):
         return False
-    fallback = manifest.character("narrator").profile
-    previous_profile = manifest.profile_for_speaker(
-        previous.speaker, fallback_profile=fallback
-    )
-    current_profile = manifest.profile_for_speaker(
-        current.speaker, fallback_profile=fallback
-    )
+    previous_profile = _segment_profile(manifest, previous, primary)
+    current_profile = _segment_profile(manifest, current, primary)
     return previous_profile.voice == current_profile.voice
 
 
 def _looks_like_dialogue(text: str) -> bool:
-    return text.lstrip().startswith(('"', "\u201c", "\u2018"))
+    return DIALOGUE_QUOTE_PATTERN.search(text) is not None or text.lstrip().startswith(
+        ('"', "\u201c", "\u2018")
+    )
 
 
 def _word_count(text: str) -> int:

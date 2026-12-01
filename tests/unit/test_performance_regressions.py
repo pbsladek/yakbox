@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 import random
+import threading
 import tomllib
 import wave
 from pathlib import Path
@@ -12,9 +14,10 @@ from yakbox._files import sha256_file
 from yakbox.audio.pcm import decode_pcm, encode_pcm
 from yakbox.audio.splice import FrameReplacement, splice_wav_region, splice_wav_regions
 from yakbox.audiobook import load_manifest, normalize_sources, plan_audiobook
-from yakbox.errors import ArtifactError
+from yakbox.errors import ArtifactError, BuildError
 from yakbox.local_alignment import MlxWhisperAligner
 from yakbox.local_alignment_audio import alignment_audio
+from yakbox.speech.alignment import AlignmentResult
 from yakbox.speech.analysis_runtime import BUILT_IN_WORKERS
 from yakbox.speech.model_registry import load_model_registry
 
@@ -122,7 +125,8 @@ async def test_bounded_alignment_restores_absolute_word_segment_and_signal_times
     assert result.tokens[0].start_seconds == pytest.approx(60.1)
     assert result.tokens[0].end_seconds == pytest.approx(60.8)
     assert result.segments[0].start_seconds == pytest.approx(60.1)
-    assert result.speech_regions[0].start_seconds == 59
+    assert result.speech_regions[0].start_seconds == 60
+    assert result.speech_regions[-1].end_seconds == 61
     assert result.clip_start_seconds == 60 and result.clip_end_seconds == 61
     assert len(calls) == 3
     assert all(options["clip_timestamps"] == [1, 2] for _, options in calls)
@@ -229,3 +233,56 @@ def test_compact_pcm_encoding_clamps_samples_without_wraparound(width: int) -> N
     limit = 1 << (width * 8 - 1)
     encoded = encode_pcm((-limit * 2, -1, 0, limit * 2), width)
     assert tuple(decode_pcm(encoded, width)) == (-limit, -1, 0, limit - 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("start", [1.0, 1.0002])
+async def test_alignment_refuses_a_window_entirely_beyond_the_last_frame(
+    tmp_path: Path, start: float
+) -> None:
+    path = tmp_path / "one.wav"
+    _write_audio(path, 1)
+    aligner = MlxWhisperAligner(model="fixture")
+    with pytest.raises(BuildError, match="window falls outside"):
+        await aligner.align_window(
+            path, "word", language="en", start_seconds=start, end_seconds=1.0009
+        )
+
+
+@pytest.mark.asyncio
+async def test_expired_mlx_decode_keeps_exclusive_use_until_native_work_finishes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first = MlxWhisperAligner(model="first", timeout_seconds=0.1)
+    queued = MlxWhisperAligner(model="second", timeout_seconds=0.1)
+    audio = tmp_path / "line.wav"
+    _write_audio(audio, 1)
+    started, release = threading.Event(), threading.Event()
+    calls: list[str] = []
+
+    def decode(
+        _audio: Path, expected: str, _language: str, _window: object
+    ) -> AlignmentResult:
+        calls.append(expected)
+        if expected == "first":
+            started.set()
+            assert release.wait(timeout=5)
+        raise BuildError("completed native work")
+
+    monkeypatch.setattr(first, "_align_sync", decode)
+    monkeypatch.setattr(queued, "_align_sync", decode)
+    job = asyncio.create_task(first.align(audio, "first", language="en"))
+    try:
+        assert await asyncio.to_thread(started.wait, 2)
+        with pytest.raises(BuildError, match="timeout"):
+            await job
+        with pytest.raises(BuildError, match="timeout"):
+            await queued.align_window(
+                audio, "queued", language="en", start_seconds=0, end_seconds=1
+            )
+    finally:
+        release.set()
+    queued.timeout_seconds = 5
+    with pytest.raises(BuildError, match="completed native work"):
+        await queued.align(audio, "last", language="en")
+    assert calls == ["first", "last"]

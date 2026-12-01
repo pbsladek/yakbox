@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import replace
 from pathlib import Path
@@ -9,8 +10,10 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
+from yakbox.audiobook import planner
 from yakbox.audiobook.manifest import load_manifest
 from yakbox.audiobook.planner import plan_audiobook, shard_plan
+from yakbox.audiobook.repairs import ApprovedRepair
 from yakbox.audiobook.sources import (
     AttributionContextPosition,
     AttributionTagKind,
@@ -1136,3 +1139,70 @@ def test_attribution_assistance_can_be_disabled_or_enforced(tmp_path: Path) -> N
     error_manifest = load_manifest(error_path)
     with pytest.raises(ValidationError, match="Attribution assistance found 1"):
         plan_audiobook(error_manifest, normalize_sources(error_manifest.sources))
+
+
+@pytest.mark.parametrize(
+    ("wren_profile", "mara_profile", "shared"),
+    [("mara", "mara", True), ("mara", "wren", False), ("wren", "wren", True)],
+)
+def test_shared_voice_warning_uses_the_two_per_turn_profiles(
+    tmp_path: Path, wren_profile: str, mara_profile: str, shared: bool
+) -> None:
+    path = _write_routed_workspace(
+        tmp_path,
+        "# One\n\n"
+        f"<!-- yakbox:speech:speaker name=wren profile={wren_profile} -->\n\n"
+        "I have been expecting you.\n\n"
+        f"<!-- yakbox:speech:speaker name=mara profile={mara_profile} -->\n\n"
+        "Please show me the way.\n",
+    )
+    manifest = load_manifest(path)
+    plan = plan_audiobook(manifest, normalize_sources(manifest.sources))
+    assert (
+        "shared-voice-transition" in {f.code for f in plan.attribution_findings}
+    ) is shared
+
+
+def test_assistance_detects_quoted_turns_after_prose_and_in_guillemets(
+    tmp_path: Path,
+) -> None:
+    path = _write_routed_workspace(
+        tmp_path, "# One\n\nWren leaned closer. “I have a question.”\n\n«Ask away.»\n"
+    )
+    manifest = load_manifest(path)
+    plan = plan_audiobook(manifest, normalize_sources(manifest.sources))
+    assert [f.source.start_line for f in plan.attribution_findings] == [3, 5]
+
+
+def test_one_repair_index_serves_all_chapters_in_a_plan(
+    book_workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = book_workspace / "source/book.md"
+    source.write_text("# One\n\nFirst line.\n\nSecond line.\n\n# Two\n\nAnother line.")
+    manifest = load_manifest(book_workspace / "yakbox.toml")
+    document = normalize_sources(manifest.sources)
+    original = plan_audiobook(manifest, document)
+    first = original.nodes[0]
+    decision = ApprovedRepair(
+        chunk_id=first.chunk_ids[0],
+        text_sha256=hashlib.sha256(first.chunks[0].encode()).hexdigest(),
+        profile="default",
+        audio_path=book_workspace / "approved.wav",
+        audio_sha256="a" * 64,
+        source_path="source/book.md",
+        source_start_line=3,
+        source_end_line=3,
+        repair_id="take-one",
+        take=1,
+    )
+    calls = []
+
+    def decisions(workspace: Path, target: str) -> tuple[ApprovedRepair, ...]:
+        calls.append((workspace, target))
+        return (decision,)
+
+    monkeypatch.setattr(planner, "load_approved_repairs", decisions)
+    updated = plan_audiobook(manifest, document)
+    assert calls == [(manifest.root, "default")]
+    assert updated.nodes[0].chunk_repair_fingerprints == (decision.fingerprint, None)
+    assert updated.nodes[-1].fingerprint == original.nodes[-1].fingerprint

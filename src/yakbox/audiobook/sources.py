@@ -49,7 +49,7 @@ _SPEAKER_PATTERN = re.compile(
     rf"(?:NARRATORPROFILE(?P<narrator_profile>[a-z][a-z0-9_-]*))?"
     rf"(?:\s*-->)?"
 )
-_DIALOGUE_QUOTE_PATTERN = re.compile(r'"[^"\n]+"|“[^”\n]+”|«[^»\n]+»')
+DIALOGUE_QUOTE_PATTERN = re.compile(r'"[^"\n]+"|“[^”\n]+”|«[^»\n]+»')
 _ATTRIBUTION_VERBS = frozenset(
     {
         "added",
@@ -667,7 +667,7 @@ def _apply_dialogue_route(
 def _contains_dialogue_attribution(text: str) -> bool:
     """Return whether prose outside quote delimiters contains a known tag."""
     cursor = 0
-    for match in _DIALOGUE_QUOTE_PATTERN.finditer(text):
+    for match in DIALOGUE_QUOTE_PATTERN.finditer(text):
         if _dialogue_attribution_kind(text[cursor : match.start()]) is not None:
             return True
         cursor = match.end()
@@ -710,7 +710,7 @@ def _split_routed_dialogue(
     """Route quoted speech to a character and surrounding prose to narration."""
     if not event.speaker_explicit or event.speaker == "narrator":
         return (event,)
-    matches = tuple(_DIALOGUE_QUOTE_PATTERN.finditer(event.text))
+    matches = tuple(DIALOGUE_QUOTE_PATTERN.finditer(event.text))
     if not matches:
         return (event,)
 

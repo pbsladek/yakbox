@@ -119,8 +119,14 @@ class IsolatedLocalSpeechService:
         self.resident_memory_bytes: int | None = None
         self._process: asyncio.subprocess.Process | None = None
         self._request_lock = asyncio.Lock()
-        self._stderr_task: asyncio.Task[None] | None = None
-        self._stderr_tail = b""
+
+    @property
+    def worker_pid(self) -> int | None:
+        """Return the PID while the inference worker is running."""
+        process = self._process
+        return (
+            process.pid if process is not None and process.returncode is None else None
+        )
 
     async def synthesize_to_file(
         self,
@@ -143,6 +149,8 @@ class IsolatedLocalSpeechService:
     ) -> tuple[SpeechArtifact, ...]:
         if not requests:
             return ()
+        if any(request.output_format is not AudioFormat.WAV for request, _ in requests):
+            raise ValidationError("Local Chatterbox currently writes WAV")
         items = tuple(
             LocalWorkerItem(
                 text=request.text,
@@ -180,7 +188,6 @@ class IsolatedLocalSpeechService:
         ):
             for item in worker_request.items:
                 item.destination.parent.mkdir(parents=True, exist_ok=True)
-                _remove_stale_part_files(item.destination)
             return await self._run_worker_with_lease(worker_request)
 
     async def _run_worker_with_lease(
@@ -206,29 +213,28 @@ class IsolatedLocalSpeechService:
         except asyncio.CancelledError:
             self._log(f"worker_cancelled pid={process.pid}")
             await self._discard_worker(process)
-            _cleanup_worker_parts(worker_request.items)
+            _cleanup_worker_parts(worker_request.items, process.pid)
             raise
         except _WorkerSynthesisError:
-            _cleanup_worker_parts(worker_request.items)
+            _cleanup_worker_parts(worker_request.items, process.pid)
             raise
         except BuildError:
             if self._process is process:
                 await self._discard_worker(process)
-            _cleanup_worker_parts(worker_request.items)
+            _cleanup_worker_parts(worker_request.items, process.pid)
             raise
         except TimeoutError as error:
             await self._discard_worker(process)
-            _cleanup_worker_parts(worker_request.items)
+            _cleanup_worker_parts(worker_request.items, process.pid)
             raise BuildError(
                 "Local Chatterbox worker request exceeded "
                 f"{self.timeout_seconds:g}s while sending"
             ) from error
         except (BrokenPipeError, ConnectionError, OSError, ValueError) as error:
             await self._discard_worker(process)
-            _cleanup_worker_parts(worker_request.items)
-            detail = self._stderr_tail.decode(errors="replace").strip()[-2048:]
+            _cleanup_worker_parts(worker_request.items, process.pid)
             raise BuildError(
-                f"Local Chatterbox worker connection failed: {detail or error}"
+                f"Local Chatterbox worker connection failed ({type(error).__name__})"
             ) from error
         self._log(f"worker_request_completed pid={process.pid} items={len(results)}")
         return results
@@ -300,7 +306,6 @@ class IsolatedLocalSpeechService:
         process = self._process
         if process is not None and process.returncode is None:
             return process
-        await self._finish_stderr_task()
         environment = os.environ.copy()
         environment.pop("RESEMBLE_API_KEY", None)
         thread_budget = str(self.threads_per_process)
@@ -317,15 +322,10 @@ class IsolatedLocalSpeechService:
             self.device,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
             env=environment,
         )
         self._process = process
-        self._stderr_tail = b""
-        if process.stderr is not None:
-            self._stderr_task = asyncio.create_task(
-                self._capture_stderr(process.stderr)
-            )
         self._log(
             f"worker_started pid={process.pid} device={self.device} "
             f"threads={self.threads_per_process}"
@@ -349,10 +349,9 @@ class IsolatedLocalSpeechService:
                 response.exception()
         if not line:
             await self._discard_worker(process)
-            detail = self._stderr_tail.decode(errors="replace").strip()[-2048:]
             raise BuildError(
-                "Local Chatterbox worker stopped unexpectedly"
-                + (f": {detail}" if detail else "")
+                "Local Chatterbox worker stopped unexpectedly "
+                f"(exit {process.returncode})"
             )
         try:
             value = json.loads(line)
@@ -388,35 +387,13 @@ class IsolatedLocalSpeechService:
                 f"elapsed={time.monotonic() - started:.1f}s"
             )
 
-    async def _capture_stderr(self, stream: asyncio.StreamReader) -> None:
-        while chunk := await stream.read(4096):
-            self._stderr_tail = (self._stderr_tail + chunk)[-8192:]
-            detail = chunk.decode(errors="replace").strip()
-            if detail:
-                self._log(f"worker_stderr {detail[-2048:]}")
-
     async def _discard_worker(self, process: asyncio.subprocess.Process) -> None:
         await _terminate_process(process)
-        await self._finish_stderr_task()
         if self._process is process:
             self._process = None
             self.model_loaded = False
             self.conditioning_cache_entries = 0
             self.resident_memory_bytes = None
-
-    async def _finish_stderr_task(self) -> None:
-        task = self._stderr_task
-        if task is not None:
-            if not task.done():
-                try:
-                    await asyncio.wait_for(task, timeout=1)
-                except TimeoutError:
-                    task.cancel()
-                    with suppress(asyncio.CancelledError):
-                        await task
-            else:
-                task.result()
-        self._stderr_task = None
 
     def _log(self, message: str) -> None:
         if self.log_path is None:
@@ -536,14 +513,14 @@ def _write_worker_message(stream: TextIO, payload: dict[str, object]) -> None:
     stream.flush()
 
 
-def _cleanup_worker_parts(items: tuple[LocalWorkerItem, ...]) -> None:
+def _cleanup_worker_parts(items: tuple[LocalWorkerItem, ...], pid: int) -> None:
     for item in items:
-        _remove_stale_part_files(item.destination)
+        _remove_stale_part_files(item.destination, pid)
 
 
-def _remove_stale_part_files(destination: Path) -> None:
+def _remove_stale_part_files(destination: Path, pid: int) -> None:
     suffixes = (f".part{destination.suffix}", ".part")
-    prefix = escape(f".{destination.name}.")
+    prefix = escape(f".{destination.name}.{pid}.")
     for candidate in destination.parent.glob(f"{prefix}*.part*"):
         if candidate.name.endswith(suffixes) and candidate.is_file():
             candidate.unlink(missing_ok=True)

@@ -17,6 +17,7 @@
     "whisper_models": {"type": "integer", "minimum": 0},
     "conditioning_cache_entries": {"type": "integer", "minimum": 0},
     "resident_memory_bytes": {"type": ["integer", "null"]},
+    "memory_usage_bytes": {"type": ["integer", "null"], "minimum": 0, "description": "Current combined memory of the runtime and its synthesis worker. Uses physical footprint on macOS and RSS on Linux."},
     "maximum_memory_bytes": {"type": ["integer", "null"]}
   },
   "additionalProperties": false
