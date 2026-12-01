@@ -71,7 +71,7 @@ class _FakeRunner:
         self,
         *,
         python_version: bytes = b"3.14\n",
-        uv_version: bytes = b"uv 0.13.0\n",
+        uv_version: bytes = b"uv 0.13.10\n",
         uv_returncode: int = 0,
     ) -> None:
         self.calls: list[tuple[tuple[str, ...], dict[str, str]]] = []
@@ -212,8 +212,8 @@ def test_runtime_install_rejects_non_314_interpreter_before_uv_sync(
 @pytest.mark.parametrize(
     "version",
     [
-        b"uv 0.13.0\n",
-        b"uv 0.13.7 (Homebrew)\n",
+        b"uv 0.13.10\n",
+        b"uv 0.13.10 (Homebrew)\n",
         b"uv 0.14.0\n",
         b"uv 1.0.0\n",
     ],
@@ -237,10 +237,11 @@ def test_runtime_install_accepts_supported_uv_versions(
     ("version", "returncode"),
     [
         (b"uv 0.12.99\n", 0),
+        (b"uv 0.13.9\n", 0),
         (b"uv 0.13\n", 0),
         (b"uv unknown\n", 0),
         (b"", 0),
-        (b"uv 0.13.0\n", 1),
+        (b"uv 0.13.10\n", 1),
     ],
 )
 def test_runtime_install_rejects_unsupported_uv_before_sync(
@@ -254,7 +255,7 @@ def test_runtime_install_rejects_unsupported_uv_before_sync(
         host_validator=lambda: None,
     )
 
-    with pytest.raises(BackendUnavailableError, match=r"uv 0\.13\.0 or newer"):
+    with pytest.raises(BackendUnavailableError, match=r"uv 0\.13\.10 or newer"):
         installer.install(("parakeet",))
 
     assert not any("sync" in call for call, _environment in runner.calls)
@@ -267,5 +268,5 @@ def test_runtime_install_reports_minimum_version_when_uv_is_missing(
         "yakbox.speech.analysis_runtime_install.shutil.which", lambda _name: None
     )
 
-    with pytest.raises(BackendUnavailableError, match=r"uv 0\.13\.0 or newer"):
+    with pytest.raises(BackendUnavailableError, match=r"uv 0\.13\.10 or newer"):
         AnalysisRuntimeInstaller(tmp_path / "runtimes")

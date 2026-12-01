@@ -20,8 +20,10 @@ uv run python -m yakbox._build
 uv run twine check --strict dist/*
 ```
 
-Use uv 0.13.0 or newer. CI installs the latest stable uv and runs the same checks
-on Python 3.14 across Linux and macOS.
+Use uv 0.13.10 or newer. This version includes the
+[ZIP validation fix](https://github.com/astral-sh/uv/releases/tag/0.13.10).
+CI installs the latest stable uv and runs the same checks on Python 3.14
+across Linux and macOS.
 Python 3.14 is the repository's sole supported runtime.
 
 ## Pull requests and merges

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import importlib
 from collections.abc import Callable
-from typing import Protocol, Self
+from typing import Any, Protocol, Self
 
 _BLOCK_TOKENS = 64
 
@@ -31,8 +31,11 @@ def _append(storage: _Tensor | None, states: _Tensor, start: int, end: int) -> _
 def decoder_cache_factory() -> Callable[[int], object]:
     """Load Transformers lazily and create an independent cache per utterance."""
     cache_utils = importlib.import_module("transformers.cache_utils")
+    # The base class is optional. Keep the tensor contract structural so this
+    # adapter can be checked with or without PyTorch and Transformers installed.
+    dynamic_layer: Any = cache_utils.DynamicLayer
 
-    class BlockLayer(cache_utils.DynamicLayer):
+    class BlockLayer(dynamic_layer):
         key_storage: _Tensor | None = None
         value_storage: _Tensor | None = None
 

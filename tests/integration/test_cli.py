@@ -204,7 +204,7 @@ def test_analysis_runtime_cli_reports_the_supported_uv_minimum(
     payload = json.loads(result.output)
     validate_contract("cli-output", payload)
     assert payload["error"]["code"] == "backend_unavailable"
-    assert "uv 0.13.0 or newer" in payload["error"]["message"]
+    assert "uv 0.13.10 or newer" in payload["error"]["message"]
 
 
 def test_cache_cleanup_cli_rejects_an_external_root_without_deleting_files(

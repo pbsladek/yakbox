@@ -40,6 +40,16 @@ Certifi and Hypothesis retain their file-level source and notice obligations;
 Distlib retains PSF-2.0 terms, and Python Dateutil retains its Apache-2.0/BSD
 choice. These updates do not vendor their code into Yakbox.
 
+The 2026-11-30 dependency refresh adds Apache-2.0-licensed
+[lazy-importer](https://pypi.org/project/lazy-importer/0.1.0/) to the root lock
+through the optional Diffusers stack. The Parakeet and Qwen worker locks now include
+[Pydantic](https://github.com/pydantic/pydantic/blob/main/LICENSE),
+[pydantic-core](https://github.com/pydantic/pydantic-core/blob/main/LICENSE),
+[annotated-types](https://github.com/annotated-types/annotated-types/blob/main/LICENSE),
+and [typing-inspection](https://github.com/pydantic/typing-inspection/blob/main/LICENSE)
+through Typer. All four use the MIT license. Python Dateutil 4.0.0 declares
+BSD-3-Clause. Yakbox does not vendor these dependencies.
+
 The Whisper worker keeps Torch below 2.15 because that release introduces
 [`nvidia-cuda-cccl`](https://pypi.org/project/nvidia-cuda-cccl/13.3.4.3.1/),
 which declares `LicenseRef-NVIDIA-Proprietary`. The refresh excludes that new
