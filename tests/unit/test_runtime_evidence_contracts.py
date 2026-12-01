@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from tests.unit.test_whisper_tooling import _alignment
+from tests.support.alignment import make_whisper_alignment
 
 import yakbox.local_runtime as runtime
 from yakbox.contracts import schema_uri
@@ -18,7 +18,7 @@ from yakbox.speech.alignment import DecodePassEvidence
 
 def test_alignment_roundtrip_preserves_segments_and_independent_decodes() -> None:
     original = replace(
-        _alignment("hello"),
+        make_whisper_alignment("hello"),
         decode_passes=(
             DecodePassEvidence("independent", "hello", ("hello",), (), 0.9, True),
         ),
@@ -52,7 +52,7 @@ def test_alignment_roundtrip_preserves_segments_and_independent_decodes() -> Non
 def test_persistent_alignment_rejects_malformed_evidence(
     field: str, value: object
 ) -> None:
-    raw = runtime._alignment_to_dict(_alignment("hello"))
+    raw = runtime._alignment_to_dict(make_whisper_alignment("hello"))
     raw[field] = value
     with pytest.raises(BuildError, match="alignment result is invalid"):
         runtime._alignment_from_dict(raw)

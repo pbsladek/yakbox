@@ -36,8 +36,7 @@ class _ManifestName(click.types.StringParamType):
 def _manifest_path(ctx: click.Context) -> Path | None:
     value = ctx.params.get("manifest", Path("yakbox.toml"))
     if ctx.get_parameter_source("manifest") is not ParameterSource.COMMANDLINE:
-        # Click can leave positional arguments unprocessed when the final option
-        # is waiting for a value. Recover the manifest from those arguments.
+        # Click may leave the manifest unparsed while an option awaits a value.
         position = 0
         for parameter in ctx.command.params:
             if not isinstance(parameter, click.Argument):

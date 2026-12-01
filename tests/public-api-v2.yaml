@@ -87,7 +87,7 @@ modules:
           ...]'' = (), media_type: ''str | None'' = None, logical_voice: ''str | None''
           = None, logical_voices: ''tuple[str, ...]'' = (), reference_audio_sha256:
           ''str | None'' = None, reference_rights_basis: ''str | None'' = None, watermark_disclosure:
-          ''str | None'' = None) -> None'
+          ''str | None'' = None, master_sha256: ''str | None'' = None) -> None'
       AttributionFinding:
         kind: class
         signature: '(code: ''str'', speaker: ''str'', message: ''str'', suggestion:

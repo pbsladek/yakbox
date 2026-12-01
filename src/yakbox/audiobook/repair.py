@@ -25,9 +25,18 @@ from yakbox.audiobook.assembly_manifest import (
     assembly_manifest_path,
     load_assembly_manifest,
 )
+from yakbox.audiobook.backend import BackendSession, render_fingerprint
+from yakbox.audiobook.backend import resolved_speech as _resolved_speech
+from yakbox.audiobook.cache import cached_chunk as _cached_chunk
 from yakbox.audiobook.journal import new_run_id
 from yakbox.audiobook.manifest import AudiobookManifest, BackendProfile
-from yakbox.audiobook.planner import BuildStage, ChunkRoute, PlanNode, plan_audiobook
+from yakbox.audiobook.planner import (
+    BuildStage,
+    ChunkRoute,
+    PlanNode,
+    plan_audiobook,
+    profile_from_route,
+)
 from yakbox.audiobook.repair_cache import (
     CachedRepairSpeechService,
     RepairCacheEvent,
@@ -38,7 +47,7 @@ from yakbox.audiobook.repairs import (
     RepairInstall,
     install_approved_repairs,
 )
-from yakbox.audiobook.sources import normalize_sources
+from yakbox.audiobook.sources import normalize_manifest
 from yakbox.contracts import runtime_metadata, schema_uri
 from yakbox.errors import BuildError, ValidationError
 from yakbox.local_alignment import open_local_aligner
@@ -46,14 +55,12 @@ from yakbox.speech import (
     AudioFormat,
     SpeechSynthesisRequest,
     TextToSpeechService,
-    open_speech_backend,
 )
 from yakbox.speech.alignment import (
     WindowSpeechAligner,
     lexical_tokens,
     validate_carrier_alignment,
 )
-from yakbox.speech.fingerprints import speech_request_fingerprint
 from yakbox.speech.short_synthesis import synthesize_short_utterance
 from yakbox.speech.short_utterances import carrier_recipes
 from yakbox.whisper_cache import CachedWhisperAligner
@@ -336,17 +343,7 @@ def plan_repair(
         raise ValidationError(
             "Repair requires exactly one of chunk_id, source_line, or text_match"
         )
-    document = normalize_sources(
-        manifest.sources,
-        pronunciations=manifest.pronunciations,
-        max_pause_ms=manifest.max_pause_ms,
-        strip_attribution_tags=manifest.dialogue.strip_attribution_tags,
-        dialogue_routes=manifest.dialogue.routes,
-        expressive_tag_handling=manifest.dialogue.expressive_tag_handling,
-        retain_first_attribution_per_scene=(
-            manifest.dialogue.retain_first_attribution_per_scene
-        ),
-    )
+    document = normalize_manifest(manifest)
     plan = plan_audiobook(
         manifest,
         document,
@@ -429,7 +426,7 @@ async def generate_repair_session(
     )
     if aligner is not None and manifest.whisper_qa.cache_enabled:
         aligner = CachedWhisperAligner(aligner, manifest.whisper_qa.cache_directory)
-    services: dict[tuple[str, str | None], TextToSpeechService] = {}
+    services: dict[BackendSession, TextToSpeechService] = {}
     async with AsyncExitStack() as stack:
         session = await _generate_session_with_services(
             manifest,
@@ -478,7 +475,7 @@ async def generate_repair_batch(
     aligner = _repair_aligner(manifest) if needs_alignment else None
     if aligner is not None and manifest.whisper_qa.cache_enabled:
         aligner = CachedWhisperAligner(aligner, manifest.whisper_qa.cache_directory)
-    services: dict[tuple[str, str | None], TextToSpeechService] = {}
+    services: dict[BackendSession, TextToSpeechService] = {}
     indexed = tuple(enumerate(plans))
     ordered = sorted(
         indexed,
@@ -526,7 +523,7 @@ async def _generate_session_with_services(
     takes: int,
     required_passing: int,
     aligner: WindowSpeechAligner | None,
-    services: dict[tuple[str, str | None], TextToSpeechService],
+    services: dict[BackendSession, TextToSpeechService],
     stack: AsyncExitStack,
 ) -> RepairSession:
     generated: list[RepairTake] = []
@@ -949,7 +946,7 @@ async def _generate_take(
     number: int,
     root: Path,
     aligner: WindowSpeechAligner | None,
-    services: dict[tuple[str, str | None], TextToSpeechService],
+    services: dict[BackendSession, TextToSpeechService],
     stack: AsyncExitStack,
 ) -> RepairTake:
     directory = root / f"take-{number:02d}"
@@ -960,7 +957,9 @@ async def _generate_take(
         manifest.root / ".yakbox" / "cache" / "repair-pipeline"
     )
     for chunk in plan.chunks:
-        profile = manifest.profile(_required_profile(chunk))
+        profile = profile_from_route(
+            manifest, chunk.route, manifest.profile(_required_profile(chunk))
+        )
         service = await _repair_service(
             manifest,
             profile,
@@ -1063,35 +1062,15 @@ async def _repair_service(
     manifest: AudiobookManifest,
     profile: BackendProfile,
     *,
-    services: dict[tuple[str, str | None], TextToSpeechService],
+    services: dict[BackendSession, TextToSpeechService],
     stack: AsyncExitStack,
     log_path: Path,
 ) -> TextToSpeechService:
-    from yakbox.audiobook.build import (  # noqa: PLC0415 - avoids build cycle
-        _is_local_backend,
-        _profile_device,
-        _profile_threads,
-        _profile_worker_timeout,
-    )
-
-    key = (profile.backend.casefold(), _profile_device(profile))
+    key = BackendSession.for_profile(profile)
     service = services.get(key)
     if service is not None:
         return service
-    service = await stack.enter_async_context(
-        open_speech_backend(
-            profile.backend,
-            isolated_local=_is_local_backend(profile.backend),
-            device=_profile_device(profile),
-            local_worker_timeout_seconds=_profile_worker_timeout(profile),
-            local_threads_per_process=_profile_threads(profile),
-            local_worker_log_path=log_path,
-            local_runtime_workspace=manifest.root if manifest.runtime.enabled else None,
-            local_runtime_idle_timeout_seconds=manifest.runtime.idle_timeout_seconds,
-            local_conditioning_cache_size=manifest.runtime.conditioning_cache_size,
-            local_runtime_maximum_memory_bytes=manifest.runtime.maximum_memory_bytes,
-        )
-    )
+    service = await stack.enter_async_context(key.open(manifest, log_path))
     services[key] = service
     return service
 
@@ -1103,10 +1082,6 @@ def _repair_request(
     *,
     take: int,
 ) -> SpeechSynthesisRequest:
-    from yakbox.audiobook.build import (  # noqa: PLC0415 - avoids build cycle
-        _resolved_speech,
-    )
-
     voice, rate, project, use_hd, reference, chatterbox = _resolved_speech(
         profile, manifest
     )
@@ -1155,7 +1130,9 @@ def _repair_candidate_fingerprint(
         ).hexdigest(),
         "replacement_start": chunk.replacement_start,
         "replacement_end": chunk.replacement_end,
-        "speech_request": speech_request_fingerprint(request),
+        "speech_request": render_fingerprint(
+            request, manifest.profile(_required_profile(chunk))
+        ),
         "aligner": aligner.fingerprint if aligner is not None else None,
         "generation_policy": policy.generation_fingerprint,
         "extraction_policy": policy.extraction_fingerprint,
@@ -1455,10 +1432,6 @@ def _current_chunk_audio(
     fingerprint = entry.get("cache_fingerprint")
     if not isinstance(fingerprint, str):
         raise BuildError("Repair chunk has no reusable synthesis cache entry")
-    from yakbox.audiobook.build import (  # noqa: PLC0415 - avoids build cycle
-        _cached_chunk,
-    )
-
     cached = _cached_chunk(manifest.root, fingerprint)
     if cached is None:
         raise BuildError("Original repair chunk is missing from synthesis cache")

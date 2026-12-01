@@ -12,6 +12,7 @@ import wave
 from pathlib import Path
 
 from yakbox import __version__
+from yakbox.audiobook.journal import target_locked
 from yakbox.audiobook.manifest import ChatterboxOptions, load_manifest
 from yakbox.chatterbox_models import verify_snapshot
 from yakbox.config import YakboxConfig, load_config
@@ -540,20 +541,23 @@ def _workspace_checks(path: Path) -> list[Diagnostic]:
                 summary="Workspace supports atomic output replacement",
             )
         )
-    locks = tuple((manifest.root / ".yakbox" / "locks").glob("*.lock"))
+    state = manifest.root / ".yakbox"
+    locks = tuple(
+        path
+        for path in (state / "locks").glob("*.lock")
+        if target_locked(state, path.stem)
+    )
     checks.append(
         Diagnostic(
             id="workspace.locks",
             status=DiagnosticStatus.WARN if locks else DiagnosticStatus.PASS,
             severity=(DiagnosticSeverity.WARNING if locks else DiagnosticSeverity.INFO),
             summary=(
-                f"{len(locks)} target lock(s) currently exist"
+                f"{len(locks)} target lock(s) held"
                 if locks
                 else "No target lock blocks a build"
             ),
-            action="Inspect active builds before removing a stale lock"
-            if locks
-            else None,
+            action="Wait for the active build or cleanup to finish" if locks else None,
             evidence={"lock_count": len(locks)},
         )
     )

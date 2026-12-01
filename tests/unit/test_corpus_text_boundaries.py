@@ -5,7 +5,7 @@ from pathlib import Path
 
 import httpx
 import pytest
-from tests.unit.test_speech_corpus_sources import _registry, _voice
+from tests.support.corpus import write_voice, write_voice_registry
 
 import yakbox.speech.analysis_corpus_text_sources as sources
 from yakbox.errors import ValidationError
@@ -195,9 +195,9 @@ def test_source_download_cli_owns_its_client_and_writes_reverified_inventory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     audio = tmp_path / "voice.wav"
-    _voice(audio)
+    write_voice(audio)
     registry = tmp_path / "voices.toml"
-    _registry(registry, audio)
+    write_voice_registry(registry, audio)
     overrides = tmp_path / "overrides.toml"
     overrides.write_text(
         'schema_version=1\n[sources.reader-one]\nurl="https://texts.invalid/book.txt"\nrights_url="https://texts.invalid/rights"\n'

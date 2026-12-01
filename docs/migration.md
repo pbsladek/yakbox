@@ -2,55 +2,16 @@
 
 ## From one-off scripts
 
-Move source truth into Markdown/text, put pronunciation changes in
-`pronunciations.toml`, and put backend/output settings in `yakbox.toml`. Do not
-copy generated audio beside source chapters.
-
-1. Run `yakbox init new-book`.
-2. Replace `source/book.md` or set `sources` to existing UTF-8 files.
-3. Express printed-versus-spoken differences with speech directives.
-4. Create a logical narrator and one or more backend profiles.
-5. Use short `audition` matrices to select settings.
-6. Run `validate`, `plan`, and `build --dry-run`.
-7. Build, inspect, and write release evidence.
-8. Replace custom deletion scripts with dry-run cleanup and quarantine.
-
-Example script-heavy layout:
-
-```text
-old-project/
-  scripts/generate.py
-  scripts/concat.sh
-  chapters/*.txt
-  output/*.wav
-```
-
-becomes:
-
-```text
-book/
-  yakbox.toml
-  pronunciations.toml
-  source/*.md
-  build/yakbox/       generated
-  .yakbox/            resumable tool state
-```
-
-Do not import the old project as a runtime dependency. Preserve old outputs as
-external evidence until the yakbox release passes digest/media checks.
+Start with `yakbox init new-book`. Set `sources` in `yakbox.toml` to the
+existing UTF-8 manuscript files and move pronunciation rules into
+`pronunciations.toml`. Choose a voice profile with a short audition. Run
+`yakbox validate` and `yakbox plan` before building. Keep old outputs until
+the new release passes its media and digest checks.
 
 ## Local models only
 
-Hosted Resemble support has been removed after the provider discontinued its
-commercial voice-generation service. This is an intentional breaking change
-for the next minor release; the reviewed SDK surface is now
-`tests/public-api-v2.yaml`. The earlier snapshot remains as historical evidence.
-
-The `cloud` and `config auth` commands, the `credentials` extra,
-`yakbox.cloud`, and `ResembleOptions` are removed. Build, preview, audition,
-repair, speech-factory, and Doctor APIs no longer accept provider credentials;
-build and direct TTS commands no longer expose hosted spending options.
-Doctor's provider-only `--network` option is removed.
+Yakbox no longer ships hosted Resemble synthesis, the cloud and authentication
+commands, or the credentials extra.
 
 For an existing project:
 
@@ -73,9 +34,27 @@ New local build reports set `hosted_work` and `hosted_usage` to `null`.
 Legacy target spending/concurrency fields and backend-neutral usage types remain accepted
 for record compatibility but have no effect on local execution.
 
-## Versioned contracts
+## Preview a version 2 manifest
 
-Manifests and JSON outputs carry schema version 1 and a schema URI. Automation
-should branch on `schema_version` and `status`, not parse human prose. Use
-`yakbox --json ...` and treat exit 1 as runtime/partial failure, 2 as usage
-error, and 130 as interruption.
+Keep version 1 for normal builds. To inspect the experimental version 2
+migration and see each finding's code, run:
+
+```console
+yakbox --json migrate manifest yakbox.toml --check
+```
+
+The preview preserves the written words as the expected transcript and treats
+pronunciation hints separately. A changed tokenization, custom decode setting,
+or legacy confidence threshold can require review.
+
+After reviewing the findings, write a draft in a fresh directory. For example,
+when the only required acknowledgment concerns confidence thresholds, run:
+
+```console
+yakbox migrate manifest yakbox.toml --write --destination draft/yakbox.toml \
+  --resolve recognizer_thresholds_require_recalibration
+```
+
+Repeat `--resolve CODE` for each reviewed finding that requires it. The draft
+may include a converted pronunciation file. Omitting `--destination` backs up
+the original manifest and replaces it in place.

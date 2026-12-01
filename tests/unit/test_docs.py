@@ -35,24 +35,21 @@ def test_documented_command_surfaces_have_configuration_free_help(
     assert "Usage:" in result.output
 
 
-def test_documentation_index_links_resolve() -> None:
+def test_documentation_links_resolve() -> None:
     root = Path(__file__).parents[2]
-    index = root / "docs" / "README.md"
-    links = re.findall(r"\[[^]]+]\(([^)]+\.md)\)", index.read_text(encoding="utf-8"))
-
-    assert links
-    assert all((index.parent / link).is_file() for link in links)
-
-
-def test_readme_local_links_resolve() -> None:
-    root = Path(__file__).parents[2]
-    readme = root / "README.md"
-    links = re.findall(
-        r"\[[^]]+]\((?!https?://)([^)]+)\)", readme.read_text(encoding="utf-8")
-    )
-
-    assert links
-    assert all((root / link).exists() for link in links)
+    guides = [
+        root / "README.md",
+        *sorted((root / "docs").glob("*.md")),
+        *sorted((root / "examples").rglob("README.md")),
+    ]
+    for guide in guides:
+        for link in re.findall(
+            r"\[[^]]+]\(([^)]+)\)", guide.read_text(encoding="utf-8")
+        ):
+            if link.startswith(("https://", "http://", "#")):
+                continue
+            path = link.partition("#")[0]
+            assert (guide.parent / path).exists(), f"{guide.relative_to(root)}: {link}"
 
 
 @pytest.mark.parametrize(

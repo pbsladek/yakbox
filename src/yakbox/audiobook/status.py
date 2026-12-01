@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import cast
 
 from yakbox._files import safe_child
-from yakbox.audiobook.journal import _validate_event
+from yakbox.audiobook.journal import _validate_event, target_locked
 from yakbox.audiobook.planner import BuildStage
 from yakbox.contracts import schema_uri
 from yakbox.errors import BuildError
@@ -132,8 +132,9 @@ def read_run_progress(workspace: Path, target: str) -> RunProgress | None:
         journal = safe_child(root, plan_path.with_name("journal.ndjson"))
         events = _read_events(journal, run_id)
         state, updated = _apply_events(nodes, events)
-        lock = safe_child(root, root / ".yakbox" / "locks" / f"{target}.lock")
-        if state in {"running", "waiting"} and not lock.exists():
+        if state in {"running", "waiting"} and not target_locked(
+            root / ".yakbox", target
+        ):
             state = "stopped"
         return RunProgress(run_id, target, state, updated)
     return None
@@ -211,12 +212,12 @@ def _node(value: object) -> NodeStatus:
 def _read_events(path: Path, run_id: str) -> tuple[dict[str, object], ...]:
     try:
         with path.open("rb") as stream:
-            # Read only the bytes present at the start of this snapshot.
+            # Later appends belong to the next snapshot.
             content = stream.read(os.fstat(stream.fileno()).st_size)
     except FileNotFoundError:
         return ()
     result: list[dict[str, object]] = []
-    # Only LF terminates NDJSON records. Ignore the incomplete final append.
+    # A final record without LF may still be in flight.
     for index, line in enumerate(content.split(b"\n")[:-1], start=1):
         try:
             raw = json.loads(line)

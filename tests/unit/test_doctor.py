@@ -4,7 +4,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from tests.unit.test_chatterbox_models import snapshot_files
+from tests.support.model_files import snapshot_files
 
 from yakbox.chatterbox_models import record_snapshot
 from yakbox.diagnostics import run_doctor

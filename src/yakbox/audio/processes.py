@@ -63,8 +63,7 @@ async def run_media[**P, R](
     operation = _Operation()
     context = copy_context()
     context.run(_OPERATION.set, operation)
-    # An executor Future is not a Task: asyncio.run's shutdown cannot cancel
-    # this completion signal while its underlying thread is still writing.
+    # The writer thread can outlive task cancellation during loop shutdown.
     work = asyncio.get_running_loop().run_in_executor(
         None, partial(context.run, function, *args, **kwargs)
     )

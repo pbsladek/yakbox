@@ -5,83 +5,25 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from tests.support.model_files import (
+    REVISION_A,
+    SHA_A,
+    make_model_record,
+    make_model_registry,
+    make_package,
+    model_path,
+)
 
-from yakbox import __version__
 from yakbox._files import sha256_file
 from yakbox.errors import ModelIntegrityError, ValidationError
 from yakbox.speech.model_registry import (
     ModelFileRecord,
-    ModelRecord,
     ModelRegistry,
     ModelRegistryData,
     PackageRecord,
     load_model_registry,
     load_qualification_model_registry,
 )
-
-REVISION_A = "a" * 40
-REVISION_B = "b" * 40
-SHA_A = "a" * 64
-
-
-def _package() -> PackageRecord:
-    return PackageRecord(
-        name="yakbox",
-        version=__version__,
-        license="MIT",
-        source_url="https://example.invalid/yakbox",
-        source_revision=REVISION_A,
-        wheel_sha256=SHA_A,
-        sdist_sha256="",
-        source_verified=True,
-        has_ci=True,
-        has_tests=True,
-        has_security_policy=True,
-        signed_releases=True,
-        trusted_publishing=True,
-    )
-
-
-def _record(path: str, data: bytes) -> ModelRecord:
-    return ModelRecord(
-        engine="whisper",
-        backend_package="yakbox",
-        converted_repository="example/converted",
-        converted_revision=REVISION_A,
-        upstream_repository="example/upstream",
-        upstream_revision=REVISION_B,
-        license="MIT",
-        source_url="https://example.invalid/upstream",
-        converted_url="https://example.invalid/converted",
-        conversion_source="https://example.invalid/converter",
-        conversion_tool="test-converter",
-        conversion_tool_version="1",
-        conversion_recipe_fingerprint=SHA_A,
-        precision="bf16",
-        conversion_verified=True,
-        total_size_bytes=len(data),
-        files=(
-            ModelFileRecord(
-                path=path,
-                size_bytes=len(data),
-                digest_kind="sha256",
-                digest=hashlib.sha256(data).hexdigest(),
-            ),
-        ),
-    )
-
-
-def _registry(root: Path, path: str, data: bytes) -> ModelRegistry:
-    return ModelRegistry(
-        root,
-        data=ModelRegistryData(
-            1, "en", "2026-08-13", (_package(),), (_record(path, data),)
-        ),
-    )
-
-
-def _model_path(root: Path) -> Path:
-    return root / "whisper" / REVISION_A
 
 
 def test_packaged_registry_is_pinned_licensed_and_sized() -> None:
@@ -124,8 +66,8 @@ def test_qualification_candidates_are_pinned_but_not_default_models() -> None:
 
 def test_registry_verifies_exact_local_bytes_without_network(tmp_path: Path) -> None:
     data = b'{"model_type":"test"}\n'
-    registry = _registry(tmp_path, "config.json", data)
-    destination = _model_path(tmp_path)
+    registry = make_model_registry(tmp_path, "config.json", data)
+    destination = model_path(tmp_path)
     destination.mkdir(parents=True)
     config = destination / "config.json"
     config.write_bytes(data)
@@ -163,8 +105,8 @@ def test_registry_rejects_model_code_and_remote_code_mappings(
     data: bytes,
     issue: str,
 ) -> None:
-    registry = _registry(tmp_path, relative_path, data)
-    destination = _model_path(tmp_path)
+    registry = make_model_registry(tmp_path, relative_path, data)
+    destination = model_path(tmp_path)
     destination.mkdir(parents=True)
     (destination / relative_path).write_bytes(data)
 
@@ -178,8 +120,8 @@ def test_registry_rejects_model_code_and_remote_code_mappings(
 
 def test_registry_rejects_unexpected_and_changed_files(tmp_path: Path) -> None:
     data = b'{"model_type":"test"}\n'
-    registry = _registry(tmp_path, "config.json", data)
-    destination = _model_path(tmp_path)
+    registry = make_model_registry(tmp_path, "config.json", data)
+    destination = model_path(tmp_path)
     destination.mkdir(parents=True)
     (destination / "config.json").write_bytes(data + b"changed")
     (destination / "extra.txt").write_text("unexpected", encoding="utf-8")
@@ -226,29 +168,29 @@ def test_install_is_explicit_allowlisted_and_then_offline(
     (snapshot / "not-allowlisted.txt").write_text("ignored", encoding="utf-8")
     hub = _FakeHub(snapshot)
     monkeypatch.setattr("yakbox.speech.model_registry._hub", lambda: hub)
-    registry = _registry(root, "config.json", data)
+    registry = make_model_registry(root, "config.json", data)
 
     installed = registry.install("whisper")
 
     assert installed.verified is True
     assert hub.calls == [("example/converted", REVISION_A, ("config.json",))]
-    assert not (_model_path(root) / "not-allowlisted.txt").exists()
+    assert not (model_path(root) / "not-allowlisted.txt").exists()
 
     monkeypatch.setattr(
         "yakbox.speech.model_registry._hub",
         lambda: (_ for _ in ()).throw(AssertionError("network access")),
     )
-    assert registry.require_path("whisper") == _model_path(root)
+    assert registry.require_path("whisper") == model_path(root)
 
 
 def test_install_refuses_unverified_conversion_before_network(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     data = b'{"model_type":"test"}\n'
-    record = replace(_record("config.json", data), conversion_verified=False)
+    record = replace(make_model_record("config.json", data), conversion_verified=False)
     registry = ModelRegistry(
         tmp_path / "models",
-        data=ModelRegistryData(1, "en", "2026-08-13", (_package(),), (record,)),
+        data=ModelRegistryData(1, "en", "2026-08-13", (make_package(),), (record,)),
     )
     monkeypatch.setattr(
         "yakbox.speech.model_registry._hub",

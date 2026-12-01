@@ -6,7 +6,7 @@ from pathlib import Path
 
 import httpx
 import pytest
-from tests.unit.test_speech_corpus_sources import _registry, _voice
+from tests.support.corpus import write_voice, write_voice_registry
 
 import yakbox.speech.analysis_corpus_archives as archives
 from yakbox.errors import ArtifactError, ValidationError
@@ -69,10 +69,12 @@ def test_archive_download_cli_writes_an_inventory_and_closes_owned_client(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     audio = tmp_path / "voice.wav"
-    _voice(audio)
+    write_voice(audio)
     payload = b"registered-archive-content"
     registry = tmp_path / "voices.toml"
-    _registry(registry, audio, source_digest=hashlib.sha256(payload).hexdigest())
+    write_voice_registry(
+        registry, audio, source_digest=hashlib.sha256(payload).hexdigest()
+    )
     client = httpx.Client(
         transport=httpx.MockTransport(
             lambda request: httpx.Response(200, content=payload, request=request)

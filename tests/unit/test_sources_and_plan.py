@@ -11,6 +11,8 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from yakbox.audiobook import planner
+from yakbox.audiobook.backend import BackendSession
+from yakbox.audiobook.build import execute_prepared, prepare_build
 from yakbox.audiobook.manifest import load_manifest
 from yakbox.audiobook.planner import plan_audiobook, shard_plan
 from yakbox.audiobook.repairs import ApprovedRepair
@@ -26,7 +28,7 @@ from yakbox.audiobook.sources import (
     normalize_sources,
     plan_text_chunks,
 )
-from yakbox.errors import ValidationError
+from yakbox.errors import BuildError, ValidationError
 
 
 def _write_routed_workspace(
@@ -1206,3 +1208,107 @@ def test_one_repair_index_serves_all_chapters_in_a_plan(
     assert calls == [(manifest.root, "default")]
     assert updated.nodes[0].chunk_repair_fingerprints == (decision.fingerprint, None)
     assert updated.nodes[-1].fingerprint == original.nodes[-1].fingerprint
+
+
+def test_only_chapters_using_replaced_voice_reference_change(tmp_path: Path) -> None:
+    path = _write_routed_workspace(
+        tmp_path,
+        "# One\n\n<!-- yakbox:speech:speaker name=wren -->\n\nA routed line.\n"
+        "\n# Two\n\nAn ordinary narrator line.\n",
+    )
+    manifest = load_manifest(path)
+    document = normalize_sources(manifest.sources)
+    before = plan_audiobook(manifest, document)
+    (tmp_path / "wren.wav").write_bytes(b"replacement reference audio")
+    after = plan_audiobook(manifest, document)
+    changed = [
+        a.id
+        for a, b in zip(before.nodes, after.nodes, strict=True)
+        if a.fingerprint != b.fingerprint
+    ]
+    assert changed == [n.id for n in before.nodes if n.chapter_id == "0001-one"]
+    assert any(n.chapter_id == "0002-two" for n in after.nodes)
+
+
+def test_verified_plan_is_independent_of_workspace_and_cache_location(
+    tmp_path: Path,
+) -> None:
+    plans = []
+    for name in ("original", "relocated"):
+        workspace = tmp_path / name
+        workspace.mkdir()
+        config = _write_routed_workspace(workspace, "# One\n\nA sentence.")
+        with config.open("a") as manifest_file:
+            manifest_file.write(
+                f'\n[whisper_qa]\nchapter_verification=true\ncache_directory="cache-{name}"\n'
+            )
+        manifest = load_manifest(config)
+        plans.append(plan_audiobook(manifest, normalize_sources(manifest.sources)))
+    original, relocated = plans
+    assert any(node.stage == "verify_manuscript" for node in original.nodes)
+    assert [(node.id, node.fingerprint) for node in original.nodes] == [
+        (node.id, node.fingerprint) for node in relocated.nodes
+    ]
+    assert original.fingerprint == relocated.fingerprint
+
+
+def test_pause_identity_survives_project_relocation(tmp_path: Path) -> None:
+    nodes = []
+    for name in ("original", "relocated"):
+        root = tmp_path / name
+        root.mkdir()
+        path = _write_routed_workspace(
+            root,
+            "# One\n\nAn opening.\n\n"
+            "<!-- yakbox:speech:pause ms=250 -->\n\nAn ending.\n",
+        )
+        manifest = load_manifest(path)
+        nodes.append(
+            plan_audiobook(manifest, normalize_sources(manifest.sources)).nodes[0]
+        )
+    original, relocated = nodes
+    assert original.chunk_ids == relocated.chunk_ids
+    assert original.fingerprint == relocated.fingerprint
+    assert any(isinstance(p, planner.PauseChunk) for p in original.iter_parts())
+    legacy = replace(
+        original,
+        chunks=("__YAKBOX_PAUSE_MS=250__",),
+        chunk_boundaries=("end",),
+        chunk_sources=(),
+        chunk_ids=(),
+    )
+    (part,) = legacy.iter_parts()
+    assert isinstance(part, planner.SpeechChunk)
+    assert part.text == "__YAKBOX_PAUSE_MS=250__"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("executor", "runtime", "expected"),
+    [
+        ("in-process", True, "LocalChatterboxService"),
+        ("local-process", False, "IsolatedLocalSpeechService"),
+        ("local-process", True, "PersistentLocalSpeechService"),
+    ],
+)
+async def test_profile_opens_configured_local_executor(
+    tmp_path: Path, executor: str, runtime: bool, expected: str
+) -> None:
+    manifest = load_manifest(_write_routed_workspace(tmp_path, "# Test\n\nA line.\n"))
+    manifest = replace(manifest, runtime=replace(manifest.runtime, enabled=runtime))
+    config = BackendSession.for_profile(
+        replace(manifest.profile("wren"), executor=executor)
+    )
+    async with config.open(manifest, tmp_path / "worker.log") as service:
+        assert type(service).__name__ == expected
+
+
+@pytest.mark.asyncio
+async def test_build_refuses_changed_reference_after_planning(tmp_path: Path) -> None:
+    path = _write_routed_workspace(tmp_path, "# One\n\nA plain narrator line.\n")
+    manifest = load_manifest(path)
+    prepared = prepare_build(manifest, through_stage="synthesize")
+    (tmp_path / "narrator.wav").write_bytes(b"changed after planning")
+    with pytest.raises(BuildError, match="inputs changed"):
+        await execute_prepared(prepared, dry_run=False, resume=False, progress=None)
+    assert not prepared.nodes[0].output.exists()

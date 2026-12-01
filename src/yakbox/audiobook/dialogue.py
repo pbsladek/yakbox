@@ -15,6 +15,7 @@ from yakbox.audiobook.sources import (
     AttributionContext,
     NormalizedDocument,
     SpeechSegment,
+    normalize_manifest,
     normalize_sources,
     transform_dialogue_attributions,
 )
@@ -107,17 +108,7 @@ def render_dialogue_routes(
 
 def dialogue_transformation_report(manifest: AudiobookManifest) -> dict[str, object]:
     """Return an explicit-text local preview of routed dialogue transformations."""
-    document = normalize_sources(
-        manifest.sources,
-        pronunciations=manifest.pronunciations,
-        max_pause_ms=manifest.max_pause_ms,
-        strip_attribution_tags=manifest.dialogue.strip_attribution_tags,
-        dialogue_routes=manifest.dialogue.routes,
-        expressive_tag_handling=manifest.dialogue.expressive_tag_handling,
-        retain_first_attribution_per_scene=(
-            manifest.dialogue.retain_first_attribution_per_scene
-        ),
-    )
+    document = normalize_manifest(manifest)
     original = normalize_sources(
         manifest.sources,
         pronunciations=manifest.pronunciations,

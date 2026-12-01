@@ -1,33 +1,14 @@
 """Public audiobook planning, build, and artifact APIs."""
 
+from importlib import import_module
+from typing import TYPE_CHECKING
+
 from yakbox.audiobook.artifacts import (
     ArtifactKind,
     ArtifactRecord,
     InventoryReport,
     inventory_artifacts,
     repair_artifact_metadata,
-)
-from yakbox.audiobook.build import (
-    BuildChangeSummary,
-    BuildPreflight,
-    BuildProgress,
-    BuildProgressCallback,
-    BuildProgressEvent,
-    BuildRequest,
-    BuildResult,
-    BuildStatus,
-    ReleaseCheck,
-    ReleaseDiff,
-    assemble_release,
-    audition_audiobook,
-    build_audiobook,
-    check_release,
-    diff_releases,
-    explain_synthesis_chunk,
-    preflight_audiobook_build,
-    preview_audiobook,
-    run_audiobook_build,
-    select_build_chapters,
 )
 from yakbox.audiobook.cache import (
     CacheCleanupPlan,
@@ -69,25 +50,6 @@ from yakbox.audiobook.planner import (
     PlanNode,
     plan_audiobook,
 )
-from yakbox.audiobook.repair import (
-    RepairApproval,
-    RepairBatch,
-    RepairBatchEntry,
-    RepairBatchGeneration,
-    RepairChunk,
-    RepairMode,
-    RepairPlan,
-    RepairSession,
-    RepairTake,
-    approve_repair_session,
-    begin_repair_batch,
-    finalize_repair_batch,
-    generate_repair_batch,
-    generate_repair_session,
-    load_repair_batch,
-    plan_repair,
-    stage_repair_batch_entry,
-)
 from yakbox.audiobook.shards import (
     ShardManifest,
     export_shard_manifests,
@@ -104,6 +66,102 @@ from yakbox.audiobook.sources import (
     audit_pronunciations,
     normalize_sources,
 )
+
+if TYPE_CHECKING:
+    from yakbox.audiobook.build import (
+        BuildChangeSummary,
+        BuildPreflight,
+        BuildProgress,
+        BuildProgressCallback,
+        BuildProgressEvent,
+        BuildRequest,
+        BuildResult,
+        BuildStatus,
+        ReleaseCheck,
+        ReleaseDiff,
+        assemble_release,
+        audition_audiobook,
+        build_audiobook,
+        check_release,
+        diff_releases,
+        explain_synthesis_chunk,
+        preflight_audiobook_build,
+        preview_audiobook,
+        run_audiobook_build,
+        select_build_chapters,
+    )
+    from yakbox.audiobook.repair import (
+        RepairApproval,
+        RepairBatch,
+        RepairBatchEntry,
+        RepairBatchGeneration,
+        RepairChunk,
+        RepairMode,
+        RepairPlan,
+        RepairSession,
+        RepairTake,
+        approve_repair_session,
+        begin_repair_batch,
+        finalize_repair_batch,
+        generate_repair_batch,
+        generate_repair_session,
+        load_repair_batch,
+        plan_repair,
+        stage_repair_batch_entry,
+    )
+
+_LAZY_EXPORTS = {
+    "BuildChangeSummary": "yakbox.audiobook.build",
+    "BuildPreflight": "yakbox.audiobook.build",
+    "BuildProgress": "yakbox.audiobook.build",
+    "BuildProgressCallback": "yakbox.audiobook.build",
+    "BuildProgressEvent": "yakbox.audiobook.build",
+    "BuildRequest": "yakbox.audiobook.build",
+    "BuildResult": "yakbox.audiobook.build",
+    "BuildStatus": "yakbox.audiobook.build",
+    "ReleaseCheck": "yakbox.audiobook.build",
+    "ReleaseDiff": "yakbox.audiobook.build",
+    "assemble_release": "yakbox.audiobook.build",
+    "audition_audiobook": "yakbox.audiobook.build",
+    "build_audiobook": "yakbox.audiobook.build",
+    "check_release": "yakbox.audiobook.build",
+    "diff_releases": "yakbox.audiobook.build",
+    "explain_synthesis_chunk": "yakbox.audiobook.build",
+    "preflight_audiobook_build": "yakbox.audiobook.build",
+    "preview_audiobook": "yakbox.audiobook.build",
+    "run_audiobook_build": "yakbox.audiobook.build",
+    "select_build_chapters": "yakbox.audiobook.build",
+    "RepairApproval": "yakbox.audiobook.repair",
+    "RepairBatch": "yakbox.audiobook.repair",
+    "RepairBatchEntry": "yakbox.audiobook.repair",
+    "RepairBatchGeneration": "yakbox.audiobook.repair",
+    "RepairChunk": "yakbox.audiobook.repair",
+    "RepairMode": "yakbox.audiobook.repair",
+    "RepairPlan": "yakbox.audiobook.repair",
+    "RepairSession": "yakbox.audiobook.repair",
+    "RepairTake": "yakbox.audiobook.repair",
+    "approve_repair_session": "yakbox.audiobook.repair",
+    "begin_repair_batch": "yakbox.audiobook.repair",
+    "finalize_repair_batch": "yakbox.audiobook.repair",
+    "generate_repair_batch": "yakbox.audiobook.repair",
+    "generate_repair_session": "yakbox.audiobook.repair",
+    "load_repair_batch": "yakbox.audiobook.repair",
+    "plan_repair": "yakbox.audiobook.repair",
+    "stage_repair_batch_entry": "yakbox.audiobook.repair",
+}
+
+
+def __getattr__(name: str) -> object:
+    if name not in _LAZY_EXPORTS:
+        raise AttributeError(name)
+    value = getattr(import_module(_LAZY_EXPORTS[name]), name)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))
+
 
 __all__ = [
     "ArtifactKind",

@@ -1,28 +1,22 @@
-# yakbox documentation
+# Yakbox documentation
 
-Yakbox is an audiobook build system first. Direct text-to-speech, voice
-conversion, and local batch synthesis use the same typed speech services as
-audiobook builds. Whisper supplies local transcription, alignment, and speech QA.
+## Build an audiobook
 
-- [Architecture and phased build-system plan](AUDIOBOOK_BUILD_SYSTEM_PLAN.md)
-- [Code quality standard](code-quality.md)
-- [Licensing and third-party material](licensing.md)
-- [Installing and releasing yakbox](installing-and-releasing.md)
-- [Live backend canaries](live-canaries.md)
-- [Local narration QA](local-narration-qa.md)
-- [Short-utterance synthesis design and testing plan](short-utterance-synthesis.md)
-- [Whisper inspection and short-audio QA](whisper-and-short-audio.md)
-- [Speech-analysis migration preview](speech-analysis-migration.md)
-- [Speech-analysis qualification record](speech-analysis-qualification.md)
-- [Localized regeneration and repair](localized-repair.md)
-- [Getting started](getting-started.md)
-- [Manifests, sources, and pronunciations](manifests-and-sources.md)
-- [Backends and direct speech](backends-and-speech.md)
-- [Keeping Chatterbox usable: archives, variants, and forks](chatterbox-maintenance.md)
-- [Artifacts, cleanup, and releases](artifacts-and-releases.md)
-- [Doctor, configuration, security, and troubleshooting](operations.md)
+- [Install Yakbox and build your first book](getting-started.md)
+- [Configure manuscripts, character voices, and pronunciations](manifests-and-sources.md)
+- [Choose a speech backend, archive a model, or audition a voice](backends-and-speech.md)
+- [Inspect speech and verify short utterances with Whisper](whisper-and-short-audio.md)
+- [Regenerate part of a chapter](localized-repair.md)
+- [Inspect artifacts, clean a workspace, and release a book](artifacts-and-releases.md)
+- [Monitor a build and troubleshoot failures](operations.md)
+- [Migrate an existing project](migration.md)
+- [Run the example projects](../examples/README.md)
+
+## Develop and release Yakbox
+
 - [Python API](python-api.md)
-- [Migration guide](migration.md)
-
-The localhost Material Design studio and Helm deployment are parked as later
-phases. They are not part of the Phase 1–7 CLI and are not scaffolded.
+- [Architecture, tests, and code quality](code-quality.md)
+- [Local narration tests and listening review](local-narration-qa.md)
+- [Qualify changes to the experimental speech-analysis models](speech-analysis-qualification.md)
+- [Licensing and third-party material](licensing.md)
+- [Install a distribution or publish a package release](installing-and-releasing.md)

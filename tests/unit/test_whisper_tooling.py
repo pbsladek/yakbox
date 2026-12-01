@@ -12,6 +12,7 @@ from typing import cast
 
 import pytest
 from tests.schema_helpers import validate_contract
+from tests.support.alignment import make_whisper_alignment
 
 from yakbox._files import sha256_file
 from yakbox.audio.crop import SpeechRegion
@@ -50,35 +51,6 @@ from yakbox.whisper_qa import (
     inspect_joins,
     verify_manuscript,
 )
-
-
-def _alignment(
-    *words: str,
-    confidence: float = 0.9,
-    fingerprint: str = "f" * 64,
-) -> AlignmentResult:
-    tokens = tuple(
-        AlignmentToken(word, 0.2 + index * 0.3, 0.45 + index * 0.3, confidence)
-        for index, word in enumerate(words)
-    )
-    return AlignmentResult(
-        tokens=tokens,
-        speech_regions=(SpeechRegion(0.2, max(0.45, len(words) * 0.3 + 0.2)),),
-        backend="fake-whisper",
-        model="fake",
-        fingerprint=fingerprint,
-        segments=(
-            AlignmentSegment(
-                0.2,
-                max(0.5, len(words) * 0.3 + 0.2),
-                -0.2,
-                1.0,
-                0.01,
-                0.0,
-            ),
-        ),
-        transcript=" ".join(words),
-    )
 
 
 def _write_join_wav(
@@ -182,7 +154,7 @@ def test_frozen_whisper_calibration_has_no_false_accepts_or_rejects() -> None:
 
 
 def test_confidence_is_calibrated_by_clip_type() -> None:
-    result = _alignment("no", confidence=0.55)
+    result = make_whisper_alignment("no", confidence=0.55)
 
     one_word = evaluate_alignment(
         result,
@@ -208,7 +180,7 @@ async def test_chapter_verification_reports_timecoded_manuscript_edits(
     manuscript = tmp_path / "chapter.md"
     _write_join_wav(audio)
     manuscript.write_text("Expected manuscript", encoding="utf-8")
-    aligner = _FakeQaAligner(_alignment("the", "wrong", "word"))
+    aligner = _FakeQaAligner(make_whisper_alignment("the", "wrong", "word"))
 
     report = await verify_manuscript(
         audio,
@@ -237,7 +209,9 @@ async def test_manuscript_verification_canonicalizes_aliases_and_hyphens(
     manuscript = tmp_path / "chapter.md"
     _write_join_wav(audio)
     manuscript.write_text("Liora called the hotline.", encoding="utf-8")
-    aligner = _FakeQaAligner(_alignment("leora", "called", "the", "hot", "line"))
+    aligner = _FakeQaAligner(
+        make_whisper_alignment("leora", "called", "the", "hot", "line")
+    )
 
     report = await verify_manuscript(
         audio,
@@ -275,7 +249,7 @@ async def test_manuscript_aliases_are_directional_when_alias_is_canonical(
         revision=None,
         aligner=cast(
             MlxWhisperAligner,
-            _FakeQaAligner(_alignment("ha", "ha")),
+            _FakeQaAligner(make_whisper_alignment("ha", "ha")),
         ),
         token_aliases={"ha": ("ah",), "u": ("ha",)},
     )
@@ -310,7 +284,9 @@ async def test_manuscript_verification_accepts_compound_tokenization_variants(
         language="en",
         model="fake",
         revision=None,
-        aligner=cast(MlxWhisperAligner, _FakeQaAligner(_alignment(*recognized))),
+        aligner=cast(
+            MlxWhisperAligner, _FakeQaAligner(make_whisper_alignment(*recognized))
+        ),
     )
 
     assert report.accepted
@@ -337,7 +313,7 @@ async def test_manuscript_verification_accepts_joined_alias_compounds(
         revision=None,
         aligner=cast(
             MlxWhisperAligner,
-            _FakeQaAligner(_alignment("mihah", "okeh")),
+            _FakeQaAligner(make_whisper_alignment("mihah", "okeh")),
         ),
         token_aliases={
             "me": ("mih",),
@@ -376,7 +352,9 @@ async def test_manuscript_verification_accepts_digit_sequence_variants(
         language="en",
         model="fake",
         revision=None,
-        aligner=cast(MlxWhisperAligner, _FakeQaAligner(_alignment(*recognized))),
+        aligner=cast(
+            MlxWhisperAligner, _FakeQaAligner(make_whisper_alignment(*recognized))
+        ),
     )
 
     assert report.accepted
@@ -403,7 +381,9 @@ async def test_digit_normalization_allows_adjacent_compound_coalescing(
         revision=None,
         aligner=cast(
             MlxWhisperAligner,
-            _FakeQaAligner(_alignment("outside", "609", "lio", "ra", "waited")),
+            _FakeQaAligner(
+                make_whisper_alignment("outside", "609", "lio", "ra", "waited")
+            ),
         ),
     )
 
@@ -432,7 +412,7 @@ async def test_manuscript_alias_accepts_split_recognized_name_without_global_ali
         token_aliases={"liora": ("thera",)},
         aligner=cast(
             MlxWhisperAligner,
-            _FakeQaAligner(_alignment("the", "ra", "waited")),
+            _FakeQaAligner(make_whisper_alignment("the", "ra", "waited")),
         ),
     )
 
@@ -449,7 +429,7 @@ async def test_manuscript_verification_keeps_decoder_issues_diagnostic(
     _write_join_wav(audio)
     manuscript.write_text("Exact transcript.", encoding="utf-8")
     result = replace(
-        _alignment("exact", "transcript"),
+        make_whisper_alignment("exact", "transcript"),
         issues=("segment_1_word_1_lexical_invalid",),
     )
 
@@ -486,7 +466,7 @@ async def test_manuscript_verification_ignores_short_decoder_insertions(
     audio = tmp_path / "chapter.wav"
     manuscript = tmp_path / "chapter.md"
     _write_join_wav(audio)
-    result = _alignment(*recognized)
+    result = make_whisper_alignment(*recognized)
     tokens = list(result.tokens)
     inserted = tokens[insert_index]
     tokens[insert_index] = replace(
@@ -531,7 +511,7 @@ async def test_manuscript_verification_rejects_credible_extra_speech(
         revision=None,
         aligner=cast(
             MlxWhisperAligner,
-            _FakeQaAligner(_alignment("at", "the", "broken", "mirror")),
+            _FakeQaAligner(make_whisper_alignment("at", "the", "broken", "mirror")),
         ),
     )
 
@@ -549,7 +529,7 @@ async def test_manuscript_verification_rechecks_long_form_mismatch_locally(
     expected = "Window. The window looked."
     manuscript.write_text(expected, encoding="utf-8")
     local = replace(
-        _alignment("window", "the", "window", "looked"),
+        make_whisper_alignment("window", "the", "window", "looked"),
         decode_passes=(
             DecodePassEvidence(
                 "authority",
@@ -570,7 +550,7 @@ async def test_manuscript_verification_rechecks_long_form_mismatch_locally(
         ),
     )
     aligner = _FakeQaAligner(
-        _alignment("window", "window", "the", "window", "looked"),
+        make_whisper_alignment("window", "window", "the", "window", "looked"),
         window_result=local,
     )
 
@@ -602,7 +582,7 @@ async def test_manuscript_verification_retries_mismatch_with_narrow_context(
     manuscript.write_text(expected, encoding="utf-8")
     broad_tokens = ("alpha", "beta", "gamma", "delta", "epsilon", "zeta")
     broad = replace(
-        _alignment(*broad_tokens),
+        make_whisper_alignment(*broad_tokens),
         decode_passes=(
             DecodePassEvidence("authority", "", broad_tokens, (), 0.9, False),
             DecodePassEvidence("sampled_consensus", "", broad_tokens, (), 0.9, False),
@@ -610,7 +590,7 @@ async def test_manuscript_verification_retries_mismatch_with_narrow_context(
     )
     narrow_tokens = ("beta", "gamma", "target", "delta", "epsilon")
     narrow = replace(
-        _alignment(*narrow_tokens),
+        make_whisper_alignment(*narrow_tokens),
         decode_passes=(
             DecodePassEvidence("authority", "", narrow_tokens, (), 0.9, True),
             DecodePassEvidence("sampled_consensus", "", narrow_tokens, (), 0.9, True),
@@ -652,7 +632,7 @@ async def test_manuscript_verification_retries_boundary_mismatch_with_wide_conte
     manuscript.write_text(expected, encoding="utf-8")
     recognized_tokens = (*expected_tokens[:20], "wrong", *expected_tokens[21:])
     mismatch = replace(
-        _alignment(*recognized_tokens),
+        make_whisper_alignment(*recognized_tokens),
         decode_passes=(
             DecodePassEvidence("authority", "", recognized_tokens, (), 0.9, False),
             DecodePassEvidence(
@@ -661,7 +641,7 @@ async def test_manuscript_verification_retries_boundary_mismatch_with_wide_conte
         ),
     )
     wide = replace(
-        _alignment(*expected_tokens[4:37]),
+        make_whisper_alignment(*expected_tokens[4:37]),
         decode_passes=(
             DecodePassEvidence("authority", "", expected_tokens[4:37], (), 0.9, True),
             DecodePassEvidence(
@@ -704,7 +684,7 @@ async def test_manuscript_verification_retries_with_very_wide_context(
     manuscript.write_text(expected, encoding="utf-8")
     recognized_tokens = (*expected_tokens[:35], "wrong", *expected_tokens[36:])
     mismatch = replace(
-        _alignment(*recognized_tokens),
+        make_whisper_alignment(*recognized_tokens),
         decode_passes=(
             DecodePassEvidence("authority", "", recognized_tokens, (), 0.9, False),
             DecodePassEvidence(
@@ -713,7 +693,7 @@ async def test_manuscript_verification_retries_with_very_wide_context(
         ),
     )
     exact = replace(
-        _alignment(*expected_tokens[3:68]),
+        make_whisper_alignment(*expected_tokens[3:68]),
         decode_passes=(
             DecodePassEvidence("authority", "", expected_tokens[3:68], (), 0.9, True),
             DecodePassEvidence(
@@ -751,7 +731,7 @@ async def test_manuscript_verification_requires_two_clean_local_decodes(
     expected = "At the mirror."
     manuscript.write_text(expected, encoding="utf-8")
     local = replace(
-        _alignment("at", "the", "mirror"),
+        make_whisper_alignment("at", "the", "mirror"),
         decode_passes=(
             DecodePassEvidence(
                 "authority",
@@ -774,7 +754,7 @@ async def test_manuscript_verification_requires_two_clean_local_decodes(
         aligner=cast(
             MlxWhisperAligner,
             _FakeQaAligner(
-                _alignment("at", "the", "broken", "mirror"),
+                make_whisper_alignment("at", "the", "broken", "mirror"),
                 window_result=local,
             ),
         ),
@@ -790,7 +770,7 @@ async def test_join_inspection_uses_targeted_window_and_detects_click(
 ) -> None:
     audio = tmp_path / "joined.wav"
     _write_join_wav(audio, click=True)
-    aligner = _FakeQaAligner(_alignment("wren", "asked", confidence=0.9))
+    aligner = _FakeQaAligner(make_whisper_alignment("wren", "asked", confidence=0.9))
 
     report = await inspect_joins(
         audio,
@@ -815,7 +795,7 @@ async def test_join_inspection_coalesces_context_free_windows(
 ) -> None:
     audio = tmp_path / "joined.wav"
     _write_join_wav(audio)
-    aligner = _FakeQaAligner(_alignment("steady", confidence=0.9))
+    aligner = _FakeQaAligner(make_whisper_alignment("steady", confidence=0.9))
 
     report = await inspect_joins(
         audio,
@@ -845,7 +825,7 @@ async def test_join_asr_instability_is_diagnostic_without_a_pcm_click(
     audio = tmp_path / "joined.wav"
     _write_join_wav(audio)
     unstable = replace(
-        _alignment("steady", confidence=0.1),
+        make_whisper_alignment("steady", confidence=0.1),
         tokens=(AlignmentToken("steady", 0.8, 1.2, 0.1),),
     )
     aligner = _FakeQaAligner(unstable)
@@ -874,7 +854,7 @@ async def test_chapter_verification_reuses_content_addressed_cache(
     manuscript = tmp_path / "chapter.md"
     _write_join_wav(audio)
     manuscript.write_text("Steady words", encoding="utf-8")
-    aligner = _FakeQaAligner(_alignment("steady", "words"))
+    aligner = _FakeQaAligner(make_whisper_alignment("steady", "words"))
     cache = tmp_path / "cache"
 
     for _ in range(2):
@@ -1103,7 +1083,7 @@ async def test_whisper_inspection_uses_chapter_calibration_for_exact_text(
     audio = tmp_path / "chapter.wav"
     _write_join_wav(audio)
     result = replace(
-        _alignment("long", "word"),
+        make_whisper_alignment("long", "word"),
         tokens=(
             AlignmentToken("long", 0.1, 1.45, 0.19),
             AlignmentToken("word", 1.48, 1.80, 0.19),
@@ -1135,7 +1115,7 @@ async def test_whisper_token_diff_requires_an_explicit_expected_transcript(
 ) -> None:
     audio = tmp_path / "inspect.wav"
     _write_join_wav(audio)
-    result = _alignment("hello")
+    result = make_whisper_alignment("hello")
     monkeypatch.setattr(
         "yakbox.whisper_inspection.MlxWhisperAligner",
         lambda **_options: _FakeQaAligner(result),
@@ -1162,7 +1142,7 @@ async def test_whisper_edge_speech_excludes_silence_and_outside_window(
     audio = tmp_path / "edges.wav"
     _write_join_wav(audio)
     result = replace(
-        _alignment("word"),
+        make_whisper_alignment("word"),
         tokens=(AlignmentToken("word", 0.75, 1.25, 0.9),),
         speech_regions=(
             SpeechRegion(0.1, 0.3),
@@ -1256,13 +1236,13 @@ async def test_prompt_sensitivity_cannot_rescue_authoritative_mismatch(
 
 
 def test_repetition_loop_is_a_hard_quality_gate() -> None:
-    result = _alignment("again", "again", "again")
+    result = make_whisper_alignment("again", "again", "again")
 
     assert "probable_repetition_loop" in alignment_quality_reason_codes(result)
 
 
 def test_high_temperature_fallback_is_a_hard_quality_gate() -> None:
-    base = _alignment("uncertain")
+    base = make_whisper_alignment("uncertain")
     result = replace(
         base,
         segments=(AlignmentSegment(0.2, 0.5, -0.2, 1.0, 0.01, 0.4),),

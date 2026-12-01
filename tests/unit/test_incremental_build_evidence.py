@@ -1,16 +1,25 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from tests.integration.test_repair_splice_pipeline import _WindowAligner
+from tests.support.short_speech import WindowAligner
 
 import yakbox.audiobook.build as builds
 from yakbox._files import sha256_file
+from yakbox.audiobook import cache as cache_module
 from yakbox.audiobook import load_manifest, normalize_sources, plan_audiobook
+from yakbox.audiobook import synthesis as synthesis_module
+from yakbox.audiobook.artifacts import (
+    ArtifactKind,
+    ArtifactRecord,
+    write_artifact_record,
+)
+from yakbox.audiobook.build_artifacts import PlanArtifacts
 from yakbox.audiobook.manifest import AudiobookManifest
 from yakbox.audiobook.planner import BuildStage, PlanNode
 from yakbox.errors import BuildError
@@ -52,24 +61,24 @@ async def test_changed_region_verification_checks_speech_and_keeps_private_evide
         alignment_cache_misses=0,
     )
     verify = AsyncMock(return_value=verification)
-    monkeypatch.setattr(builds, "verify_manuscript", verify)
+    monkeypatch.setattr(synthesis_module, "verify_manuscript", verify)
     target = manifest.target("default")
     if accepted:
-        await builds._verify_changed_synthesis_chunks(
+        await synthesis_module._verify_changed_synthesis_chunks(
             node,
             join_parts=tuple(parts),
             changed_indices=frozenset(range(len(parts))),
-            aligner=_WindowAligner(),
+            aligner=WindowAligner(),
             manifest=manifest,
             target=target,
         )
     else:
         with pytest.raises(BuildError, match="Changed-region verification rejected"):
-            await builds._verify_changed_synthesis_chunks(
+            await synthesis_module._verify_changed_synthesis_chunks(
                 node,
                 join_parts=tuple(parts),
                 changed_indices=frozenset(range(len(parts))),
-                aligner=_WindowAligner(),
+                aligner=WindowAligner(),
                 manifest=manifest,
                 target=target,
             )
@@ -113,10 +122,10 @@ def test_synthesis_cache_differences_identify_text_changes_or_policy_only_change
     tmp_path: Path, changed: bool
 ) -> None:
     request = SpeechSynthesisRequest(text="Hello", voice="narrator")
-    values = builds._cache_request_metadata(request)
+    values = cache_module._cache_request_metadata(request)
     if changed:
         values["text_sha256"] = "changed"
-    _, metadata = builds._chunk_cache_paths(tmp_path, "b" * 64)
+    _, metadata = cache_module.chunk_cache_paths(tmp_path, "b" * 64)
     metadata.parent.mkdir(parents=True)
     metadata.write_text(json.dumps({"request": values}))
     reasons = builds._prior_cache_difference(
@@ -134,7 +143,7 @@ def test_synthesis_cache_distinguishes_invalid_entries_and_missing_request_metad
     tmp_path: Path,
 ) -> None:
     request = SpeechSynthesisRequest(text="Hello", voice="narrator")
-    _, metadata = builds._chunk_cache_paths(tmp_path, "b" * 64)
+    _, metadata = cache_module.chunk_cache_paths(tmp_path, "b" * 64)
     metadata.parent.mkdir(parents=True)
     metadata.write_text("[]")
     reasons = builds._prior_cache_difference(
@@ -147,7 +156,7 @@ def test_synthesis_cache_distinguishes_invalid_entries_and_missing_request_metad
     reasons = builds._cache_miss_reasons(
         tmp_path, expected="b" * 64, request=request, previous=None, repair=None
     )
-    assert reasons == ("cache_entry_invalid",)
+    assert reasons == ("cache_entry_invalid", "cache_entry_incomplete")
 
 
 def test_failed_node_recovery_ignores_torn_tail_and_non_failure_records(
@@ -194,11 +203,17 @@ async def test_synthesis_cache_rejects_damaged_entries(
     fingerprint = "c" * 64
     if damage == "truncated-wave":
         source.write_bytes(source.read_bytes()[:-2])
-    builds._store_cached_chunk(tmp_path, fingerprint, source)
+    cache_module.store_cached_chunk(tmp_path, fingerprint, source)
     if damage == "utf8":
-        _, metadata = builds._chunk_cache_paths(tmp_path, fingerprint)
+        _, metadata = cache_module.chunk_cache_paths(tmp_path, fingerprint)
         metadata.write_bytes(b"\xff")
-    assert builds._cached_chunk(tmp_path, fingerprint) is None
+    assert cache_module.cached_chunk(tmp_path, fingerprint) is None
+    (entry,) = cache_module.inventory_synthesis_cache(tmp_path).entries
+    assert not entry.valid
+    audio, metadata = cache_module.chunk_cache_paths(tmp_path, fingerprint)
+    assert cache_module.cache_miss_reason(audio, metadata, fingerprint) == (
+        "cache_wav_invalid" if damage == "truncated-wave" else "cache_metadata_mismatch"
+    )
 
 
 def test_materializing_cache_keeps_previous_destination_on_failure(
@@ -213,31 +228,49 @@ def test_materializing_cache_keeps_previous_destination_on_failure(
         assert overwrite
         raise OSError("out of space")
 
-    monkeypatch.setattr(builds, "copy_audio", failed_copy)
+    monkeypatch.setattr(cache_module, "copy_audio", failed_copy)
     with pytest.raises(OSError, match="out of space"):
-        builds._materialize_cached_chunk(source, destination)
+        cache_module.materialize_cached_chunk(source, destination)
     assert destination.read_bytes() == b"existing"
 
 
 @pytest.mark.parametrize("payload", [b"[]", b"\xff"])
 def test_release_verification_rejects_unreadable_report_object(
-    tmp_path: Path, payload: bytes
+    book_workspace: Path, payload: bytes
 ) -> None:
-    report = tmp_path / "verification.json"
+    manifest = load_manifest(book_workspace / "yakbox.toml")
+    manifest = replace(
+        manifest, whisper_qa=replace(manifest.whisper_qa, chapter_verification=True)
+    )
+    plan = plan_audiobook(manifest, normalize_sources(manifest.sources))
+    root = manifest.target("default").output_root
+    node = next(
+        node for node in plan.nodes if node.stage is BuildStage.VERIFY_MANUSCRIPT
+    )
+    report = node.output
+    report.parent.mkdir(parents=True)
     report.write_bytes(payload)
-    report.with_suffix(".json.artifact.json").write_text("{}")
-    node = PlanNode(
-        id="one:verify_manuscript",
-        stage=BuildStage.VERIFY_MANUSCRIPT,
-        chapter_id="one",
-        fingerprint="a" * 64,
-        dependencies=(),
-        output=report,
+    write_artifact_record(
+        ArtifactRecord(
+            schema_version=1,
+            id=node.id,
+            kind=ArtifactKind.REPORT,
+            path=report,
+            sha256=sha256_file(report),
+            size=len(payload),
+            fingerprint=node.fingerprint,
+            target=plan.target,
+            run_id="run",
+            protected=False,
+            dependencies=node.dependencies,
+            media_type="application/json",
+            logical_voices=("narrator",),
+        ),
+        root=root,
     )
     issues = builds._release_verification_issues(
         node,
-        artifact_root=tmp_path,
-        target_name="default",
+        artifacts=PlanArtifacts(plan, root),
         expected_voices=("narrator",),
     )
     assert issues == (f"invalid manuscript verification artifact: {report}",)

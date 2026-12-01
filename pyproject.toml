@@ -142,6 +142,7 @@ addopts = [
     "not live and not performance",
 ]
 asyncio_mode = "strict"
+asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 markers = [
     "live: explicit opt-in tests that use a provider or real model",
@@ -235,6 +236,13 @@ forbidden_modules = [
 ]
 
 [[tool.importlinter.contracts]]
+id = "audiobook-planning-is-independent"
+name = "Manifest, planner and cache do not depend on build execution"
+type = "forbidden"
+source_modules = ["yakbox.audiobook.manifest", "yakbox.audiobook.planner", "yakbox.audiobook.cache"]
+forbidden_modules = ["yakbox.audiobook.build", "yakbox.audiobook.synthesis", "yakbox.audiobook.stages", "yakbox.audiobook.repair"]
+
+[[tool.importlinter.contracts]]
 id = "subpackage-imports-are-acyclic"
 name = "Subpackage imports are acyclic"
 type = "acyclic_siblings"
@@ -292,8 +300,15 @@ select = [
     "S",
     "SIM",
     "T20",
+    "TID251",
 ]
 extend-ignore = ["ASYNC240"]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"tests.unit".msg = "Put shared test helpers in tests.support."
+"tests.integration".msg = "Put shared test helpers in tests.support."
+"tests.live".msg = "Put shared test helpers in tests.support."
+"tests.performance".msg = "Put shared test helpers in tests.support."
 
 [tool.ruff.lint.mccabe]
 max-complexity = 10

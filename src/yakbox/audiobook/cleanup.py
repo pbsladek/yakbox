@@ -15,7 +15,7 @@ from yakbox.audiobook.artifacts import (
     inventory_artifacts,
     verify_artifact,
 )
-from yakbox.audiobook.journal import target_lock
+from yakbox.audiobook.journal import synthesis_cache_lock, target_lock
 from yakbox.contracts import runtime_metadata, schema_uri
 from yakbox.errors import ArtifactError
 
@@ -193,7 +193,12 @@ def _cleanup_eligible(
 
 def apply_cleanup(plan: CleanupPlan) -> Path:
     """Revalidate and move a cleanup plan into workspace quarantine."""
-    with target_lock(plan.workspace / ".yakbox", plan.target):
+    with (
+        target_lock(
+            plan.workspace / ".yakbox", plan.target, output_root=plan.artifact_root
+        ),
+        synthesis_cache_lock(plan.workspace, shared=True, wait=True),
+    ):
         trash = plan.workspace / ".yakbox" / "trash" / plan.cleanup_id
         if trash.exists():
             raise ArtifactError(f"Cleanup already exists: {plan.cleanup_id}")
@@ -212,7 +217,6 @@ def apply_cleanup(plan: CleanupPlan) -> Path:
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 metadata_destination.parent.mkdir(parents=True, exist_ok=True)
                 candidate.path.replace(destination)
-                candidate.metadata_path.replace(metadata_destination)
                 moved.append(
                     {
                         "id": candidate.id,
@@ -227,6 +231,7 @@ def apply_cleanup(plan: CleanupPlan) -> Path:
                         "size": candidate.size,
                     }
                 )
+                candidate.metadata_path.replace(metadata_destination)
             atomic_write_json(
                 trash / "cleanup.json",
                 {
@@ -260,64 +265,81 @@ def restore_trash(
         raw = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as error:
         raise ArtifactError(f"Cannot read cleanup {cleanup_id}: {error}") from error
-    target, prepared = _prepare_restore(
-        trash,
-        cleanup_id,
-        raw,
-        relative_path=relative_path,
-    )
-    restored: list[RestoreItem] = []
-    try:
-        with target_lock(workspace.resolve() / ".yakbox", target):
+    artifact_root, target = _restore_lock_inputs(workspace, cleanup_id, raw)
+    with (
+        target_lock(workspace.resolve() / ".yakbox", target, output_root=artifact_root),
+        synthesis_cache_lock(workspace, shared=True, wait=True),
+    ):
+        prepared = _prepare_restore(
+            trash, artifact_root, raw["items"], relative_path=relative_path
+        )
+        restored: list[RestoreItem] = []
+        try:
             for source, destination, metadata_source, metadata_destination in prepared:
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 metadata_destination.parent.mkdir(parents=True, exist_ok=True)
                 source.replace(destination)
-                metadata_source.replace(metadata_destination)
                 restored.append(
                     (source, destination, metadata_source, metadata_destination)
                 )
-    except Exception:
-        for source, destination, metadata_source, metadata_destination in reversed(
-            restored
-        ):
-            if destination.exists():
-                source.parent.mkdir(parents=True, exist_ok=True)
-                destination.replace(source)
-            if metadata_destination.exists():
-                metadata_source.parent.mkdir(parents=True, exist_ok=True)
-                metadata_destination.replace(metadata_source)
-        raise
-    atomic_write_json(
-        trash / "restored.json",
-        {
-            **runtime_metadata("audiobook-cleanup-report"),
-            "cleanup_id": cleanup_id,
-            "restored_at": datetime.now(UTC).isoformat(),
-            "count": len(restored),
-        },
-    )
+                metadata_source.replace(metadata_destination)
+        except Exception:
+            for source, destination, metadata_source, metadata_destination in reversed(
+                restored
+            ):
+                if destination.exists():
+                    source.parent.mkdir(parents=True, exist_ok=True)
+                    destination.replace(source)
+                if metadata_destination.exists():
+                    metadata_source.parent.mkdir(parents=True, exist_ok=True)
+                    metadata_destination.replace(metadata_source)
+            raise
+        atomic_write_json(
+            trash / "restored.json",
+            {
+                **runtime_metadata("audiobook-cleanup-report"),
+                "cleanup_id": cleanup_id,
+                "restored_at": datetime.now(UTC).isoformat(),
+                "count": len(restored),
+            },
+        )
     return len(restored)
+
+
+def _restore_lock_inputs(
+    workspace: Path, cleanup_id: str, raw: object
+) -> tuple[Path, str]:
+    if (
+        not isinstance(raw, dict)
+        or raw.get("$schema") != schema_uri("audiobook-quarantine")
+        or type(raw.get("schema_version")) is not int
+        or raw["schema_version"] != 1
+        or raw.get("cleanup_id") != cleanup_id
+        or not isinstance(raw.get("items"), list)
+    ):
+        raise ArtifactError("Cleanup manifest identity or schema is invalid")
+    root = raw.get("artifact_root")
+    if not isinstance(root, str) or not Path(root).is_absolute():
+        raise ArtifactError("Cleanup manifest artifact root is invalid")
+    artifact_root = safe_child(workspace, Path(root))
+    target = raw.get("target", "default")
+    if (
+        artifact_root == workspace.resolve()
+        or not isinstance(target, str)
+        or Path(target).name != target
+        or target in {"", ".", ".."}
+    ):
+        raise ArtifactError("Cleanup manifest root or target is invalid")
+    return artifact_root, target
 
 
 def _prepare_restore(
     trash: Path,
-    cleanup_id: str,
-    raw: dict[str, object],
+    artifact_root: Path,
+    items: list[object],
     *,
     relative_path: Path | None,
-) -> tuple[str, list[RestoreItem]]:
-    if (
-        raw.get("$schema") != schema_uri("audiobook-quarantine")
-        or raw.get("schema_version") != 1
-        or raw.get("cleanup_id") != cleanup_id
-    ):
-        raise ArtifactError("Cleanup manifest identity or schema is invalid")
-    artifact_root = Path(str(raw.get("artifact_root", ""))).resolve()
-    target = str(raw.get("target", "default"))
-    items = raw.get("items", [])
-    if not isinstance(items, list):
-        raise ArtifactError("Cleanup manifest items are invalid")
+) -> list[RestoreItem]:
     selected = _restore_selection(artifact_root, relative_path)
     prepared: list[RestoreItem] = []
     matched = False
@@ -359,7 +381,7 @@ def _prepare_restore(
         prepared.append((source, destination, metadata_source, metadata_destination))
     if selected is not None and not matched:
         raise ArtifactError(f"Cleanup does not contain artifact path: {selected}")
-    return target, prepared
+    return prepared
 
 
 def _restore_selection(artifact_root: Path, relative_path: Path | None) -> Path | None:

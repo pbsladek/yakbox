@@ -5,43 +5,44 @@ import hashlib
 import itertools
 import json
 import math
-import os
 import re
 import shutil
-import wave
 from collections.abc import Awaitable, Callable, Mapping
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
 from typing import cast
 
-from yakbox._files import atomic_write_json, safe_child, sha256_file
+from yakbox._files import atomic_write_json, sha256_file
 from yakbox.audio import (
-    AudioInspection,
     AudioQualityPolicy,
     assemble_m4b,
-    encode_mp3,
     inspect_audio,
-    master_wav,
 )
-from yakbox.audio.crop import wav_duration_seconds
 from yakbox.audio.master import copy_audio
-from yakbox.audio.processes import run_media
 from yakbox.audiobook.artifacts import (
     ArtifactKind,
     ArtifactRecord,
-    load_artifact_record,
-    verify_artifact,
     write_artifact_record,
 )
-from yakbox.audiobook.assembly_manifest import (
-    assembly_manifest_path,
-    create_assembly_manifest,
-    write_assembly_manifest,
+from yakbox.audiobook.assembly_manifest import assembly_manifest_path
+from yakbox.audiobook.backend import BackendSession, BuildSpeechSession, chunk_request
+from yakbox.audiobook.backend import resolved_speech as _resolved_speech
+from yakbox.audiobook.build_artifacts import STAGE_KINDS, PlanArtifacts
+from yakbox.audiobook.cache import (
+    _cache_request_metadata,
+    cache_miss_reason,
 )
-from yakbox.audiobook.journal import RunJournal, new_run_id, target_lock
+from yakbox.audiobook.cache import cached_chunk as _cached_chunk
+from yakbox.audiobook.cache import chunk_cache_paths as _chunk_cache_paths
+from yakbox.audiobook.journal import (
+    RunJournal,
+    chapter_cache_lock,
+    new_run_id,
+    target_lock,
+)
 from yakbox.audiobook.manifest import (
     AudiobookManifest,
     BackendProfile,
@@ -54,21 +55,33 @@ from yakbox.audiobook.performance import write_performance_report
 from yakbox.audiobook.planner import (
     BuildPlan,
     BuildStage,
-    ChunkRoute,
+    PauseChunk,
     PlanNode,
-    ShortUtteranceMarker,
     plan_audiobook,
+    profile_from_route,
+    select_plan_chapters,
 )
-from yakbox.audiobook.repairs import find_approved_repair
+from yakbox.audiobook.planner import effective_chunk_ids as _node_chunk_ids
 from yakbox.audiobook.sources import (
-    AttributionContext,
-    AttributionContextPosition,
-    Chapter,
     NormalizedDocument,
-    SourceLocation,
     SpeechSegment,
     apply_pronunciations,
-    normalize_sources,
+    normalize_manifest,
+)
+from yakbox.audiobook.stages import (
+    encode_chapter,
+    inspect_chapter,
+    master_chapter,
+    quality_policy,
+    verify_chapter,
+)
+from yakbox.audiobook.synthesis import (
+    ChunkSynthesisError,
+    _node_repair_fingerprints,
+    _node_routes,
+    _node_short_utterances,
+    planned_chunk_fingerprint,
+    synthesize_chapter,
 )
 from yakbox.contracts import runtime_metadata, schema_uri
 from yakbox.errors import (
@@ -76,48 +89,25 @@ from yakbox.errors import (
     BackendUnavailableError,
     BuildError,
     ValidationError,
+    stable_error_code,
 )
 from yakbox.fingerprints import (
     backend_fingerprint,
-    backend_runtime_fingerprint,
     backend_versions,
     media_tool_fingerprint,
     media_tool_versions,
 )
-from yakbox.local_alignment import open_local_aligner
-from yakbox.local_phoneme_alignment import open_phoneme_aligner
 from yakbox.speech import (
     AudioFormat,
-    BatchTextToSpeechService,
-    ChatterboxSynthesisOptions,
     HostedUsageSnapshot,
     HostedWorkEstimate,
     SpeechSynthesisRequest,
     TextToSpeechService,
-    open_speech_backend,
 )
-from yakbox.speech.alignment import SpeechAligner, WindowSpeechAligner, lexical_tokens
+from yakbox.speech.alignment import lexical_tokens
 from yakbox.speech.chunking import CHATTERBOX_CHUNK_CHARACTERS, chunk_text
-from yakbox.speech.fingerprints import speech_request_fingerprint
-from yakbox.speech.phonemes import PhonemeAligner
-from yakbox.speech.short_synthesis import synthesize_short_utterance
-from yakbox.speech.short_utterances import (
-    CarrierRecipe,
-    ShortUtteranceFailure,
-    ShortUtteranceStrategy,
-    carrier_recipes,
-)
-from yakbox.speech.waves import (
-    WavJoinBoundary,
-    WavJoinPart,
-    concatenate_wavs,
-    wav_join_boundaries,
-    write_silence,
-)
-from yakbox.whisper_cache import CachedWhisperAligner
-from yakbox.whisper_qa import JoinSpecification, inspect_joins, verify_manuscript
+from yakbox.speech.short_utterances import ShortUtteranceStrategy
 
-_PAUSE = re.compile(r"__YAKBOX_PAUSE_MS=(\d+)__")
 _STORAGE_BYTES_PER_CHARACTER = 16_000
 _STORAGE_BYTES_PER_CHAPTER_FLOOR = 256 * 1024
 _EXECUTION_STAGES = (
@@ -397,46 +387,29 @@ def select_build_chapters(
     through_stage: BuildStage | str | None = None,
 ) -> tuple[str, ...]:
     """Resolve changed, failed, or missing chapter selectors without mutation."""
-    document = normalize_sources(
-        manifest.sources,
-        pronunciations=manifest.pronunciations,
-        max_pause_ms=manifest.max_pause_ms,
-        strip_attribution_tags=manifest.dialogue.strip_attribution_tags,
-        dialogue_routes=manifest.dialogue.routes,
-        expressive_tag_handling=manifest.dialogue.expressive_tag_handling,
-        retain_first_attribution_per_scene=(
-            manifest.dialogue.retain_first_attribution_per_scene
-        ),
-    )
-    plan = plan_audiobook(
+    prepared = prepare_build(
         manifest,
-        document,
         target_name=target_name,
         profile_override=profile_override,
         chapter_selector=chapter_selector,
+        from_stage=from_stage,
+        through_stage=through_stage,
     )
-    target = manifest.target(target_name)
-    _, nodes, _, _ = _select_stages(
-        plan,
-        from_stage=from_stage or target.from_stage,
-        through_stage=through_stage or target.through_stage,
+    return _selected_chapters(
+        prepared, selection=selection, since_release=since_release
     )
+
+
+def _selected_chapters(
+    prepared: PreparedBuild, *, selection: str, since_release: Path | None
+) -> tuple[str, ...]:
+    manifest, target_name = prepared.manifest, prepared.target.name
+    nodes, plan = prepared.nodes, prepared.plan
     node_ids: set[str]
-    selection_preflight: BuildPreflight | None = None
+    selection_preflight = prepared.preflight()
+    reusable = set(selection_preflight.reusable_node_ids)
     if selection == "missing":
-        selection_preflight = preflight_audiobook_build(
-            manifest,
-            target_name=target_name,
-            profile_override=profile_override,
-            chapter_selector=chapter_selector,
-            from_stage=from_stage,
-            through_stage=through_stage,
-        )
-        node_ids = {
-            node.id
-            for node in nodes
-            if node.id not in set(selection_preflight.reusable_node_ids)
-        }
+        node_ids = {node.id for node in nodes if node.id not in reusable}
     elif selection == "changed":
         if since_release is not None:
             release = _load_release_document(since_release)
@@ -452,16 +425,7 @@ def select_build_chapters(
     else:
         raise ValidationError(f"Unsupported build selection: {selection}")
     current_ids = {node.id for node in nodes}
-    if selection_preflight is None:
-        selection_preflight = preflight_audiobook_build(
-            manifest,
-            target_name=target_name,
-            profile_override=profile_override,
-            chapter_selector=chapter_selector,
-            from_stage=from_stage,
-            through_stage=through_stage,
-        )
-    pending_ids = current_ids - set(selection_preflight.reusable_node_ids)
+    pending_ids = current_ids - reusable
     node_ids &= pending_ids
     return tuple(
         dict.fromkeys(node.chapter_id for node in nodes if node.id in node_ids)
@@ -475,17 +439,7 @@ def explain_synthesis_chunk(
     target_name: str = "default",
 ) -> dict[str, object]:
     """Explain the exact reusable audio identity and any cache miss."""
-    document = normalize_sources(
-        manifest.sources,
-        pronunciations=manifest.pronunciations,
-        max_pause_ms=manifest.max_pause_ms,
-        strip_attribution_tags=manifest.dialogue.strip_attribution_tags,
-        dialogue_routes=manifest.dialogue.routes,
-        expressive_tag_handling=manifest.dialogue.expressive_tag_handling,
-        retain_first_attribution_per_scene=(
-            manifest.dialogue.retain_first_attribution_per_scene
-        ),
-    )
+    document = normalize_manifest(manifest)
     plan = plan_audiobook(manifest, document, target_name=target_name)
     match = next(
         (
@@ -504,17 +458,17 @@ def explain_synthesis_chunk(
     route = _node_routes(node, manifest.profile(plan.profile))[index]
     if route.profile is None:
         raise ValidationError("Explicit pause chunks do not use the synthesis cache")
-    profile = _profile_from_route(manifest, route, manifest.profile(plan.profile))
+    profile = profile_from_route(manifest, route, manifest.profile(plan.profile))
     repair = _node_repair_fingerprints(node)[index]
-    request = _planned_chunk_request(
+    request = chunk_request(
         manifest,
-        node,
+        node.chapter_id,
         index=index,
         chunk_id=chunk_id,
         chunk=chunk,
         profile=profile,
     )
-    expected = _planned_chunk_cache_fingerprint(
+    expected = planned_chunk_fingerprint(
         manifest,
         node,
         index=index,
@@ -580,23 +534,6 @@ def _execution_collections() -> tuple[list[ArtifactRecord], list[str], list[str]
     return [], [], []
 
 
-@dataclass(frozen=True, slots=True)
-class _PendingShortUtterance:
-    request: SpeechSynthesisRequest
-    destination: Path
-    fingerprint: str
-    chunk_index: int
-    recipes: tuple[CarrierRecipe, ...]
-    qa_directory: Path | None
-
-
-@dataclass(frozen=True, slots=True)
-class _PreparedSynthesisChunks:
-    pending: tuple[tuple[SpeechSynthesisRequest, Path, str], ...]
-    short_pending: tuple[_PendingShortUtterance, ...]
-    cache_fingerprints: tuple[str | None, ...]
-
-
 async def build_audiobook(
     manifest: AudiobookManifest,
     *,
@@ -610,15 +547,7 @@ async def build_audiobook(
     progress: BuildProgressCallback | None = None,
 ) -> BuildResult:
     """Execute a guarded, resumable audiobook build and return its durable result."""
-    (
-        document,
-        plan,
-        execution_nodes,
-        resolved_from,
-        resolved_through,
-        profile,
-        target,
-    ) = _prepare_execution(
+    prepared = prepare_build(
         manifest,
         target_name=target_name,
         profile_override=profile_override,
@@ -626,16 +555,48 @@ async def build_audiobook(
         from_stage=from_stage,
         through_stage=through_stage,
     )
-    preflight = _preflight_for_plan(
-        manifest,
-        plan,
-        profile,
-        target,
-        execution_nodes=execution_nodes,
-        from_stage=resolved_from,
-        through_stage=resolved_through,
+    return await execute_prepared(
+        prepared, dry_run=dry_run, resume=resume, progress=progress
     )
-    _validate_storage_preflight(preflight)
+
+
+async def execute_prepared(
+    prepared: PreparedBuild,
+    *,
+    dry_run: bool,
+    resume: bool,
+    progress: BuildProgressCallback | None,
+) -> BuildResult:
+    manifest = prepared.manifest
+    work = prepared.work()
+    _validate_storage_preflight(work.report)
+    lock = (
+        nullcontext()
+        if dry_run
+        else target_lock(
+            manifest.root / ".yakbox",
+            prepared.target.name,
+            output_root=prepared.target.output_root,
+        )
+    )
+    with lock:
+        return await _run_prepared(
+            prepared, work, dry_run=dry_run, resume=resume, progress=progress
+        )
+
+
+async def _run_prepared(
+    prepared: PreparedBuild,
+    work: _BuildWork,
+    *,
+    dry_run: bool,
+    resume: bool,
+    progress: BuildProgressCallback | None,
+) -> BuildResult:
+    manifest, plan, target = prepared.manifest, prepared.plan, prepared.target
+    target_name = target.name
+    execution_nodes = prepared.nodes
+    preflight = work.report
     _validate_stage_prerequisites(
         plan,
         execution_nodes,
@@ -670,119 +631,95 @@ async def build_audiobook(
     artifacts, reused, failed = _execution_collections()
     service_failure: Exception | None = None
     progress_tracker = _BuildProgressTracker(progress, len(execution_nodes))
-    with target_lock(manifest.root / ".yakbox", target_name):
-        run_directory.mkdir(parents=True, exist_ok=resumed_run is not None)
-        if resumed_run is None:
-            atomic_write_json(
-                run_directory / "plan.json",
-                {
-                    **plan.to_dict(root=manifest.root),
-                    "execution": {
-                        "from_stage": resolved_from.value,
-                        "through_stage": resolved_through.value,
-                        "node_ids": [node.id for node in execution_nodes],
-                    },
-                    "change_summary": preflight.change_summary.to_dict(),
-                    "preflight": preflight.to_dict(),
-                },
-                overwrite=False,
-            )
-        journal = RunJournal(run_directory / "journal.ndjson", run_id)
-        if resumed_run is not None:
-            journal.events()
-            journal.append("run_resumed", fingerprint=plan.fingerprint)
-        else:
-            journal.append("run_started", fingerprint=plan.fingerprint)
-        try:
-            async with AsyncExitStack() as speech_stack:
-                service = await speech_stack.enter_async_context(
-                    open_speech_backend(
-                        profile.backend,
-                        isolated_local=_is_local_backend(profile.backend),
-                        device=_profile_device(profile),
-                        local_worker_timeout_seconds=_profile_worker_timeout(profile),
-                        local_threads_per_process=_profile_threads(profile),
-                        local_worker_log_path=run_directory
-                        / "logs"
-                        / "local-worker.log",
-                        local_runtime_workspace=(
-                            manifest.root if manifest.runtime.enabled else None
-                        ),
-                        local_runtime_idle_timeout_seconds=(
-                            manifest.runtime.idle_timeout_seconds
-                        ),
-                        local_conditioning_cache_size=(
-                            manifest.runtime.conditioning_cache_size
-                        ),
-                        local_runtime_maximum_memory_bytes=(
-                            manifest.runtime.maximum_memory_bytes
-                        ),
-                    )
-                )
-                outcome = await _execute_node_chain(
-                    execution_nodes,
-                    plan=plan,
-                    document=document,
-                    manifest=manifest,
-                    run_id=run_id,
-                    service=service,
-                    journal=journal,
-                    media_semaphore=asyncio.Semaphore(target.media_concurrency),
-                    progress=progress_tracker,
-                    release_speech=speech_stack.aclose,
-                )
-                artifacts.extend(outcome.records)
-                reused.extend(outcome.reused)
-                failed.extend(outcome.failed)
-        except asyncio.CancelledError:
-            journal.append(
-                "run_interrupted",
-                fingerprint=plan.fingerprint,
-                error="build cancelled",
-                usage=None,
-            )
-            raise
-        except Exception as error:  # noqa: BLE001 - persist failure before propagating
-            service_failure = error
-        status = (
-            BuildStatus.FAILED
-            if failed or service_failure is not None
-            else BuildStatus.COMPLETE
+    run_directory.mkdir(parents=True, exist_ok=resumed_run is not None)
+    if resumed_run is None:
+        atomic_write_json(
+            run_directory / "plan.json",
+            {
+                **prepared.plan_document(),
+                "change_summary": preflight.change_summary.to_dict(),
+                "preflight": preflight.to_dict(),
+            },
+            overwrite=False,
         )
+    journal = RunJournal(run_directory / "journal.ndjson", run_id)
+    if resumed_run is not None:
+        journal.events()
+        journal.append("run_resumed", fingerprint=plan.fingerprint)
+    else:
+        journal.append("run_started", fingerprint=plan.fingerprint)
+    try:
+        async with AsyncExitStack() as speech_stack:
+            speech = BuildSpeechSession(
+                BackendSession.for_profile(prepared.profile),
+                manifest,
+                run_directory / "logs" / "local-worker.log",
+                speech_stack,
+            )
+            outcome = await _execute_node_chain(
+                execution_nodes,
+                plan=plan,
+                document=prepared.document,
+                manifest=manifest,
+                run_id=run_id,
+                speech=speech,
+                journal=journal,
+                media_semaphore=asyncio.Semaphore(target.media_concurrency),
+                progress=progress_tracker,
+                speech_nodes=work.speech_nodes,
+            )
+            artifacts.extend(outcome.records)
+            reused.extend(outcome.reused)
+            failed.extend(outcome.failed)
+    except asyncio.CancelledError:
         journal.append(
-            f"run_{status.value}",
+            "run_interrupted",
             fingerprint=plan.fingerprint,
-            error=(
-                f"{type(service_failure).__name__}: build service failed"
-                if service_failure is not None
-                else None
-            ),
+            error="build cancelled",
             usage=None,
         )
-        write_performance_report(
-            run_directory,
-            journal=journal,
-            plan=plan,
-            whisper_cache_directory=manifest.whisper_qa.cache_directory,
-            pending_synthesis_chunks=preflight.pending_synthesis_chunks,
-            reusable_synthesis_chunks=preflight.reusable_synthesis_chunks,
-            estimated_model_loads=preflight.estimated_model_loads,
-        )
-        result = BuildResult(
-            schema_version=1,
-            run_id=run_id,
-            target=target_name,
-            status=status,
-            plan_fingerprint=plan.fingerprint,
-            artifacts=tuple(artifacts),
-            reused_nodes=tuple(reused),
-            failed_nodes=tuple(failed),
-            run_directory=run_directory,
-            hosted_usage=None,
-            preflight=preflight,
-            resumed=resumed_run is not None,
-        )
-        atomic_write_json(run_directory / "run.json", _result_dict(result))
+        raise
+    except Exception as error:  # noqa: BLE001 - persist failure before propagating
+        service_failure = error
+    status = (
+        BuildStatus.FAILED
+        if failed or service_failure is not None
+        else BuildStatus.COMPLETE
+    )
+    journal.append(
+        f"run_{status.value}",
+        fingerprint=plan.fingerprint,
+        error=(
+            f"{type(service_failure).__name__}: build service failed"
+            if service_failure is not None
+            else None
+        ),
+        usage=None,
+    )
+    write_performance_report(
+        run_directory,
+        journal=journal,
+        plan=plan,
+        whisper_cache_directory=manifest.whisper_qa.cache_directory,
+        pending_synthesis_chunks=preflight.pending_synthesis_chunks,
+        reusable_synthesis_chunks=preflight.reusable_synthesis_chunks,
+        estimated_model_loads=preflight.estimated_model_loads,
+    )
+    result = BuildResult(
+        schema_version=1,
+        run_id=run_id,
+        target=target_name,
+        status=status,
+        plan_fingerprint=plan.fingerprint,
+        artifacts=tuple(artifacts),
+        reused_nodes=tuple(reused),
+        failed_nodes=tuple(failed),
+        run_directory=run_directory,
+        hosted_usage=None,
+        preflight=preflight,
+        resumed=resumed_run is not None,
+    )
+    atomic_write_json(run_directory / "run.json", _result_dict(result))
     if service_failure is not None:
         raise service_failure
     if failed:
@@ -812,34 +749,68 @@ async def run_audiobook_build(
     )
 
 
-def _prepare_execution(
+@dataclass(frozen=True, slots=True)
+class PreparedBuild:
+    manifest: AudiobookManifest
+    document: NormalizedDocument
+    full_plan: BuildPlan
+    plan: BuildPlan
+    nodes: tuple[PlanNode, ...]
+    from_stage: BuildStage
+    through_stage: BuildStage
+    profile: BackendProfile
+    target: BuildTarget
+
+    def preflight(self) -> BuildPreflight:
+        return self.work().report
+
+    def work(self) -> _BuildWork:
+        return _preflight_for_plan(
+            self.manifest,
+            self.plan,
+            self.profile,
+            self.target,
+            execution_nodes=self.nodes,
+            from_stage=self.from_stage,
+            through_stage=self.through_stage,
+        )
+
+    def select(
+        self, selection: str, since_release: Path | None
+    ) -> PreparedBuild | None:
+        ids = _selected_chapters(self, selection=selection, since_release=since_release)
+        if not ids:
+            return None
+        full = select_plan_chapters(
+            self.full_plan, self.manifest, self.document, frozenset(ids)
+        )
+        plan, nodes, _, _ = _select_stages(
+            full, from_stage=self.from_stage, through_stage=self.through_stage
+        )
+        return replace(self, full_plan=full, plan=plan, nodes=nodes)
+
+    def plan_document(self) -> dict[str, object]:
+        return {
+            **self.plan.to_dict(root=self.manifest.root),
+            "full_plan_fingerprint": self.full_plan.fingerprint,
+            "execution": {
+                "from_stage": self.from_stage.value,
+                "through_stage": self.through_stage.value,
+                "node_ids": [node.id for node in self.nodes],
+            },
+        }
+
+
+def prepare_build(
     manifest: AudiobookManifest,
     *,
-    target_name: str,
-    profile_override: str | None,
-    chapter_selector: str | None,
-    from_stage: BuildStage | str | None,
-    through_stage: BuildStage | str | None,
-) -> tuple[
-    NormalizedDocument,
-    BuildPlan,
-    tuple[PlanNode, ...],
-    BuildStage,
-    BuildStage,
-    BackendProfile,
-    BuildTarget,
-]:
-    document = normalize_sources(
-        manifest.sources,
-        pronunciations=manifest.pronunciations,
-        max_pause_ms=manifest.max_pause_ms,
-        strip_attribution_tags=manifest.dialogue.strip_attribution_tags,
-        dialogue_routes=manifest.dialogue.routes,
-        expressive_tag_handling=manifest.dialogue.expressive_tag_handling,
-        retain_first_attribution_per_scene=(
-            manifest.dialogue.retain_first_attribution_per_scene
-        ),
-    )
+    target_name: str = "default",
+    profile_override: str | None = None,
+    chapter_selector: str | None = None,
+    from_stage: BuildStage | str | None = None,
+    through_stage: BuildStage | str | None = None,
+) -> PreparedBuild:
+    document = normalize_manifest(manifest)
     full_plan = plan_audiobook(
         manifest,
         document,
@@ -853,8 +824,10 @@ def _prepare_execution(
         from_stage=from_stage or target.from_stage,
         through_stage=through_stage or target.through_stage,
     )
-    return (
+    return PreparedBuild(
+        manifest,
         document,
+        full_plan,
         plan,
         nodes,
         start,
@@ -875,40 +848,14 @@ def preflight_audiobook_build(
 ) -> BuildPreflight:
     """Resolve pending work and storage without loading a model or using a network."""
 
-    document = normalize_sources(
-        manifest.sources,
-        pronunciations=manifest.pronunciations,
-        max_pause_ms=manifest.max_pause_ms,
-        strip_attribution_tags=manifest.dialogue.strip_attribution_tags,
-        dialogue_routes=manifest.dialogue.routes,
-        expressive_tag_handling=manifest.dialogue.expressive_tag_handling,
-        retain_first_attribution_per_scene=(
-            manifest.dialogue.retain_first_attribution_per_scene
-        ),
-    )
-    full_plan = plan_audiobook(
+    return prepare_build(
         manifest,
-        document,
         target_name=target_name,
         profile_override=profile_override,
         chapter_selector=chapter_selector,
-    )
-    target = manifest.target(target_name)
-    plan, execution_nodes, resolved_from, resolved_through = _select_stages(
-        full_plan,
-        from_stage=from_stage or target.from_stage,
-        through_stage=through_stage or target.through_stage,
-    )
-    profile = manifest.profile(plan.profile)
-    return _preflight_for_plan(
-        manifest,
-        plan,
-        profile,
-        target,
-        execution_nodes=execution_nodes,
-        from_stage=resolved_from,
-        through_stage=resolved_through,
-    )
+        from_stage=from_stage,
+        through_stage=through_stage,
+    ).preflight()
 
 
 async def _execute_node_chain(
@@ -918,27 +865,23 @@ async def _execute_node_chain(
     document: NormalizedDocument,
     manifest: AudiobookManifest,
     run_id: str,
-    service: TextToSpeechService,
+    speech: BuildSpeechSession,
     journal: RunJournal,
     media_semaphore: asyncio.Semaphore,
     progress: _BuildProgressTracker,
-    release_speech: Callable[[], Awaitable[None]],
+    speech_nodes: frozenset[str],
 ) -> _ExecutionOutcome:
     target = manifest.target(plan.target)
     records: list[ArtifactRecord] = []
     reused: list[str] = []
-    last_synthesis = next(
-        (node for node in reversed(nodes) if node.stage is BuildStage.SYNTHESIZE), None
-    )
+    artifacts = PlanArtifacts(plan, target.output_root)
+    remaining_speech = set(speech_nodes)
     for node in nodes:
-        existing = _matching_artifact(
-            node,
-            target=plan.target,
-            artifact_root=target.output_root,
-        )
+        remaining_speech.discard(node.id)
+        existing = artifacts.reusable(node)
         if existing is not None:
-            if node is last_synthesis:
-                await release_speech()
+            if not remaining_speech:
+                await speech.release()
             expected_voices = _node_logical_voice_names(plan, node, manifest)
             if existing.logical_voices != expected_voices:
                 existing = replace(existing, logical_voices=expected_voices)
@@ -961,6 +904,8 @@ async def _execute_node_chain(
             continue
         journal.append("node_started", node_id=node.id, fingerprint=node.fingerprint)
         progress.emit(BuildProgressEvent.STARTED, node)
+        if node.id in speech_nodes:
+            await speech.get()
         try:
             record = await _execute_node(
                 node,
@@ -968,24 +913,31 @@ async def _execute_node_chain(
                 document=document,
                 manifest=manifest,
                 run_id=run_id,
-                service=service,
+                speech=speech,
                 media_semaphore=media_semaphore,
-                release_speech=release_speech if node is last_synthesis else None,
+                release_speech=speech.release if not remaining_speech else None,
+                master_sha256=artifacts.master_digest(node),
             )
         except Exception as error:  # noqa: BLE001 - node boundary records safe failure
+            detail = (
+                str(error)
+                if isinstance(error, ChunkSynthesisError)
+                else stable_error_code(error)
+            )
             journal.append(
                 "node_failed",
                 node_id=node.id,
                 fingerprint=node.fingerprint,
-                error=_safe_error(error),
+                error=detail,
             )
             progress.emit(
                 BuildProgressEvent.FAILED,
                 node,
                 terminal=True,
-                error=_safe_error(error),
+                error=detail,
             )
             return _ExecutionOutcome(tuple(records), tuple(reused), (node.id,))
+        artifacts.remember_verified(node, record)
         records.append(record)
         journal.append(
             "node_completed",
@@ -1008,17 +960,7 @@ async def audition_audiobook(
     matrix: tuple[str, ...] = (),
 ) -> tuple[ArtifactRecord, ...]:
     """Render bounded comparison samples for one or more backend profiles."""
-    document = normalize_sources(
-        manifest.sources,
-        pronunciations=manifest.pronunciations,
-        max_pause_ms=manifest.max_pause_ms,
-        strip_attribution_tags=manifest.dialogue.strip_attribution_tags,
-        dialogue_routes=manifest.dialogue.routes,
-        expressive_tag_handling=manifest.dialogue.expressive_tag_handling,
-        retain_first_attribution_per_scene=(
-            manifest.dialogue.retain_first_attribution_per_scene
-        ),
-    )
+    document = normalize_manifest(manifest)
     sample = (
         _audition_text(document, chapter_selector)
         if text is None
@@ -1030,7 +972,7 @@ async def audition_audiobook(
     records: list[ArtifactRecord] = []
     comparisons: list[dict[str, object]] = []
     variants = _audition_variants(manifest, profiles, matrix)
-    services: dict[tuple[str, str | None], TextToSpeechService] = {}
+    services: dict[BackendSession, TextToSpeechService] = {}
     async with AsyncExitStack() as stack:
         for variant_name, profile, overrides in variants:
             (
@@ -1042,30 +984,11 @@ async def audition_audiobook(
                 chatterbox,
             ) = _resolved_speech(profile, manifest)
             destination = root / f"{variant_name}.wav"
-            service_key = (profile.backend.casefold(), _profile_device(profile))
+            service_key = BackendSession.for_profile(profile)
             service = services.get(service_key)
             if service is None:
                 service = await stack.enter_async_context(
-                    open_speech_backend(
-                        profile.backend,
-                        isolated_local=_is_local_backend(profile.backend),
-                        device=_profile_device(profile),
-                        local_worker_timeout_seconds=_profile_worker_timeout(profile),
-                        local_threads_per_process=_profile_threads(profile),
-                        local_worker_log_path=root / "logs" / "local-worker.log",
-                        local_runtime_workspace=(
-                            manifest.root if manifest.runtime.enabled else None
-                        ),
-                        local_runtime_idle_timeout_seconds=(
-                            manifest.runtime.idle_timeout_seconds
-                        ),
-                        local_conditioning_cache_size=(
-                            manifest.runtime.conditioning_cache_size
-                        ),
-                        local_runtime_maximum_memory_bytes=(
-                            manifest.runtime.maximum_memory_bytes
-                        ),
-                    )
+                    service_key.open(manifest, root / "logs" / "local-worker.log")
                 )
                 services[service_key] = service
             artifact = await service.synthesize_to_file(
@@ -1317,17 +1240,7 @@ async def preview_audiobook(
 ) -> ArtifactRecord:
     """Render a bounded chapter/selection preview outside the production DAG."""
 
-    document = normalize_sources(
-        manifest.sources,
-        pronunciations=manifest.pronunciations,
-        max_pause_ms=manifest.max_pause_ms,
-        strip_attribution_tags=manifest.dialogue.strip_attribution_tags,
-        dialogue_routes=manifest.dialogue.routes,
-        expressive_tag_handling=manifest.dialogue.expressive_tag_handling,
-        retain_first_attribution_per_scene=(
-            manifest.dialogue.retain_first_attribution_per_scene
-        ),
-    )
+    document = normalize_manifest(manifest)
     sample = (
         _audition_text(document, chapter_selector)
         if text is None
@@ -1348,17 +1261,8 @@ async def preview_audiobook(
     run_id = new_run_id()
     root = target.output_root / "previews" / run_id
     destination = root / f"{profile.name}.wav"
-    async with open_speech_backend(
-        profile.backend,
-        isolated_local=_is_local_backend(profile.backend),
-        device=_profile_device(profile),
-        local_worker_timeout_seconds=_profile_worker_timeout(profile),
-        local_threads_per_process=_profile_threads(profile),
-        local_worker_log_path=root / "logs" / "local-worker.log",
-        local_runtime_workspace=manifest.root if manifest.runtime.enabled else None,
-        local_runtime_idle_timeout_seconds=manifest.runtime.idle_timeout_seconds,
-        local_conditioning_cache_size=manifest.runtime.conditioning_cache_size,
-        local_runtime_maximum_memory_bytes=manifest.runtime.maximum_memory_bytes,
+    async with BackendSession.for_profile(profile).open(
+        manifest, root / "logs" / "local-worker.log"
     ) as service:
         artifact = await service.synthesize_to_file(
             SpeechSynthesisRequest(
@@ -1405,19 +1309,30 @@ def check_release(
     write_manifest: bool = False,
 ) -> ReleaseCheck:
     """Validate release completeness and optionally publish immutable evidence."""
-    document = normalize_sources(
-        manifest.sources,
-        pronunciations=manifest.pronunciations,
-        max_pause_ms=manifest.max_pause_ms,
-        strip_attribution_tags=manifest.dialogue.strip_attribution_tags,
-        dialogue_routes=manifest.dialogue.routes,
-        expressive_tag_handling=manifest.dialogue.expressive_tag_handling,
-        retain_first_attribution_per_scene=(
-            manifest.dialogue.retain_first_attribution_per_scene
-        ),
-    )
     target = manifest.target(target_name)
-    plan = plan_audiobook(manifest, document, target_name=target_name)
+    lock = (
+        target_lock(
+            manifest.root / ".yakbox", target.name, output_root=target.output_root
+        )
+        if write_manifest
+        else nullcontext()
+    )
+    with lock:
+        return _check_release(
+            prepare_build(manifest, target_name=target_name),
+            write_manifest=write_manifest,
+        )
+
+
+def _check_release(prepared: PreparedBuild, *, write_manifest: bool) -> ReleaseCheck:
+    manifest, document, plan, target = (
+        prepared.manifest,
+        prepared.document,
+        prepared.full_plan,
+        prepared.target,
+    )
+    target_name = target.name
+    artifacts = PlanArtifacts(plan, target.output_root)
     expected = {node.output.resolve(): node for node in plan.nodes}
     release_voice = manifest.voice(manifest.profile(plan.profile).voice)
     release_voices = _plan_logical_voices(plan, manifest)
@@ -1442,14 +1357,13 @@ def check_release(
             _release_artifact_issues(
                 path,
                 expected.get(path.resolve()),
-                artifact_root=target.output_root,
-                target_name=target_name,
+                artifacts=artifacts,
                 expected_voices=_node_logical_voice_names(
                     plan,
                     expected.get(path.resolve()),
                     manifest,
                 ),
-                quality=_quality_policy(target),
+                quality=quality_policy(target),
             )
         )
     for node in plan.nodes:
@@ -1457,8 +1371,7 @@ def check_release(
             issues.extend(
                 _release_verification_issues(
                     node,
-                    artifact_root=target.output_root,
-                    target_name=target_name,
+                    artifacts=artifacts,
                     expected_voices=_node_logical_voice_names(plan, node, manifest),
                 )
             )
@@ -1850,8 +1763,7 @@ def _release_artifact_issues(
     path: Path,
     planned: PlanNode | None,
     *,
-    artifact_root: Path,
-    target_name: str,
+    artifacts: PlanArtifacts,
     expected_voices: tuple[str, ...],
     quality: AudioQualityPolicy,
 ) -> tuple[str, ...]:
@@ -1859,20 +1771,20 @@ def _release_artifact_issues(
     if not path.is_file() or not metadata.is_file():
         return (f"missing release artifact or manifest: {path}",)
     try:
-        record = _release_sidecar(path, metadata, artifact_root)
+        record = artifacts.read(path)
     except ArtifactError, OSError:
         return (f"invalid artifact manifest: {metadata}",)
 
     issues: list[str] = []
-    if planned is None or record.fingerprint != planned.fingerprint:
+    if planned is None or not artifacts.matches(record, planned):
         issues.append(f"stale or unplanned release artifact: {path}")
-    if record.target != target_name:
-        issues.append(f"release artifact target differs from {target_name}: {path}")
     if _release_sidecar_voices(record) != expected_voices:
         issues.append(f"mixed logical voice in release artifact: {path}")
     if issue := _release_file_integrity_issue(record, path):
         issues.append(issue)
         return tuple(issues)
+    if planned is not None:
+        artifacts.remember_verified(planned, record)
     try:
         inspection = inspect_audio(path, quality=quality)
     except (ArtifactError, BackendUnavailableError) as error:
@@ -1887,8 +1799,7 @@ def _release_artifact_issues(
 def _release_verification_issues(
     node: PlanNode,
     *,
-    artifact_root: Path,
-    target_name: str,
+    artifacts: PlanArtifacts,
     expected_voices: tuple[str, ...],
 ) -> tuple[str, ...]:
     path = node.output
@@ -1897,32 +1808,19 @@ def _release_verification_issues(
         return (f"missing manuscript verification artifact: {path}",)
     try:
         report = _load_json_object(path, "manuscript verification")
-        record = _release_sidecar(path, metadata, artifact_root)
+        record = artifacts.read(path)
     except ArtifactError, BuildError, OSError:
         return (f"invalid manuscript verification artifact: {path}",)
     issues: list[str] = []
     if report.get("accepted") is not True:
         issues.append(f"manuscript verification did not pass: {path}")
-    if record.fingerprint != node.fingerprint:
+    if not artifacts.matches(record, node):
         issues.append(f"stale manuscript verification artifact: {path}")
-    if record.target != target_name:
-        issues.append(
-            f"verification artifact target differs from {target_name}: {path}"
-        )
     if _release_sidecar_voices(record) != expected_voices:
         issues.append(f"mixed logical voice in verification artifact: {path}")
     if issue := _release_file_integrity_issue(record, path):
         issues.append(f"verification {issue}")
     return tuple(issues)
-
-
-def _release_sidecar(path: Path, metadata: Path, artifact_root: Path) -> ArtifactRecord:
-    record = load_artifact_record(
-        safe_child(artifact_root, metadata), root=artifact_root
-    )
-    if record.path != path.resolve():
-        raise ArtifactError("Release artifact path differs from its sidecar")
-    return record
 
 
 def _release_sidecar_voices(record: ArtifactRecord) -> tuple[str, ...]:
@@ -1946,26 +1844,28 @@ def assemble_release(
     manifest: AudiobookManifest, *, target_name: str = "default"
 ) -> Path:
     """Assemble the configured M4B output for a completed build target."""
-    check = check_release(manifest, target_name=target_name)
+    target = manifest.target(target_name)
+    with target_lock(
+        manifest.root / ".yakbox", target.name, output_root=target.output_root
+    ):
+        return _assemble_release(prepare_build(manifest, target_name=target_name))
+
+
+def _assemble_release(prepared: PreparedBuild) -> Path:
+    manifest, document, plan, target = (
+        prepared.manifest,
+        prepared.document,
+        prepared.full_plan,
+        prepared.target,
+    )
+    target_name = target.name
+    check = _check_release(prepared, write_manifest=False)
     if not check.complete:
         raise BuildError(
             "Cannot assemble incomplete release: " + "; ".join(check.issues)
         )
-    target = manifest.target(target_name)
     if not target.m4b:
         raise BuildError("M4B assembly is not enabled for this target")
-    document = normalize_sources(
-        manifest.sources,
-        pronunciations=manifest.pronunciations,
-        max_pause_ms=manifest.max_pause_ms,
-        strip_attribution_tags=manifest.dialogue.strip_attribution_tags,
-        dialogue_routes=manifest.dialogue.routes,
-        expressive_tag_handling=manifest.dialogue.expressive_tag_handling,
-        retain_first_attribution_per_scene=(
-            manifest.dialogue.retain_first_attribution_per_scene
-        ),
-    )
-    plan = plan_audiobook(manifest, document, target_name=target_name)
     release_voices = _plan_logical_voices(plan, manifest)
     assembly_id = new_run_id()
     destination = (
@@ -1974,6 +1874,7 @@ def assemble_release(
         / assembly_id
         / f"{_safe_name(manifest.book.title)}.m4b"
     )
+    chapter_titles = tuple(chapter.title for chapter in document.chapters)
     assemble_m4b(
         check.master_wavs,
         destination,
@@ -1989,7 +1890,7 @@ def assemble_release(
         series=manifest.book.series,
         series_position=manifest.book.series_position,
         cover=manifest.book.cover,
-        chapter_titles=tuple(chapter.title for chapter in document.chapters),
+        chapter_titles=chapter_titles,
         bitrate=target.m4b_bitrate,
     )
     record = ArtifactRecord(
@@ -1999,7 +1900,9 @@ def assemble_release(
         path=destination.resolve(),
         sha256=sha256_file(destination),
         size=destination.stat().st_size,
-        fingerprint=_assembly_fingerprint(check.master_wavs, manifest, target),
+        fingerprint=_assembly_fingerprint(
+            check.master_wavs, chapter_titles, manifest, target
+        ),
         target=target_name,
         run_id=assembly_id,
         protected=True,
@@ -2023,129 +1926,60 @@ async def _execute_node(
     document: NormalizedDocument,
     manifest: AudiobookManifest,
     run_id: str,
-    service: TextToSpeechService,
+    speech: BuildSpeechSession,
     media_semaphore: asyncio.Semaphore,
     release_speech: Callable[[], Awaitable[None]] | None,
+    master_sha256: str | None,
 ) -> ArtifactRecord:
     target = manifest.target(plan.target)
     profile = manifest.profile(plan.profile)
     logical_voice = manifest.voice(profile.voice)
     logical_voices = _node_logical_voice_names(plan, node, manifest)
     if node.stage is BuildStage.SYNTHESIZE:
-        await _synthesize_node(
-            node,
-            profile,
-            target,
-            manifest,
-            service,
-            media_semaphore=media_semaphore,
-            release_speech=release_speech,
-        )
-        kind = ArtifactKind.RAW
-        protected = False
+        async with chapter_cache_lock(manifest.root):
+            await synthesize_chapter(
+                node,
+                profile,
+                target,
+                manifest,
+                speech,
+                media_semaphore=media_semaphore,
+                release_speech=release_speech,
+            )
         media_type = "audio/wav"
     elif node.stage is BuildStage.MASTER:
-        source = _dependency_output(plan, node, BuildStage.SYNTHESIZE)
-        async with media_semaphore:
-            if target.mastering:
-                await run_media(
-                    master_wav,
-                    source,
-                    node.output,
-                    sample_rate=target.wav_sample_rate,
-                    overwrite=True,
-                )
-            else:
-                await run_media(
-                    copy_audio,
-                    source,
-                    node.output,
-                    overwrite=True,
-                )
-        kind = ArtifactKind.MASTER
-        protected = False
+        await master_chapter(node, plan, target, media_semaphore)
         media_type = "audio/wav"
     elif node.stage is BuildStage.VERIFY_MANUSCRIPT:
-        source = _dependency_output(plan, node, BuildStage.MASTER)
-        chapter = _chapter(document, node.chapter_id)
-        expected_text = " ".join(
-            segment.text
-            for segment in chapter.segments
-            if isinstance(segment, SpeechSegment)
-        )
-        aligner = _build_aligner(
-            manifest,
-            prompted_timing=False,
-            prompt_sensitivity=False,
-        )
-        report = await verify_manuscript(
-            source,
-            chapter.source_path,
-            expected_text,
-            language=manifest.book.language,
-            model=manifest.short_utterances.alignment_model,
-            revision=manifest.short_utterances.alignment_revision,
-            aligner=aligner,
-            cache_root=(
-                manifest.whisper_qa.cache_directory
-                if manifest.whisper_qa.cache_enabled
-                else None
-            ),
-            token_aliases=_chapter_token_aliases(manifest),
-        )
-        atomic_write_json(node.output, report.to_dict())
-        if not report.accepted:
-            raise ArtifactError(
-                f"Chapter manuscript verification rejected {node.chapter_id}; "
-                f"review {node.output}"
-            )
-        kind = ArtifactKind.REPORT
-        protected = False
+        await verify_chapter(node, plan, document, manifest)
         media_type = "application/json"
     elif node.stage is BuildStage.ENCODE_MP3:
-        source = _dependency_output(plan, node, BuildStage.MASTER)
-        chapter = _chapter(document, node.chapter_id)
-        async with media_semaphore:
-            await run_media(
-                encode_mp3,
-                source,
-                node.output,
-                bitrate=target.mp3_bitrate,
-                title=chapter.title,
-                album=manifest.book.title,
-                artist=manifest.book.author or manifest.book.narrator,
-                album_artist=manifest.book.author,
-                composer=manifest.book.narrator,
-                genre=manifest.book.genre,
-                publisher=manifest.book.publisher,
-                copyright=manifest.book.copyright,
-                language=manifest.book.language,
-                date=manifest.book.publication_date,
-                cover=manifest.book.cover,
-                track=chapter.order,
-                overwrite=True,
-            )
-        kind = ArtifactKind.DELIVERY
-        protected = False
+        await encode_chapter(
+            node,
+            plan,
+            document,
+            manifest,
+            target=target,
+            media_semaphore=media_semaphore,
+        )
         media_type = "audio/mpeg"
     elif node.stage is BuildStage.INSPECT:
-        await _write_inspection_report(node, plan, target, media_semaphore)
-        kind = ArtifactKind.REPORT
-        protected = False
+        await inspect_chapter(node, plan, target, media_semaphore)
         media_type = "application/json"
     else:
         raise BuildError(f"Unsupported build stage: {node.stage}")
     record = ArtifactRecord(
         schema_version=1,
         id=node.id,
-        kind=kind,
+        kind=STAGE_KINDS[node.stage],
         path=node.output.resolve(),
         sha256=sha256_file(node.output),
         size=node.output.stat().st_size,
         fingerprint=node.fingerprint,
         target=plan.target,
         run_id=run_id,
-        protected=protected,
+        protected=False,
+        master_sha256=master_sha256,
         dependencies=node.dependencies,
         media_type=media_type,
         logical_voice=profile.voice,
@@ -2162,1246 +1996,6 @@ async def _execute_node(
     return record
 
 
-async def _synthesize_node(
-    node: PlanNode,
-    profile: BackendProfile,
-    target: BuildTarget,
-    manifest: AudiobookManifest,
-    service: TextToSpeechService,
-    *,
-    media_semaphore: asyncio.Semaphore,
-    release_speech: Callable[[], Awaitable[None]] | None,
-) -> None:
-    primary_sample_rate = _resolved_speech(profile, manifest)[1]
-    chunk_paths = [
-        node.output.with_name(f".{node.output.stem}.chunk-{index:04d}.wav")
-        for index in range(1, len(node.chunks) + 1)
-    ]
-    try:
-        for path in chunk_paths:
-            path.unlink(missing_ok=True)
-        aligner: WindowSpeechAligner | None = (
-            _build_aligner(manifest)
-            if _uses_alignment_for_synthesis(node, manifest)
-            else None
-        )
-        if aligner is not None and manifest.whisper_qa.cache_enabled:
-            aligner = CachedWhisperAligner(
-                aligner,
-                manifest.whisper_qa.cache_directory,
-            )
-        phoneme_aligner: PhonemeAligner | None = (
-            open_phoneme_aligner(
-                manifest.whisper_qa.phoneme_backend,
-                model=manifest.whisper_qa.phoneme_model,
-                revision=manifest.whisper_qa.phoneme_revision,
-                timeout_seconds=manifest.whisper_qa.phoneme_timeout_seconds,
-            )
-            if aligner is not None and manifest.whisper_qa.phoneme_alignment
-            else None
-        )
-        prepared = _prepare_synthesis_chunks(
-            node,
-            chunk_paths,
-            default_profile=profile,
-            target=target,
-            manifest=manifest,
-            workspace=manifest.root,
-            aligner_fingerprint=(
-                ":".join(
-                    (
-                        aligner.fingerprint,
-                        phoneme_aligner.fingerprint,
-                    )
-                )
-                if aligner is not None and phoneme_aligner is not None
-                else (aligner.fingerprint if aligner else None)
-            ),
-        )
-        try:
-            if prepared.short_pending:
-                if aligner is None:
-                    raise BuildError("Short-utterance alignment was not initialized")
-                await _render_short_utterances(
-                    list(prepared.short_pending),
-                    service=service,
-                    aligner=aligner,
-                    phoneme_aligner=phoneme_aligner,
-                    manifest=manifest,
-                    report_path=(
-                        target.output_root
-                        / "qa"
-                        / "short-utterances"
-                        / node.chapter_id
-                        / "preflight.json"
-                    ),
-                )
-            await _render_pending_chunks(
-                list(prepared.pending), service, workspace=manifest.root
-            )
-        except Exception as error:
-            raise _chunk_failure(node, chunk_paths, manifest.root, error) from error
-        if release_speech is not None:
-            await release_speech()
-        async with media_semaphore:
-            wav_params = await run_media(
-                _normalize_synthesis_chunks,
-                node,
-                chunk_paths,
-                preferred_sample_rate=_synthesis_sample_rate(
-                    profile, primary_sample_rate
-                ),
-            )
-        _materialize_pause_chunks(node, chunk_paths, wav_params)
-        join_parts = tuple(
-            WavJoinPart(
-                path,
-                boundary,
-                explicit_pause=_PAUSE.fullmatch(chunk) is not None,
-            )
-            for path, chunk, boundary in zip(
-                chunk_paths,
-                node.chunks,
-                _node_boundaries(node),
-                strict=True,
-            )
-        )
-        async with media_semaphore:
-            await run_media(concatenate_wavs, join_parts, node.output, overwrite=True)
-        if (
-            aligner is not None
-            and manifest.whisper_qa.chapter_verification
-            and (
-                changed_chunks := _incremental_changed_chunks(
-                    manifest,
-                    target=target,
-                    node=node,
-                    cache_fingerprints=prepared.cache_fingerprints,
-                )
-            )
-            and len(changed_chunks) < len(node.chunks)
-        ):
-            await _verify_changed_synthesis_chunks(
-                node,
-                join_parts=join_parts,
-                changed_indices=changed_chunks,
-                aligner=aligner,
-                manifest=manifest,
-                target=target,
-            )
-        if aligner is not None and manifest.short_utterances.automatic_join_inspection:
-            await _inspect_synthesis_joins(
-                node,
-                join_parts=join_parts,
-                aligner=aligner,
-                manifest=manifest,
-                target=target,
-                join_indices=_incremental_affected_joins(
-                    manifest,
-                    target=target,
-                    node=node,
-                    cache_fingerprints=prepared.cache_fingerprints,
-                ),
-            )
-        write_assembly_manifest(
-            create_assembly_manifest(
-                workspace=manifest.root,
-                target=target.name,
-                chapter_id=node.chapter_id,
-                synthesis_fingerprint=node.fingerprint,
-                raw_audio=node.output,
-                chunk_ids=_node_chunk_ids(node),
-                texts=node.chunks,
-                speakers=tuple(route.speaker for route in _node_routes(node, profile)),
-                profiles=tuple(route.profile for route in _node_routes(node, profile)),
-                source_paths=tuple(source.path for source in node.chunk_sources),
-                source_lines=tuple(
-                    (source.start_line, source.end_line)
-                    for source in node.chunk_sources
-                ),
-                boundaries=_node_boundaries(node),
-                cache_fingerprints=prepared.cache_fingerprints,
-                parts=join_parts,
-            ),
-            workspace=manifest.root,
-        )
-    finally:
-        for path in chunk_paths:
-            path.unlink(missing_ok=True)
-
-
-def _prepare_synthesis_chunks(
-    node: PlanNode,
-    chunk_paths: list[Path],
-    *,
-    default_profile: BackendProfile,
-    target: BuildTarget,
-    manifest: AudiobookManifest,
-    workspace: Path,
-    aligner_fingerprint: str | None,
-) -> _PreparedSynthesisChunks:
-    pending: list[tuple[SpeechSynthesisRequest, Path, str]] = []
-    short_pending: list[_PendingShortUtterance] = []
-    cache_fingerprints: list[str | None] = []
-    routes = _node_routes(node, default_profile)
-    markers = _node_short_utterances(node)
-    attribution_contexts = _node_attribution_contexts(node)
-    chunk_ids = _node_chunk_ids(node)
-    repair_fingerprints = _node_repair_fingerprints(node)
-    for index, values in enumerate(
-        zip(
-            chunk_ids,
-            node.chunks,
-            chunk_paths,
-            routes,
-            markers,
-            attribution_contexts,
-            repair_fingerprints,
-            strict=True,
-        ),
-        start=1,
-    ):
-        chunk_id, chunk, chunk_path, route, marker, context, repair_fingerprint = values
-        pause = _PAUSE.fullmatch(chunk)
-        if pause:
-            cache_fingerprints.append(None)
-            continue
-        profile = _profile_from_route(manifest, route, default_profile)
-        if repair_fingerprint is not None:
-            repair = find_approved_repair(
-                manifest.root,
-                target.name,
-                chunk_id=chunk_id,
-                text_sha256=hashlib.sha256(chunk.encode()).hexdigest(),
-                profile=profile.name,
-            )
-            if repair is None or repair.fingerprint != repair_fingerprint:
-                raise BuildError(
-                    f"Approved repair became stale for {node.chapter_id} "
-                    f"chunk {chunk_id}"
-                )
-            _materialize_cached_chunk(repair.audio_path, chunk_path)
-            cache_fingerprints.append(repair.fingerprint)
-            continue
-        (
-            voice,
-            sample_rate,
-            project,
-            use_hd,
-            reference_audio,
-            chatterbox,
-        ) = _resolved_speech(profile, manifest)
-        request = _new_speech_request(
-            chunk,
-            profile=profile,
-            voice=voice,
-            sample_rate=sample_rate,
-            project=project,
-            use_hd=use_hd,
-            reference_audio=reference_audio,
-            chatterbox=_chunk_chatterbox(
-                chatterbox,
-                chunk_id=chunk_id,
-                chapter_id=node.chapter_id,
-                chunk_index=index,
-                text=chunk,
-            ),
-        )
-        if (
-            marker is not None
-            and manifest.short_utterances.strategy
-            is ShortUtteranceStrategy.CONTEXT_EXTRACT
-        ):
-            if aligner_fingerprint is None:
-                raise BuildError("Short-utterance aligner fingerprint is missing")
-            previous_context, next_context = _short_utterance_context(
-                node,
-                index - 1,
-                route,
-                context,
-            )
-            recipes = carrier_recipes(
-                chunk,
-                manifest.short_utterances,
-                seed_material=_short_utterance_seed_material(
-                    manifest,
-                    route,
-                    default_profile,
-                    request,
-                    chunk_id=chunk_id,
-                    chapter_id=node.chapter_id,
-                    chunk_index=index,
-                ),
-                previous_context=previous_context,
-                next_context=next_context,
-            )
-            fingerprint = _short_utterance_fingerprint(
-                request,
-                recipes=recipes,
-                generation_fingerprint=(
-                    manifest.short_utterances.generation_fingerprint
-                ),
-                extraction_fingerprint=(
-                    manifest.short_utterances.extraction_fingerprint
-                ),
-                evaluation_fingerprint=(
-                    manifest.short_utterances.evaluation_fingerprint
-                ),
-                aligner_fingerprint=aligner_fingerprint,
-                phoneme_policy_fingerprint=_phoneme_policy_fingerprint(manifest),
-            )
-            cache_fingerprints.append(fingerprint)
-            cached = _cached_chunk(workspace, fingerprint)
-            if cached is not None:
-                _materialize_cached_chunk(cached, chunk_path)
-            else:
-                short_pending.append(
-                    _PendingShortUtterance(
-                        request=request,
-                        destination=chunk_path,
-                        fingerprint=fingerprint,
-                        chunk_index=index,
-                        recipes=recipes,
-                        qa_directory=_short_utterance_qa_directory(
-                            target,
-                            node,
-                            index=index,
-                            fingerprint=fingerprint,
-                            word_count=marker.word_count,
-                            manifest=manifest,
-                        ),
-                    )
-                )
-            continue
-        fingerprint = _speech_request_fingerprint(request)
-        cache_fingerprints.append(fingerprint)
-        cached = _cached_chunk(workspace, fingerprint)
-        if cached is not None:
-            _materialize_cached_chunk(cached, chunk_path)
-        else:
-            pending.append((request, chunk_path, fingerprint))
-    return _PreparedSynthesisChunks(
-        pending=tuple(pending),
-        short_pending=tuple(short_pending),
-        cache_fingerprints=tuple(cache_fingerprints),
-    )
-
-
-def _node_routes(
-    node: PlanNode,
-    default_profile: BackendProfile,
-) -> tuple[ChunkRoute, ...]:
-    if node.chunk_routes:
-        return node.chunk_routes
-    return tuple(ChunkRoute("narrator", default_profile.name) for _ in node.chunks)
-
-
-def _profile_from_route(
-    manifest: AudiobookManifest,
-    route: ChunkRoute,
-    default_profile: BackendProfile,
-) -> BackendProfile:
-    profile = (
-        manifest.profile(route.profile)
-        if route.profile is not None
-        else default_profile
-    )
-    options = profile.options
-    if not isinstance(options, ChatterboxOptions) or route.profile is None:
-        return profile
-    return replace(
-        profile,
-        options=replace(
-            options,
-            cfg_weight=route.cfg_weight,
-            exaggeration=route.exaggeration,
-            seed=route.seed,
-        ),
-    )
-
-
-def _chunk_failure(
-    node: PlanNode,
-    chunk_paths: list[Path],
-    workspace: Path,
-    error: Exception,
-) -> BuildError:
-    failed_index = next(
-        (
-            index
-            for index, (chunk, path) in enumerate(
-                zip(node.chunks, chunk_paths, strict=True)
-            )
-            if _PAUSE.fullmatch(chunk) is None and not _is_readable_wav(path)
-        ),
-        0,
-    )
-    source = node.chunk_sources[failed_index]
-    source_path = (
-        source.path.relative_to(workspace).as_posix()
-        if source.path.is_relative_to(workspace)
-        else str(source.path)
-    )
-    return BuildError(
-        f"{node.chapter_id} chunk {failed_index + 1} "
-        f"({source_path}:{source.start_line}-{source.end_line}): {error}"
-    )
-
-
-def _new_speech_request(
-    text: str,
-    *,
-    profile: BackendProfile,
-    voice: str,
-    sample_rate: int | None,
-    project: str | None,
-    use_hd: bool,
-    reference_audio: Path | None,
-    chatterbox: ChatterboxSynthesisOptions | None,
-) -> SpeechSynthesisRequest:
-    return SpeechSynthesisRequest(
-        text=text,
-        voice=voice,
-        backend=profile.backend,
-        profile=profile.name,
-        output_format=AudioFormat.WAV,
-        sample_rate=sample_rate,
-        project=project,
-        use_hd=use_hd,
-        reference_audio=reference_audio,
-        chatterbox=chatterbox,
-    )
-
-
-def _planned_chunk_request(
-    manifest: AudiobookManifest,
-    node: PlanNode,
-    *,
-    index: int,
-    chunk_id: str,
-    chunk: str,
-    profile: BackendProfile,
-) -> SpeechSynthesisRequest:
-    voice, rate, project, use_hd, reference, chatterbox = _resolved_speech(
-        profile, manifest
-    )
-    return _new_speech_request(
-        chunk,
-        profile=profile,
-        voice=voice,
-        sample_rate=rate,
-        project=project,
-        use_hd=use_hd,
-        reference_audio=reference,
-        chatterbox=_chunk_chatterbox(
-            chatterbox,
-            chunk_id=chunk_id,
-            chapter_id=node.chapter_id,
-            chunk_index=index + 1,
-            text=chunk,
-        ),
-    )
-
-
-def _planned_chunk_cache_fingerprint(
-    manifest: AudiobookManifest,
-    node: PlanNode,
-    *,
-    index: int,
-    request: SpeechSynthesisRequest,
-    route: ChunkRoute,
-    default_profile: BackendProfile,
-) -> str:
-    marker = _node_short_utterances(node)[index]
-    if (
-        marker is None
-        or manifest.short_utterances.strategy
-        is not ShortUtteranceStrategy.CONTEXT_EXTRACT
-    ):
-        return _speech_request_fingerprint(request)
-    policy = manifest.short_utterances
-    aligner = open_local_aligner(
-        policy.alignment_backend,
-        model=policy.alignment_model,
-        revision=policy.alignment_revision,
-        timeout_seconds=policy.alignment_timeout_seconds,
-        prompted_timing=policy.prompted_timing,
-        decode_consensus=policy.decode_consensus,
-        prompt_sensitivity=policy.prompt_sensitivity,
-        maximum_consensus_timing_delta_ms=policy.maximum_consensus_timing_delta_ms,
-        hallucination_silence_threshold=policy.hallucination_silence_threshold,
-    )
-    phoneme = (
-        open_phoneme_aligner(
-            manifest.whisper_qa.phoneme_backend,
-            model=manifest.whisper_qa.phoneme_model,
-            revision=manifest.whisper_qa.phoneme_revision,
-            timeout_seconds=manifest.whisper_qa.phoneme_timeout_seconds,
-        )
-        if manifest.whisper_qa.phoneme_alignment
-        else None
-    )
-    aligner_fingerprint = (
-        f"{aligner.fingerprint}:{phoneme.fingerprint}"
-        if phoneme is not None
-        else aligner.fingerprint
-    )
-    previous, following = _short_utterance_context(
-        node,
-        index,
-        route,
-        _node_attribution_contexts(node)[index],
-    )
-    recipes = carrier_recipes(
-        request.text,
-        policy,
-        seed_material=_short_utterance_seed_material(
-            manifest,
-            route,
-            default_profile,
-            request,
-            chunk_id=_node_chunk_ids(node)[index],
-            chapter_id=node.chapter_id,
-            chunk_index=index + 1,
-        ),
-        previous_context=previous,
-        next_context=following,
-    )
-    return _short_utterance_fingerprint(
-        request,
-        recipes=recipes,
-        generation_fingerprint=policy.generation_fingerprint,
-        extraction_fingerprint=policy.extraction_fingerprint,
-        evaluation_fingerprint=policy.evaluation_fingerprint,
-        aligner_fingerprint=aligner_fingerprint,
-        phoneme_policy_fingerprint=_phoneme_policy_fingerprint(manifest),
-    )
-
-
-def _build_aligner(
-    manifest: AudiobookManifest,
-    *,
-    prompted_timing: bool | None = None,
-    prompt_sensitivity: bool | None = None,
-) -> WindowSpeechAligner:
-    policy = manifest.short_utterances
-    prompted = policy.prompted_timing if prompted_timing is None else prompted_timing
-    sensitivity = (
-        policy.prompt_sensitivity if prompt_sensitivity is None else prompt_sensitivity
-    )
-    if manifest.runtime.enabled:
-        from yakbox.local_runtime import (  # noqa: PLC0415 - optional backend
-            LocalRuntimeOptions,
-            PersistentMlxWhisperAligner,
-        )
-
-        return PersistentMlxWhisperAligner(
-            manifest.root,
-            model=policy.alignment_model,
-            revision=policy.alignment_revision,
-            timeout_seconds=policy.alignment_timeout_seconds,
-            prompted_timing=prompted,
-            decode_consensus=policy.decode_consensus,
-            prompt_sensitivity=sensitivity,
-            maximum_consensus_timing_delta_ms=(
-                policy.maximum_consensus_timing_delta_ms
-            ),
-            hallucination_silence_threshold=policy.hallucination_silence_threshold,
-            runtime_options=LocalRuntimeOptions(
-                idle_timeout_seconds=manifest.runtime.idle_timeout_seconds,
-                conditioning_cache_size=manifest.runtime.conditioning_cache_size,
-                maximum_memory_bytes=manifest.runtime.maximum_memory_bytes,
-            ),
-        )
-    return open_local_aligner(
-        policy.alignment_backend,
-        model=policy.alignment_model,
-        revision=policy.alignment_revision,
-        timeout_seconds=policy.alignment_timeout_seconds,
-        prompted_timing=prompted,
-        decode_consensus=policy.decode_consensus,
-        prompt_sensitivity=sensitivity,
-        maximum_consensus_timing_delta_ms=policy.maximum_consensus_timing_delta_ms,
-        hallucination_silence_threshold=policy.hallucination_silence_threshold,
-    )
-
-
-def _chunk_chatterbox(
-    options: ChatterboxSynthesisOptions | None,
-    *,
-    chunk_id: str | None = None,
-    chapter_id: str,
-    chunk_index: int,
-    text: str,
-) -> ChatterboxSynthesisOptions | None:
-    if options is None:
-        return None
-    material = json.dumps(
-        {
-            "base_seed": options.seed if options.seed is not None else 0,
-            "chunk_id": chunk_id,
-            "legacy_chapter_id": chapter_id if chunk_id is None else None,
-            "legacy_chunk_index": chunk_index if chunk_id is None else None,
-            "text_sha256": hashlib.sha256(text.encode()).hexdigest(),
-        },
-        sort_keys=True,
-    ).encode()
-    seed = int.from_bytes(hashlib.sha256(material).digest()[:4], "big")
-    return replace(options, seed=seed)
-
-
-def _short_utterance_seed_material(
-    manifest: AudiobookManifest,
-    route: ChunkRoute,
-    default_profile: BackendProfile,
-    request: SpeechSynthesisRequest,
-    *,
-    chunk_id: str | None = None,
-    chapter_id: str,
-    chunk_index: int,
-) -> str:
-    """Keep stable defaults while making explicit retry profiles generate anew."""
-    base = chunk_id or f"{chapter_id}:{chunk_index}"
-    if route.profile is None:
-        return base
-    default_name = (
-        manifest.character(route.speaker).profile
-        if manifest.characters and route.speaker is not None
-        else default_profile.name
-    )
-    if route.profile == default_name:
-        return base
-    seed = request.chatterbox.seed if request.chatterbox is not None else route.seed
-    return f"{base}:profile={route.profile}:seed={seed if seed is not None else 0}"
-
-
-async def _render_pending_chunks(
-    pending: list[tuple[SpeechSynthesisRequest, Path, str]],
-    service: TextToSpeechService,
-    *,
-    workspace: Path,
-) -> None:
-    try:
-        if pending and isinstance(service, BatchTextToSpeechService):
-            await service.synthesize_many_to_files(
-                tuple((request, destination) for request, destination, _ in pending),
-                overwrite=True,
-            )
-        else:
-            for request, destination, _ in pending:
-                await service.synthesize_to_file(
-                    request,
-                    destination,
-                    overwrite=True,
-                )
-    finally:
-        for request, destination, fingerprint in pending:
-            if _is_readable_wav(destination):
-                _store_cached_chunk(
-                    workspace,
-                    fingerprint,
-                    destination,
-                    request=request,
-                    synthesis_kind="direct",
-                )
-
-
-async def _render_short_utterances(
-    pending: list[_PendingShortUtterance],
-    *,
-    service: TextToSpeechService,
-    aligner: SpeechAligner,
-    phoneme_aligner: PhonemeAligner | None,
-    manifest: AudiobookManifest,
-    report_path: Path,
-) -> None:
-    results: list[dict[str, object]] = []
-    for item in pending:
-        error: str | None = None
-        try:
-            await synthesize_short_utterance(
-                service=service,
-                aligner=aligner,
-                request=item.request,
-                destination=item.destination,
-                recipes=item.recipes,
-                policy=manifest.short_utterances,
-                language=manifest.book.language,
-                qa_directory=item.qa_directory,
-                phoneme_aligner=phoneme_aligner,
-                phoneme_language=manifest.whisper_qa.phoneme_language,
-                minimum_phoneme_confidence=(
-                    manifest.whisper_qa.minimum_phoneme_confidence
-                ),
-                candidate_cache_directory=(
-                    manifest.root / ".yakbox" / "cache" / "short-utterance-candidates"
-                ),
-            )
-            if _is_readable_wav(item.destination):
-                _store_cached_chunk(
-                    manifest.root,
-                    item.fingerprint,
-                    item.destination,
-                    request=item.request,
-                    synthesis_kind="context_extract",
-                )
-        except BuildError as caught:
-            error = _safe_error(caught)
-        results.append(
-            {
-                "chunk_index": item.chunk_index,
-                "selection_fingerprint": item.fingerprint,
-                "accepted": error is None,
-                "error": error,
-                "qa_report": (
-                    str(item.qa_directory / "report.json")
-                    if item.qa_directory is not None
-                    else None
-                ),
-            }
-        )
-    atomic_write_json(
-        report_path,
-        {
-            **runtime_metadata("short-utterance-preflight"),
-            "accepted": all(item["accepted"] for item in results),
-            "checked_chunks": len(results),
-            "failed_chunks": sum(not bool(item["accepted"]) for item in results),
-            "results": results,
-        },
-    )
-    failures = tuple(item for item in results if not item["accepted"])
-    if failures:
-        raise BuildError(
-            f"Short-utterance preflight rejected {len(failures)} chunk(s); "
-            f"review {report_path}"
-        )
-
-
-def _uses_context_extraction(node: PlanNode, manifest: AudiobookManifest) -> bool:
-    return (
-        manifest.short_utterances.strategy is ShortUtteranceStrategy.CONTEXT_EXTRACT
-        and any(marker is not None for marker in _node_short_utterances(node))
-    )
-
-
-def _uses_alignment_for_synthesis(node: PlanNode, manifest: AudiobookManifest) -> bool:
-    return (
-        _uses_context_extraction(node, manifest)
-        or manifest.whisper_qa.chapter_verification
-        or (
-            manifest.short_utterances.automatic_join_inspection
-            and any(value is not None for value in _node_repair_fingerprints(node))
-        )
-    )
-
-
-async def _verify_changed_synthesis_chunks(
-    node: PlanNode,
-    *,
-    join_parts: tuple[WavJoinPart, ...],
-    changed_indices: frozenset[int],
-    aligner: WindowSpeechAligner,
-    manifest: AudiobookManifest,
-    target: BuildTarget,
-) -> None:
-    """Verify only changed chunk bytes before mastering and chapter-wide QA."""
-    results: list[dict[str, object]] = []
-    for index in sorted(changed_indices):
-        if _PAUSE.fullmatch(node.chunks[index]) is not None:
-            continue
-        verification = await verify_manuscript(
-            join_parts[index].path,
-            node.chunk_sources[index].path,
-            node.chunks[index],
-            language=manifest.book.language,
-            model=manifest.short_utterances.alignment_model,
-            revision=manifest.short_utterances.alignment_revision,
-            aligner=aligner,
-            cache_root=(
-                manifest.whisper_qa.cache_directory
-                if manifest.whisper_qa.cache_enabled
-                else None
-            ),
-            token_aliases=manifest.short_utterances.alignment_alias_map,
-        )
-        results.append(
-            {
-                "chunk_id": _node_chunk_ids(node)[index],
-                "chunk_index": index + 1,
-                "audio_sha256": sha256_file(join_parts[index].path),
-                "text_sha256": hashlib.sha256(node.chunks[index].encode()).hexdigest(),
-                "accepted": verification.accepted,
-                "reason_codes": list(verification.reason_codes),
-                "diagnostic_reason_codes": list(verification.diagnostic_reason_codes),
-                "token_accuracy": verification.token_accuracy,
-                "alignment_cache": {
-                    "hits": verification.alignment_cache_hits,
-                    "misses": verification.alignment_cache_misses,
-                },
-            }
-        )
-    destination = (
-        target.output_root / "qa" / "changed-regions" / f"{node.chapter_id}.chunks.json"
-    )
-    atomic_write_json(
-        destination,
-        {
-            **runtime_metadata("whisper-changed-region-verification"),
-            "chapter_id": node.chapter_id,
-            "accepted": all(item["accepted"] for item in results),
-            "changed_chunk_count": len(results),
-            "results": results,
-        },
-    )
-    failures = sum(not bool(item["accepted"]) for item in results)
-    if failures:
-        raise BuildError(
-            f"Changed-region verification rejected {failures} chunk(s) in "
-            f"{node.chapter_id}; review {destination}"
-        )
-
-
-async def _inspect_synthesis_joins(
-    node: PlanNode,
-    *,
-    join_parts: tuple[WavJoinPart, ...],
-    aligner: WindowSpeechAligner,
-    manifest: AudiobookManifest,
-    target: BuildTarget,
-    join_indices: frozenset[int] | None = None,
-) -> None:
-    boundaries = tuple(
-        boundary
-        for boundary in wav_join_boundaries(join_parts)
-        if join_indices is None or boundary.part_index - 1 in join_indices
-    )
-    if not boundaries:
-        return
-    report = await inspect_joins(
-        node.output,
-        tuple(
-            specification
-            for boundary in boundaries
-            for specification in _boundary_join_specifications(boundary)
-        ),
-        language=manifest.book.language,
-        model=manifest.short_utterances.alignment_model,
-        revision=manifest.short_utterances.alignment_revision,
-        window_seconds=manifest.short_utterances.join_inspection_window_seconds,
-        coalesce_gap_seconds=manifest.whisper_qa.join_coalesce_gap_ms / 1_000,
-        aligner=aligner,
-    )
-    destination = target.output_root / "qa" / "joins" / f"{node.chapter_id}.joins.json"
-    value = report.to_dict()
-    value["scope"] = _join_inspection_scope(node, join_indices)
-    atomic_write_json(destination, value)
-    if not report.accepted:
-        failed = sum(not item.accepted for item in report.joins)
-        raise BuildError(
-            f"Automatic join inspection rejected {failed} join(s) in "
-            f"{node.chapter_id}; review {destination}"
-        )
-
-
-def _join_inspection_scope(
-    node: PlanNode,
-    join_indices: frozenset[int] | None,
-) -> dict[str, object]:
-    selected = (
-        tuple(range(max(0, len(node.chunks) - 1)))
-        if join_indices is None
-        else tuple(sorted(join_indices))
-    )
-    chunk_ids = _node_chunk_ids(node)
-    return {
-        "incremental": join_indices is not None,
-        "join_indices": list(selected),
-        "sources": [
-            {
-                "join_index": index,
-                "before_chunk_id": chunk_ids[index],
-                "after_chunk_id": chunk_ids[index + 1],
-                "before": _source_location_dict(node.chunk_sources[index]),
-                "after": _source_location_dict(node.chunk_sources[index + 1]),
-            }
-            for index in selected
-        ],
-    }
-
-
-def _source_location_dict(location: SourceLocation) -> dict[str, object]:
-    return {
-        "path": str(location.path),
-        "start_line": location.start_line,
-        "end_line": location.end_line,
-    }
-
-
-def _boundary_join_specifications(
-    boundary: WavJoinBoundary,
-) -> tuple[JoinSpecification, ...]:
-    kind = (
-        "explicit_pause" if boundary.adjacent_to_explicit_pause else boundary.boundary
-    )
-    previous = JoinSpecification(
-        at_seconds=boundary.previous_end_seconds,
-        boundary=f"{kind}:previous_end",
-    )
-    if boundary.at_seconds == boundary.previous_end_seconds:
-        return (previous,)
-    return (
-        previous,
-        JoinSpecification(
-            at_seconds=boundary.at_seconds,
-            boundary=f"{kind}:next_start",
-        ),
-    )
-
-
-def _node_short_utterances(
-    node: PlanNode,
-) -> tuple[ShortUtteranceMarker | None, ...]:
-    if node.chunk_short_utterances:
-        return node.chunk_short_utterances
-    return tuple(None for _ in node.chunks)
-
-
-def _node_attribution_contexts(
-    node: PlanNode,
-) -> tuple[tuple[AttributionContext, ...], ...]:
-    if node.chunk_attribution_contexts:
-        return node.chunk_attribution_contexts
-    return tuple(() for _ in node.chunks)
-
-
-def _node_chunk_ids(node: PlanNode) -> tuple[str, ...]:
-    if node.chunk_ids:
-        return node.chunk_ids
-    return tuple(
-        hashlib.sha256(
-            f"legacy-speech-chunk-v1\0{node.chapter_id}\0{chunk}".encode()
-        ).hexdigest()[:24]
-        for chunk in node.chunks
-    )
-
-
-def _node_repair_fingerprints(node: PlanNode) -> tuple[str | None, ...]:
-    if node.chunk_repair_fingerprints:
-        return node.chunk_repair_fingerprints
-    return tuple(None for _ in node.chunks)
-
-
-def _short_utterance_context(
-    node: PlanNode,
-    chunk_index: int,
-    route: ChunkRoute,
-    attribution_context: tuple[AttributionContext, ...],
-) -> tuple[str | None, str | None]:
-    previous = _neighbor_context(node, chunk_index, route, step=-1)
-    following = _neighbor_context(node, chunk_index, route, step=1)
-    before = tuple(
-        item.text
-        for item in attribution_context
-        if item.position is AttributionContextPosition.BEFORE
-    )
-    after = tuple(
-        item.text
-        for item in attribution_context
-        if item.position is AttributionContextPosition.AFTER
-    )
-    return (
-        _join_context(previous, *before),
-        _join_context(*after, following),
-    )
-
-
-def _join_context(*values: str | None) -> str | None:
-    joined = " ".join(value.strip() for value in values if value and value.strip())
-    return joined or None
-
-
-def _neighbor_context(
-    node: PlanNode,
-    chunk_index: int,
-    route: ChunkRoute,
-    *,
-    step: int,
-) -> str | None:
-    routes = node.chunk_routes
-    candidate = chunk_index + step
-    while 0 <= candidate < len(node.chunks):
-        text = node.chunks[candidate]
-        if _PAUSE.fullmatch(text) is not None:
-            return None
-        candidate_route = routes[candidate] if routes else route
-        if (
-            candidate_route.speaker == route.speaker
-            and candidate_route.profile == route.profile
-        ):
-            return text
-        candidate += step
-    return None
-
-
-def _short_utterance_fingerprint(
-    request: SpeechSynthesisRequest,
-    *,
-    recipes: tuple[CarrierRecipe, ...],
-    generation_fingerprint: str,
-    extraction_fingerprint: str,
-    evaluation_fingerprint: str,
-    aligner_fingerprint: str,
-    phoneme_policy_fingerprint: str = "disabled",
-) -> str:
-    payload = {
-        "version": 2,
-        "request": _speech_request_fingerprint(request),
-        "generation": generation_fingerprint,
-        "extraction": extraction_fingerprint,
-        "evaluation": evaluation_fingerprint,
-        "aligner": aligner_fingerprint,
-        "phoneme_policy": phoneme_policy_fingerprint,
-        "recipes": [
-            {
-                "index": recipe.candidate_index,
-                "text_sha256": hashlib.sha256(recipe.text.encode()).hexdigest(),
-                "template": recipe.template_id,
-                "position": recipe.position.value,
-                "natural": recipe.natural,
-                "seed": recipe.seed,
-            }
-            for recipe in recipes
-        ],
-    }
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
-    return hashlib.sha256(encoded).hexdigest()
-
-
-def _phoneme_policy_fingerprint(manifest: AudiobookManifest) -> str:
-    policy = manifest.whisper_qa
-    if not policy.phoneme_alignment:
-        return "disabled"
-    payload = {
-        "version": 1,
-        "backend": policy.phoneme_backend,
-        "model": policy.phoneme_model,
-        "revision": policy.phoneme_revision,
-        "language": policy.phoneme_language,
-        "minimum_confidence": policy.minimum_phoneme_confidence,
-    }
-    return hashlib.sha256(
-        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
-    ).hexdigest()
-
-
-def _short_utterance_qa_directory(
-    target: BuildTarget,
-    node: PlanNode,
-    *,
-    index: int,
-    fingerprint: str,
-    word_count: int,
-    manifest: AudiobookManifest,
-) -> Path | None:
-    policy = manifest.short_utterances
-    requires_review = policy.require_review_for_one_word and word_count == 1
-    if not (
-        policy.keep_candidates
-        or policy.failure is ShortUtteranceFailure.REVIEW
-        or requires_review
-    ):
-        return None
-    return (
-        target.output_root
-        / "qa"
-        / "short-utterances"
-        / node.chapter_id
-        / f"chunk-{index:04d}-{fingerprint[:12]}"
-    )
-
-
-async def _write_inspection_report(
-    node: PlanNode,
-    plan: BuildPlan,
-    target: BuildTarget,
-    media_semaphore: asyncio.Semaphore,
-) -> None:
-    policy = _quality_policy(target)
-
-    async def inspect(stage: BuildStage) -> AudioInspection:
-        path = _dependency_output(plan, node, stage)
-        async with media_semaphore:
-            return await run_media(inspect_audio, path, quality=policy)
-
-    try:
-        async with asyncio.TaskGroup() as tasks:
-            master = tasks.create_task(inspect(BuildStage.MASTER))
-            mp3 = tasks.create_task(inspect(BuildStage.ENCODE_MP3))
-    except ExceptionGroup as error:
-        # Keep the underlying media failure in the build journal.
-        raise error.exceptions[0] from error
-    inspected = (master.result(), mp3.result())
-    invalid = tuple(
-        issue
-        for inspection in inspected
-        if not inspection.valid
-        for issue in inspection.issues
-    )
-    if invalid:
-        raise ArtifactError(
-            f"Audio inspection failed for {node.chapter_id}: {'; '.join(invalid)}"
-        )
-    atomic_write_json(
-        node.output,
-        {
-            **runtime_metadata("audiobook-chapter-inspection"),
-            "chapter_id": node.chapter_id,
-            "inspections": [
-                inspection.to_dict(root=target.output_root) for inspection in inspected
-            ],
-        },
-    )
-
-
-def _quality_policy(target: BuildTarget) -> AudioQualityPolicy:
-    return AudioQualityPolicy(
-        minimum_loudness_lufs=target.quality_min_lufs,
-        maximum_loudness_lufs=target.quality_max_lufs,
-        maximum_true_peak_dbfs=target.quality_max_true_peak_dbfs,
-        maximum_leading_silence_seconds=target.quality_max_leading_silence_seconds,
-        maximum_trailing_silence_seconds=target.quality_max_trailing_silence_seconds,
-    )
-
-
-def _matching_artifact(
-    node: PlanNode, *, target: str, artifact_root: Path
-) -> ArtifactRecord | None:
-    try:
-        metadata = safe_child(
-            artifact_root,
-            node.output.with_suffix(f"{node.output.suffix}.artifact.json"),
-        )
-        record = load_artifact_record(metadata, root=artifact_root)
-    except ArtifactError, OSError:
-        return None
-    expected_kind = {
-        BuildStage.SYNTHESIZE: ArtifactKind.RAW,
-        BuildStage.MASTER: ArtifactKind.MASTER,
-        BuildStage.ENCODE_MP3: ArtifactKind.DELIVERY,
-        BuildStage.INSPECT: ArtifactKind.REPORT,
-        BuildStage.VERIFY_MANUSCRIPT: ArtifactKind.REPORT,
-    }[node.stage]
-    if (
-        record.fingerprint != node.fingerprint
-        or record.target != target
-        or record.id != node.id
-        or record.kind is not expected_kind
-        or record.dependencies != node.dependencies
-        or record.path != node.output.resolve()
-    ):
-        return None
-    valid, _ = verify_artifact(record)
-    return record if valid else None
-
-
-def _dependency_output(plan: BuildPlan, node: PlanNode, stage: BuildStage) -> Path:
-    by_id = {candidate.id: candidate for candidate in plan.nodes}
-    pending = list(node.dependencies)
-    visited: set[str] = set()
-    while pending:
-        dependency = pending.pop(0)
-        if dependency in visited:
-            continue
-        visited.add(dependency)
-        candidate = by_id.get(dependency)
-        if candidate is None:
-            continue
-        if candidate.stage is stage:
-            return candidate.output
-        pending.extend(candidate.dependencies)
-    raise BuildError(f"{node.id} lacks {stage.value} dependency")
-
-
-def _resolved_speech(
-    profile: BackendProfile,
-    manifest: AudiobookManifest,
-) -> tuple[
-    str,
-    int | None,
-    str | None,
-    bool,
-    Path | None,
-    ChatterboxSynthesisOptions | None,
-]:
-    options = profile.options
-    if isinstance(options, FakeOptions):
-        return profile.voice, options.sample_rate, None, False, None, None
-    if isinstance(options, ChatterboxOptions):
-        return (
-            profile.voice,
-            None,
-            None,
-            False,
-            manifest.voice(profile.voice).reference_audio,
-            ChatterboxSynthesisOptions(
-                cfg_weight=options.cfg_weight,
-                exaggeration=options.exaggeration,
-                seed=options.seed,
-                variant=options.variant,
-                model_directory=options.model_directory,
-                model_fingerprint=options.model_fingerprint,
-                temperature=options.temperature,
-                top_p=options.top_p,
-                repetition_penalty=options.repetition_penalty,
-            ),
-        )
-    return (
-        profile.voice,
-        None,
-        None,
-        False,
-        manifest.voice(profile.voice).reference_audio,
-        None,
-    )
-
-
-def _profile_device(profile: BackendProfile) -> str | None:
-    return (
-        profile.options.device
-        if isinstance(profile.options, ChatterboxOptions)
-        else None
-    )
-
-
-def _is_local_backend(backend: str) -> bool:
-    return backend.casefold() in {"local", "chatterbox", "chatterbox-local"}
-
-
-def _profile_worker_timeout(profile: BackendProfile) -> float:
-    return (
-        profile.options.worker_timeout_seconds
-        if isinstance(profile.options, ChatterboxOptions)
-        else 3_600
-    )
-
-
-def _profile_threads(profile: BackendProfile) -> int:
-    return (
-        profile.options.threads_per_process
-        if isinstance(profile.options, ChatterboxOptions)
-        else 1
-    )
-
-
-def _synthesis_sample_rate(
-    profile: BackendProfile, requested_sample_rate: int | None
-) -> int:
-    if isinstance(profile.options, ChatterboxOptions):
-        return 24_000
-    return requested_sample_rate or 16_000
-
-
 def _watermark_disclosure(profile: BackendProfile) -> str:
     if isinstance(profile.options, ChatterboxOptions):
         return (
@@ -3409,165 +2003,6 @@ def _watermark_disclosure(profile: BackendProfile) -> str:
             "PerTh watermark"
         )
     return "No Yakbox watermark is added"
-
-
-def _normalize_synthesis_chunks(
-    node: PlanNode,
-    chunk_paths: list[Path],
-    *,
-    preferred_sample_rate: int,
-) -> tuple[int, int, int]:
-    speech_paths = tuple(
-        path
-        for chunk, path in zip(node.chunks, chunk_paths, strict=True)
-        if _PAUSE.fullmatch(chunk) is None
-    )
-    if not speech_paths:
-        return 1, 2, preferred_sample_rate
-    params = tuple(_wav_params(path) for path in speech_paths)
-    if all(item == params[0] for item in params[1:]):
-        return params[0]
-    for path, shape in zip(speech_paths, params, strict=True):
-        if shape == (1, 3, preferred_sample_rate):
-            continue
-        normalized = path.with_name(f"{path.stem}.normalized.wav")
-        try:
-            master_wav(
-                path,
-                normalized,
-                sample_rate=preferred_sample_rate,
-                normalize=False,
-                overwrite=True,
-            )
-            normalized.replace(path)
-        finally:
-            normalized.unlink(missing_ok=True)
-    normalized_params = tuple(_wav_params(path) for path in speech_paths)
-    if any(item != normalized_params[0] for item in normalized_params[1:]):
-        raise ArtifactError("Could not normalize synthesized WAV chunk formats")
-    return normalized_params[0]
-
-
-def _materialize_pause_chunks(
-    node: PlanNode,
-    chunk_paths: list[Path],
-    params: tuple[int, int, int],
-) -> None:
-    channels, sample_width, sample_rate = params
-    for chunk, path in zip(node.chunks, chunk_paths, strict=True):
-        pause = _PAUSE.fullmatch(chunk)
-        if pause is not None:
-            write_silence(
-                path,
-                int(pause.group(1)),
-                sample_rate=sample_rate,
-                channels=channels,
-                sample_width=sample_width,
-            )
-
-
-def _wav_params(path: Path) -> tuple[int, int, int]:
-    try:
-        with wave.open(str(path), "rb") as source:
-            if source.getnframes() < 1:
-                raise ArtifactError(f"Synthesized WAV contains no frames: {path}")
-            return (
-                source.getnchannels(),
-                source.getsampwidth(),
-                source.getframerate(),
-            )
-    except (OSError, EOFError, wave.Error) as error:
-        raise ArtifactError(
-            f"Synthesized chunk is not a readable WAV: {path}"
-        ) from error
-
-
-def _node_boundaries(node: PlanNode) -> tuple[str, ...]:
-    if node.chunk_boundaries:
-        return node.chunk_boundaries
-    return tuple("end" for _ in node.chunks)
-
-
-def _speech_request_fingerprint(request: SpeechSynthesisRequest) -> str:
-    return speech_request_fingerprint(request)
-
-
-def _cached_chunk(workspace: Path, fingerprint: str) -> Path | None:
-    audio, metadata = _chunk_cache_paths(workspace, fingerprint)
-    if not audio.is_file() or not metadata.is_file():
-        return None
-    try:
-        raw = json.loads(metadata.read_text(encoding="utf-8"))
-        if (
-            not isinstance(raw, dict)
-            or raw.get("schema_version") != 1
-            or raw.get("fingerprint") != fingerprint
-            or raw.get("size") != audio.stat().st_size
-            or raw.get("sha256") != sha256_file(audio)
-            or not _is_readable_wav(audio)
-        ):
-            return None
-    except OSError, UnicodeDecodeError, json.JSONDecodeError:
-        return None
-    return audio
-
-
-def _store_cached_chunk(
-    workspace: Path,
-    fingerprint: str,
-    source: Path,
-    *,
-    request: SpeechSynthesisRequest | None = None,
-    synthesis_kind: str = "unknown",
-) -> None:
-    audio, metadata = _chunk_cache_paths(workspace, fingerprint)
-    audio.parent.mkdir(parents=True, exist_ok=True)
-    # Rendered staging files are immutable. Normalization replaces a staging
-    # path atomically and the chapter cleanup unlinks it after assembly.
-    if source.is_symlink():
-        copy_audio(source, audio, overwrite=True)
-    else:
-        _materialize_cached_chunk(source, audio)
-    value: dict[str, object] = {
-        "schema_version": 1,
-        "kind": "synthesis_chunk",
-        "synthesis_kind": synthesis_kind,
-        "fingerprint": fingerprint,
-        "sha256": sha256_file(audio),
-        "size": audio.stat().st_size,
-    }
-    if request is not None:
-        value["request"] = _cache_request_metadata(request)
-    atomic_write_json(metadata, value)
-
-
-def _cache_request_metadata(request: SpeechSynthesisRequest) -> dict[str, object]:
-    chatterbox = request.chatterbox
-    return {
-        "text_sha256": hashlib.sha256(request.text.encode()).hexdigest(),
-        "characters": len(request.text),
-        "backend": request.backend,
-        "backend_runtime": backend_runtime_fingerprint(request.backend),
-        "profile": request.profile,
-        "voice": request.voice,
-        "sample_rate": request.sample_rate,
-        "reference_audio_sha256": (
-            sha256_file(request.reference_audio) if request.reference_audio else None
-        ),
-        "chatterbox": chatterbox.to_dict() if chatterbox is not None else None,
-    }
-
-
-def _materialize_cached_chunk(source: Path, destination: Path) -> None:
-    try:
-        os.link(source, destination)
-    except OSError:
-        copy_audio(source, destination, overwrite=True)
-
-
-def _chunk_cache_paths(workspace: Path, fingerprint: str) -> tuple[Path, Path]:
-    root = workspace / ".yakbox" / "cache" / "synthesis" / fingerprint[:2]
-    return root / f"{fingerprint}.wav", root / f"{fingerprint}.json"
 
 
 def _previous_assembly_chunk(
@@ -3601,87 +2036,6 @@ def _previous_assembly_chunk(
     )
 
 
-def _incremental_affected_joins(
-    manifest: AudiobookManifest,
-    *,
-    target: BuildTarget,
-    node: PlanNode,
-    cache_fingerprints: tuple[str | None, ...],
-) -> frozenset[int]:
-    """Return only joins whose adjacency, audio, or boundary changed."""
-    path = assembly_manifest_path(
-        manifest.root,
-        target=target.name,
-        chapter_id=node.chapter_id,
-    )
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except OSError, json.JSONDecodeError:
-        return frozenset(range(max(0, len(node.chunks) - 1)))
-    values = raw.get("chunks") if isinstance(raw, dict) else None
-    if not isinstance(values, list):
-        return frozenset(range(max(0, len(node.chunks) - 1)))
-    old_chunks = tuple(item for item in values if isinstance(item, dict))
-    old_parts = {
-        (
-            left.get("id"),
-            left.get("cache_fingerprint"),
-            left.get("boundary"),
-            right.get("id"),
-            right.get("cache_fingerprint"),
-        )
-        for left, right in itertools.pairwise(old_chunks)
-    }
-    ids = _node_chunk_ids(node)
-    boundaries = _node_boundaries(node)
-    return frozenset(
-        index
-        for index in range(len(ids) - 1)
-        if (
-            ids[index],
-            cache_fingerprints[index],
-            boundaries[index],
-            ids[index + 1],
-            cache_fingerprints[index + 1],
-        )
-        not in old_parts
-    )
-
-
-def _incremental_changed_chunks(
-    manifest: AudiobookManifest,
-    *,
-    target: BuildTarget,
-    node: PlanNode,
-    cache_fingerprints: tuple[str | None, ...],
-) -> frozenset[int]:
-    """Return chunk indices whose identity or synthesized bytes changed."""
-    path = assembly_manifest_path(
-        manifest.root,
-        target=target.name,
-        chapter_id=node.chapter_id,
-    )
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except OSError, json.JSONDecodeError:
-        return frozenset(range(len(node.chunks)))
-    values = raw.get("chunks") if isinstance(raw, dict) else None
-    if not isinstance(values, list):
-        return frozenset(range(len(node.chunks)))
-    prior = {
-        item.get("id"): item.get("cache_fingerprint")
-        for item in values
-        if isinstance(item, dict)
-    }
-    return frozenset(
-        index
-        for index, (chunk_id, fingerprint) in enumerate(
-            zip(_node_chunk_ids(node), cache_fingerprints, strict=True)
-        )
-        if prior.get(chunk_id) != fingerprint
-    )
-
-
 def _cache_miss_reasons(
     workspace: Path,
     *,
@@ -3690,11 +2044,12 @@ def _cache_miss_reasons(
     previous: dict[str, object] | None,
     repair: str | None,
 ) -> tuple[str, ...]:
-    if repair is not None or _cached_chunk(workspace, expected) is not None:
+    audio, metadata = _chunk_cache_paths(workspace, expected)
+    issue = cache_miss_reason(audio, metadata, expected)
+    if repair is not None or issue is None:
         return ()
-    expected_audio, expected_metadata = _chunk_cache_paths(workspace, expected)
-    if expected_audio.exists() or expected_metadata.exists():
-        reasons = ("cache_entry_invalid",)
+    if issue != "cache_entry_missing":
+        reasons = ("cache_entry_invalid", issue)
     elif previous is None:
         reasons = ("not_previously_assembled",)
     else:
@@ -3737,21 +2092,6 @@ def _prior_cache_difference(
     return changed or ("context_or_qa_policy_changed",)
 
 
-def _is_readable_wav(path: Path) -> bool:
-    try:
-        wav_duration_seconds(path)
-    except ArtifactError:
-        return False
-    return True
-
-
-def _chapter(document: NormalizedDocument, chapter_id: str) -> Chapter:
-    for chapter in document.chapters:
-        if chapter.id == chapter_id:
-            return chapter
-    raise BuildError(f"Unknown planned chapter: {chapter_id}")
-
-
 def _audition_text(document: NormalizedDocument, chapter_selector: str | None) -> str:
     for chapter in document.chapters:
         if chapter_selector and (
@@ -3779,6 +2119,12 @@ def _preview_sample(text: str, profile: BackendProfile) -> str:
     return chunks[0]
 
 
+@dataclass(frozen=True, slots=True)
+class _BuildWork:
+    report: BuildPreflight
+    speech_nodes: frozenset[str]
+
+
 def _preflight_for_plan(
     manifest: AudiobookManifest,
     plan: BuildPlan,
@@ -3788,18 +2134,10 @@ def _preflight_for_plan(
     execution_nodes: tuple[PlanNode, ...] | None = None,
     from_stage: BuildStage = BuildStage.SYNTHESIZE,
     through_stage: BuildStage = BuildStage.INSPECT,
-) -> BuildPreflight:
+) -> _BuildWork:
     selected = execution_nodes if execution_nodes is not None else plan.nodes
-    reusable = {
-        node.id
-        for node in selected
-        if _matching_artifact(
-            node,
-            target=plan.target,
-            artifact_root=target.output_root,
-        )
-        is not None
-    }
+    artifacts = PlanArtifacts(plan, target.output_root)
+    reusable = {node.id for node in selected if artifacts.reusable(node) is not None}
     pending = tuple(node for node in selected if node.id not in reusable)
     pending_chapter_ids = {node.chapter_id for node in pending}
     synthesis_nodes = tuple(
@@ -3813,7 +2151,9 @@ def _preflight_for_plan(
     texts = cache_analysis.texts
     chapter_characters = {
         node.chapter_id: sum(
-            len(chunk) for chunk in node.chunks if _PAUSE.fullmatch(chunk) is None
+            len(chunk)
+            for index, chunk in enumerate(node.chunks)
+            if node.pause_milliseconds(index) is None
         )
         for node in plan.nodes
         if node.stage is BuildStage.SYNTHESIZE
@@ -3836,7 +2176,7 @@ def _preflight_for_plan(
         else 0
     )
     storage_path = _nearest_existing_parent(target.output_root)
-    return BuildPreflight(
+    report = BuildPreflight(
         target=plan.target,
         profile=plan.profile,
         planned_nodes=len(selected),
@@ -3861,13 +2201,15 @@ def _preflight_for_plan(
         affected_join_count=cache_analysis.affected_join_count,
         estimated_synthesis_characters=sum(len(text) for text in texts),
         estimated_model_loads=(
-            1 if texts and _is_local_backend(profile.backend) else 0
+            1 if texts and isinstance(profile.options, ChatterboxOptions) else 0
         ),
     )
+    return _BuildWork(report, cache_analysis.speech_nodes)
 
 
 @dataclass(frozen=True, slots=True)
 class _SynthesisCacheAnalysis:
+    speech_nodes: frozenset[str]
     texts: tuple[str, ...]
     total_chunks: int
     reusable_chunks: int
@@ -3882,35 +2224,32 @@ def _analyze_synthesis_cache(
 ) -> _SynthesisCacheAnalysis:
     texts: list[str] = []
     total = 0
+    speech_nodes: set[str] = set()
     dirty_indices: dict[str, set[int]] = {}
     for node in nodes:
-        routes = _node_routes(node, profile)
-        for index, (chunk_id, chunk, route, repair_fingerprint) in enumerate(
-            zip(
-                _node_chunk_ids(node),
-                node.chunks,
-                routes,
-                _node_repair_fingerprints(node),
-                strict=True,
-            ),
-            start=1,
-        ):
-            if _PAUSE.fullmatch(chunk) is not None:
+        for index, part in enumerate(node.iter_parts(), start=1):
+            if isinstance(part, PauseChunk):
                 continue
+            chunk_id, chunk, route, repair_fingerprint = (
+                part.id,
+                part.text,
+                part.route,
+                part.repair,
+            )
             total += 1
             if repair_fingerprint is not None:
                 dirty_indices.setdefault(node.id, set()).add(index - 1)
                 continue
-            routed_profile = _profile_from_route(manifest, route, profile)
-            request = _planned_chunk_request(
+            routed_profile = profile_from_route(manifest, route, profile)
+            request = chunk_request(
                 manifest,
-                node,
+                node.chapter_id,
                 index=index - 1,
                 chunk_id=chunk_id,
                 chunk=chunk,
                 profile=routed_profile,
             )
-            expected = _planned_chunk_cache_fingerprint(
+            expected = planned_chunk_fingerprint(
                 manifest,
                 node,
                 index=index - 1,
@@ -3925,6 +2264,7 @@ def _analyze_synthesis_cache(
                 )
                 is None
             ):
+                speech_nodes.add(node.id)
                 texts.append(chunk)
                 dirty_indices.setdefault(node.id, set()).add(index - 1)
     affected = sum(
@@ -3940,6 +2280,7 @@ def _analyze_synthesis_cache(
         if (indices := dirty_indices.get(node.id)) is not None
     )
     return _SynthesisCacheAnalysis(
+        speech_nodes=frozenset(speech_nodes),
         texts=tuple(texts),
         total_chunks=total,
         reusable_chunks=total - len(texts),
@@ -4015,6 +2356,7 @@ def _validate_stage_prerequisites(
     *,
     target: BuildTarget,
 ) -> None:
+    artifacts = PlanArtifacts(plan, target.output_root)
     selected_ids = {node.id for node in execution_nodes}
     planned = {node.id: node for node in plan.nodes}
     missing: list[str] = []
@@ -4023,15 +2365,7 @@ def _validate_stage_prerequisites(
             if dependency in selected_ids:
                 continue
             prerequisite = planned.get(dependency)
-            if (
-                prerequisite is None
-                or _matching_artifact(
-                    prerequisite,
-                    target=plan.target,
-                    artifact_root=target.output_root,
-                )
-                is None
-            ):
+            if prerequisite is None or artifacts.reusable(prerequisite) is None:
                 missing.append(f"{node.id} requires verified {dependency}")
     if missing:
         raise BuildError(
@@ -4347,10 +2681,6 @@ def _usage_dict(snapshot: HostedUsageSnapshot | None) -> dict[str, object] | Non
     }
 
 
-def _safe_error(error: Exception) -> str:
-    return str(error).replace("\n", " ")[:2048]
-
-
 def _failed_node_detail(journal: RunJournal, node_id: str) -> str | None:
     for event in reversed(journal.events()):
         if event.get("event") == "node_failed" and event.get("node_id") == node_id:
@@ -4364,27 +2694,13 @@ def _safe_name(value: str) -> str:
     return re.sub(r"[^\w-]+", "-", value.casefold()).strip("-") or "audiobook"
 
 
-def _chapter_token_aliases(
-    manifest: AudiobookManifest,
-) -> dict[str, tuple[str, ...]]:
-    short_aliases = manifest.short_utterances.alignment_alias_map
-    chapter_aliases = manifest.whisper_qa.manuscript_alias_map
-    return {
-        word: tuple(
-            dict.fromkeys(
-                (*short_aliases.get(word, ()), *chapter_aliases.get(word, ()))
-            )
-        )
-        for word in sorted(short_aliases.keys() | chapter_aliases.keys())
-    }
-
-
 def _assembly_fingerprint(
     chapters: tuple[Path, ...],
+    chapter_titles: tuple[str, ...],
     manifest: AudiobookManifest,
     target: BuildTarget,
 ) -> str:
-    digest = hashlib.sha256(b"audiobook-m4b-v2")
+    digest = hashlib.sha256(b"audiobook-m4b-v3")
     for chapter in chapters:
         digest.update(bytes.fromhex(sha256_file(chapter)))
     metadata = {
@@ -4407,6 +2723,8 @@ def _assembly_fingerprint(
             ),
         },
         "bitrate": target.m4b_bitrate,
+        "chapter_titles": chapter_titles,
+        "media_runtime": media_tool_fingerprint(),
     }
     digest.update(json.dumps(metadata, sort_keys=True).encode())
     return digest.hexdigest()

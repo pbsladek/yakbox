@@ -1,12 +1,24 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 from click.testing import CliRunner, Result
 from tests.schema_helpers import validate_contract
 
+from yakbox._files import sha256_file
+from yakbox.audiobook import synthesis
+from yakbox.audiobook.artifacts import (
+    ArtifactRecord,
+    inventory_artifacts,
+    verify_artifact,
+    write_artifact_record,
+)
+from yakbox.audiobook.assembly_manifest import AssemblyManifest
 from yakbox.cli import main
 
 
@@ -146,6 +158,12 @@ def test_cli_cleanup_requires_apply_and_trash_can_be_restored_and_purged(
     orphan = cache / "synthesis/00" / ("0" * 64 + ".wav")
     orphan.parent.mkdir(parents=True, exist_ok=True)
     orphan.write_bytes(b"unreferenced-invalid-cache")
+    metadata = orphan.with_name("0" * 63 + "1.json")
+    metadata.write_text("{}")
+    inventory = json.loads(
+        _invoke("artifacts", "cache", "inspect", metadata.stem, manifest).output
+    )["data"]
+    assert not inventory["valid"]
     before = sorted(cache.rglob("*.wav"))
     assert before
     _invoke("artifacts", "cache", "clean", manifest, "--max-bytes", "0")
@@ -155,7 +173,8 @@ def test_cli_cleanup_requires_apply_and_trash_can_be_restored_and_purged(
             "artifacts", "cache", "clean", manifest, "--max-bytes", "0", "--apply"
         ).output
     )["data"]
-    assert removed["removed"] > 0
+    assert removed["removed"] == 2
+    assert not metadata.exists()
     assert not orphan.exists()
     assert all(path.exists() for path in before if path != orphan)
 
@@ -196,14 +215,89 @@ def test_cli_build_selection_rejects_conflicting_options_before_work(
     assert not (book_workspace / ".yakbox").exists()
 
 
-def test_cli_release_manifest_can_be_compared_to_itself(book_workspace: Path) -> None:
-    manifest = str(book_workspace / "yakbox.toml")
-    _invoke("build", manifest)
+def test_cli_release_manifest_can_be_compared_to_itself(
+    built_book_workspace: Path,
+) -> None:
+    manifest = str(built_book_workspace / "yakbox.toml")
     _invoke("assemble", manifest)
     _invoke("release", "check", manifest, "--write-manifest")
-    manifests = sorted((book_workspace / "build/yakbox/release").glob("*/release.json"))
+    manifests = sorted(
+        (built_book_workspace / "build/yakbox/release").glob("*/release.json")
+    )
     assert manifests
     result = _invoke(
         "release", "diff", str(manifests[0]), str(manifests[0]), "--manifest", manifest
     )
     assert json.loads(result.output)["data"]["identical"] is True
+
+
+def test_cache_cleanup_while_build_publishes_pins(
+    book_workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest = str(book_workspace / "yakbox.toml")
+    publish = synthesis.write_assembly_manifest
+
+    def publish_after_cleanup_attempt(
+        assembly: AssemblyManifest, *, workspace: Path
+    ) -> Path:
+        command = ("artifacts", "cache", "clean", manifest, "--max-bytes", "0")
+        preview = json.loads(_invoke(*command).output)["data"]
+        assert preview["candidate_count"] == 2
+        result = subprocess.run(  # noqa: S603 - fixed CLI and temporary test project
+            [sys.executable, "-m", "yakbox", "--json", *command, "--apply"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        assert result.returncode == 1, result.stdout
+        assert "already locked" in json.loads(result.stdout)["error"]["message"]
+        return publish(assembly, workspace=workspace)
+
+    monkeypatch.setattr(
+        synthesis, "write_assembly_manifest", publish_after_cleanup_attempt
+    )
+    _invoke("build", manifest, "--stage", "synthesize")
+    cleanup = json.loads(
+        _invoke(
+            "artifacts", "cache", "clean", manifest, "--max-bytes", "0", "--apply"
+        ).output
+    )["data"]
+    assert cleanup["removed"] == 0
+    inventory = json.loads(_invoke("artifacts", "cache", "list", manifest).output)[
+        "data"
+    ]
+    assert len(inventory["entries"]) == 2
+    assert all(e["pinned"] and e["valid"] for e in inventory["entries"])
+
+
+def test_cli_repair_refuses_a_newer_artifact_record(
+    book_workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest = str(book_workspace / "yakbox.toml")
+    _invoke("build", manifest, "--through", "synthesize")
+    root = book_workspace / "build/yakbox"
+    (record,) = inventory_artifacts(root).records
+    record.path.write_bytes(record.path.read_bytes() + b"\x00\x00")
+    newer = replace(
+        record,
+        run_id="later-run",
+        fingerprint="later-inputs",
+        sha256=sha256_file(record.path),
+        size=record.path.stat().st_size,
+    )
+
+    def verify_then_publish(previous: ArtifactRecord) -> tuple[bool, str | None]:
+        outcome = verify_artifact(previous)
+        write_artifact_record(newer, root=root)
+        return outcome
+
+    monkeypatch.setattr("yakbox.cli.verify_artifact", verify_then_publish)
+    data = json.loads(
+        _invoke(
+            "artifacts", "verify", manifest, "--repair-metadata", exit_code=1
+        ).output
+    )["data"]
+    assert not data["repaired"]
+    assert "changed since verification" in data["failures"][0]["error"]
+    assert inventory_artifacts(root).records == (newer,)

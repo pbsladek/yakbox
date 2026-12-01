@@ -30,6 +30,8 @@ from yakbox.speech.alignment import (
     DecodePassEvidence,
     WindowSpeechAligner,
 )
+from yakbox.speech.artifact_codec import decode_artifact as _artifact_from_runtime
+from yakbox.speech.artifact_codec import encode_artifact as _artifact_to_runtime
 from yakbox.speech.capabilities import BackendCapabilities
 from yakbox.speech.models import (
     AudioFormat,
@@ -846,38 +848,6 @@ def _runtime_item(
         ),
         destination,
     )
-
-
-def _artifact_to_runtime(artifact: SpeechArtifact) -> dict[str, object]:
-    return {
-        "path": str(artifact.path),
-        "backend": artifact.backend,
-        "voice": artifact.voice,
-        "output_format": artifact.output_format.value,
-        "bytes_written": artifact.bytes_written,
-        "sha256": artifact.sha256,
-        "duration_seconds": artifact.duration_seconds,
-        "sample_rate": artifact.sample_rate,
-    }
-
-
-def _artifact_from_runtime(value: object) -> SpeechArtifact:
-    if not isinstance(value, dict):
-        raise BuildError("Persistent runtime synthesis item is invalid")
-    raw = cast(dict[str, object], value)
-    try:
-        return SpeechArtifact(
-            path=Path(str(raw["path"])).resolve(),
-            backend=str(raw["backend"]),
-            voice=str(raw["voice"]),
-            output_format=AudioFormat(str(raw["output_format"])),
-            bytes_written=int(cast(int, raw["bytes_written"])),
-            sha256=str(raw["sha256"]),
-            duration_seconds=_optional_float(raw.get("duration_seconds")),
-            sample_rate=_optional_int(raw.get("sample_rate")),
-        )
-    except (KeyError, TypeError, ValueError) as error:
-        raise BuildError("Persistent runtime synthesis result is invalid") from error
 
 
 def _alignment_to_dict(result: AlignmentResult) -> dict[str, object]:

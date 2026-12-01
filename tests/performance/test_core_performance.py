@@ -1,12 +1,11 @@
 from __future__ import annotations
 
-import time
-import tracemalloc
 from pathlib import Path
 from typing import cast
 
 import pytest
 import yaml
+from tests.support.benchmarks import measure_resources
 
 from yakbox.audiobook import load_manifest, normalize_sources, plan_audiobook
 from yakbox.speech.chunking import plan_text_chunks
@@ -43,18 +42,14 @@ def test_planner_300_chapter_time_and_peak_memory(tmp_path: Path) -> None:
     )
     baseline = _BASELINES["planner_300_chapters"]
 
-    tracemalloc.start()
-    started = time.perf_counter()
-    manifest = load_manifest(manifest_path)
-    document = normalize_sources(manifest.sources)
-    plan = plan_audiobook(manifest, document)
-    elapsed = time.perf_counter() - started
-    _, peak = tracemalloc.get_traced_memory()
-    tracemalloc.stop()
+    with measure_resources() as usage:
+        manifest = load_manifest(manifest_path)
+        document = normalize_sources(manifest.sources)
+        plan = plan_audiobook(manifest, document)
 
     assert len(plan.nodes) == 1_200
-    assert elapsed <= baseline["max_seconds"]
-    assert peak <= baseline["max_peak_bytes"]
+    assert usage.seconds <= baseline["max_seconds"]
+    assert usage.peak_bytes <= baseline["max_peak_bytes"]
 
 
 def test_streaming_batch_reader_time_and_peak_memory(tmp_path: Path) -> None:
@@ -65,30 +60,22 @@ def test_streaming_batch_reader_time_and_peak_memory(tmp_path: Path) -> None:
     )
     baseline = _BASELINES["stream_10000_rows"]
 
-    tracemalloc.start()
-    started = time.perf_counter()
-    characters = sum(len(row.text) for row in iter_batch_rows(script))
-    elapsed = time.perf_counter() - started
-    _, peak = tracemalloc.get_traced_memory()
-    tracemalloc.stop()
+    with measure_resources() as usage:
+        characters = sum(len(row.text) for row in iter_batch_rows(script))
 
     assert characters > 19_000_000
-    assert elapsed <= baseline["max_seconds"]
-    assert peak <= baseline["max_peak_bytes"]
+    assert usage.seconds <= baseline["max_seconds"]
+    assert usage.peak_bytes <= baseline["max_peak_bytes"]
 
 
 def test_chunking_long_text_time_and_peak_memory() -> None:
     text = "word " * 1_600_000
     baseline = _BASELINES["chunk_8000000_characters"]
 
-    tracemalloc.start()
-    started = time.perf_counter()
-    chunks = plan_text_chunks(text, 500)
-    elapsed = time.perf_counter() - started
-    _, peak = tracemalloc.get_traced_memory()
-    tracemalloc.stop()
+    with measure_resources() as usage:
+        chunks = plan_text_chunks(text, 500)
 
     assert len(chunks) == 16_000
     assert all(len(chunk.text) <= 500 for chunk in chunks)
-    assert elapsed <= baseline["max_seconds"]
-    assert peak <= baseline["max_peak_bytes"]
+    assert usage.seconds <= baseline["max_seconds"]
+    assert usage.peak_bytes <= baseline["max_peak_bytes"]

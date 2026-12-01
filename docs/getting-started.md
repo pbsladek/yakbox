@@ -86,8 +86,9 @@ the default delivery set. M4B assembly is optional.
 Use `yakbox audition` for short, isolated profile comparisons. Use
 `yakbox preview` for a bounded sample that does not mutate production state.
 Then run `yakbox build`; unchanged nodes are digest-verified and reused.
-The local Chatterbox worker stays alive for the build so the model is loaded
-once. Whisper analysis runs in a separate local worker.
+With an isolated local worker, the build releases Chatterbox after the last
+chapter that needs new speech. A shared workspace runtime follows its idle
+timeout.
 
 Add `--play` to `preview` or `audition` to open generated audio in the default
 desktop player. For example:

@@ -468,6 +468,18 @@ def _parse_sources(
     return _paths(sources_raw, root)
 
 
+def _validate_output_roots(targets: tuple[BuildTarget, ...]) -> None:
+    for index, first in enumerate(targets):
+        for other in targets[index + 1 :]:
+            if first.output_root.is_relative_to(
+                other.output_root
+            ) or other.output_root.is_relative_to(first.output_root):
+                raise ValidationError(
+                    f"Targets {first.name!r} and {other.name!r} "
+                    "have overlapping output roots"
+                )
+
+
 def _validate_manifest_references(
     root: Path,
     sources: tuple[Path, ...],
@@ -475,6 +487,7 @@ def _validate_manifest_references(
     profiles: tuple[BackendProfile, ...],
     targets: tuple[BuildTarget, ...],
 ) -> None:
+    _validate_output_roots(targets)
     for target in targets:
         if target.output_root == root:
             raise ValidationError("A target output_root cannot be the workspace root")

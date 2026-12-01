@@ -157,6 +157,7 @@ worker_timeout_seconds = 600
 
 [profiles.andy-minter]
 backend = "chatterbox-local"
+executor = "local-process"
 voice = "andy-minter"
 device = "cpu"
 cfg_weight = 0.2

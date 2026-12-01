@@ -8,6 +8,7 @@ from typing import cast
 
 from yakbox._files import atomic_write_json, safe_child, sha256_file
 from yakbox.audio import inspect_audio
+from yakbox.audiobook.journal import OUTPUT_LOCK_NAME, output_lock
 from yakbox.contracts import runtime_metadata, schema_uri
 from yakbox.errors import ArtifactError
 
@@ -45,6 +46,7 @@ class ArtifactRecord:
     reference_audio_sha256: str | None = None
     reference_rights_basis: str | None = None
     watermark_disclosure: str | None = None
+    master_sha256: str | None = None
 
     def to_dict(self, *, root: Path) -> dict[str, object]:
         """Serialize artifact identity relative to its managed root."""
@@ -79,8 +81,12 @@ class InventoryReport:
         }
 
 
+def _metadata_path(audio_or_report: Path) -> Path:
+    return audio_or_report.with_suffix(f"{audio_or_report.suffix}.artifact.json")
+
+
 def write_artifact_record(record: ArtifactRecord, *, root: Path) -> Path:
-    metadata_path = record.path.with_suffix(f"{record.path.suffix}.artifact.json")
+    metadata_path = _metadata_path(record.path)
     atomic_write_json(metadata_path, record.to_dict(root=root))
     return metadata_path
 
@@ -115,6 +121,7 @@ def load_artifact_record(path: Path, *, root: Path) -> ArtifactRecord:
             run_id=_required_text(raw, "run_id"),
             protected=protected,
             dependencies=_string_list(raw, "dependencies"),
+            master_sha256=_optional_text(raw, "master_sha256"),
             media_type=_optional_text(raw, "media_type"),
             logical_voice=_optional_text(raw, "logical_voice"),
             logical_voices=_string_list(raw, "logical_voices"),
@@ -165,6 +172,22 @@ def repair_artifact_metadata(
     root: Path,
 ) -> ArtifactRecord:
     """Explicitly accept current artifact bytes and refresh digest metadata."""
+    with output_lock(root):
+        path = safe_child(root, record.path)
+        try:
+            current = load_artifact_record(
+                safe_child(root, _metadata_path(path)), root=root
+            )
+        except OSError as error:
+            raise ArtifactError(
+                f"Cannot recheck artifact metadata for {path}"
+            ) from error
+        if current != replace(record, path=path):
+            raise ArtifactError(f"Artifact metadata changed since verification: {path}")
+        return _repair_artifact_metadata(current, root=root)
+
+
+def _repair_artifact_metadata(record: ArtifactRecord, *, root: Path) -> ArtifactRecord:
     if not record.path.is_file() or record.path.stat().st_size == 0:
         raise ArtifactError(f"Cannot repair missing or empty artifact: {record.path}")
     if record.media_type == "application/json":
@@ -207,6 +230,7 @@ def inventory_artifacts(root: Path) -> InventoryReport:
     files = (
         {path for path in root.rglob("*") if path.is_file()} if root.exists() else set()
     )
+    files.discard(root / OUTPUT_LOCK_NAME)
     unknown = tuple(sorted(files - managed))
     return InventoryReport(
         root=root,
@@ -220,11 +244,9 @@ def inventory_artifacts(root: Path) -> InventoryReport:
 def _validate_record_fields(record: ArtifactRecord, metadata_path: Path) -> None:
     if not record.id or not record.target or not record.run_id:
         raise ArtifactError(f"Artifact identity is incomplete: {metadata_path}")
-    if (
-        record.size < 0
-        or len(record.sha256) != SHA256_HEX_LENGTH
-        or any(character not in "0123456789abcdef" for character in record.sha256)
-    ):
+    if record.master_sha256 is not None and not _valid_digest(record.master_sha256):
+        raise ArtifactError(f"Artifact master digest is invalid: {metadata_path}")
+    if record.size < 0 or not _valid_digest(record.sha256):
         raise ArtifactError(f"Artifact size or digest is invalid: {metadata_path}")
     expected_media = {
         ArtifactKind.RAW: "audio/wav",
@@ -238,3 +260,9 @@ def _validate_record_fields(record: ArtifactRecord, metadata_path: Path) -> None
         raise ArtifactError(
             f"Artifact media type conflicts with its managed kind: {metadata_path}"
         )
+
+
+def _valid_digest(value: str) -> bool:
+    return len(value) == SHA256_HEX_LENGTH and all(
+        c in "0123456789abcdef" for c in value
+    )

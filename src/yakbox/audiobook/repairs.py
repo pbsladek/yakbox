@@ -9,7 +9,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import cast
 
-from yakbox._files import atomic_write_json, safe_child, sha256_file
+from yakbox._files import atomic_output_path, atomic_write_json, safe_child, sha256_file
+from yakbox.audiobook.journal import file_lock
 from yakbox.contracts import runtime_metadata, schema_uri
 from yakbox.errors import ArtifactError, ValidationError
 
@@ -193,26 +194,28 @@ def install_approved_repairs(
     chunk_ids = tuple(item.chunk_id for item in installs)
     if len(chunk_ids) != len(set(chunk_ids)):
         raise ValidationError("Repair approval batch contains duplicate chunk IDs")
+    workspace = workspace.resolve()
     prepared = tuple(_prepare_approved_repair(workspace, item) for item in installs)
-    replaced = set(chunk_ids)
-    existing = [
-        item
-        for item in load_approved_repairs(workspace, target)
-        if item.chunk_id not in replaced
-    ]
-    existing.extend(prepared)
-    path = approved_repairs_path(workspace, target)
-    atomic_write_json(
-        path,
-        {
-            **runtime_metadata("audiobook-repairs"),
-            "target": target,
-            "repairs": [
-                item.to_dict(workspace=workspace)
-                for item in sorted(existing, key=lambda value: value.chunk_id)
-            ],
-        },
-    )
+    path = safe_child(workspace, approved_repairs_path(workspace, target))
+    with file_lock(safe_child(workspace, path.with_suffix(".lock")), wait=True):
+        replaced = set(chunk_ids)
+        existing = [
+            item
+            for item in load_approved_repairs(workspace, target)
+            if item.chunk_id not in replaced
+        ]
+        existing.extend(prepared)
+        atomic_write_json(
+            path,
+            {
+                **runtime_metadata("audiobook-repairs"),
+                "target": target,
+                "repairs": [
+                    item.to_dict(workspace=workspace)
+                    for item in sorted(existing, key=lambda value: value.chunk_id)
+                ],
+            },
+        )
     return prepared
 
 
@@ -228,10 +231,15 @@ def _prepare_approved_repair(
         raise ArtifactError(f"Repair candidate is missing: {candidate_audio}")
     audio_sha256 = sha256_file(candidate_audio)
     repair_root = workspace.resolve() / ".yakbox" / "cache" / "repairs"
-    destination = repair_root / audio_sha256[:2] / f"{audio_sha256}.wav"
+    destination = safe_child(
+        workspace, repair_root / audio_sha256[:2] / f"{audio_sha256}.wav"
+    )
     destination.parent.mkdir(parents=True, exist_ok=True)
     if not destination.exists():
-        shutil.copyfile(candidate_audio, destination)
+        with atomic_output_path(destination, overwrite=True) as staged:
+            shutil.copyfile(candidate_audio, staged)
+            if sha256_file(staged) != audio_sha256:
+                raise ArtifactError("Repair candidate changed during approval")
     if sha256_file(destination) != audio_sha256:
         raise ArtifactError("Approved repair cache copy failed digest verification")
     return ApprovedRepair(

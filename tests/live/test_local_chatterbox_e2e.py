@@ -3,7 +3,6 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
-import math
 import os
 import re
 import shutil
@@ -20,19 +19,21 @@ from typing import cast
 
 import pytest
 
-import yakbox.audiobook.build as build_module
 from tests.narration_review import (
     narration_review_issues,
     narration_review_template,
 )
+from tests.support.narration_qa import (
+    chunk_timeline,
+    duration_within_qa_bounds,
+    has_required_silence_boundaries,
+    integer,
+    number,
+    splice_step_dbfs,
+)
 from yakbox._files import sha256_file
 from yakbox.audio.inspect import AudioQualityPolicy, inspect_audio
-from yakbox.audiobook.assembly_manifest import (
-    assembly_manifest_path,
-    load_assembly_manifest,
-)
 from yakbox.audiobook.manifest import load_manifest
-from yakbox.audiobook.planner import plan_audiobook
 from yakbox.audiobook.sources import (
     SpeechSegment,
     apply_pronunciations,
@@ -117,7 +118,7 @@ def test_cli_plan_exposes_narration_boundaries(local_e2e: LocalE2EResult) -> Non
 
     assert set(cast(list[str], qa["required_boundaries"])) <= boundaries
     assert all(
-        _integer(chunk["characters"]) <= _integer(qa["max_chunk_characters"])
+        integer(chunk["characters"]) <= integer(qa["max_chunk_characters"])
         for chunk in chunks
     )
     assert all(
@@ -187,28 +188,28 @@ def test_qa_package_preserves_audio_metrics_and_human_review_contract(
     assert report["schema_version"] == 1
     assert report["manual_review_status"] == "not_reviewed"
     assert len(audio) == len(cast(list[str], qa["profiles"])) * len(passages) + 3
-    assert all(_duration_within_qa_bounds(item, automated) for item in audio)
+    assert all(duration_within_qa_bounds(item, automated) for item in audio)
     assert all(
         item["integrated_loudness_lufs"] is not None
         and item["true_peak_dbfs"] is not None
-        and _number(item["true_peak_dbfs"])
-        <= _number(automated["maximum_true_peak_dbfs"])
+        and number(item["true_peak_dbfs"])
+        <= number(automated["maximum_true_peak_dbfs"])
         for item in audio
     )
     assert all(
-        _number(automated["minimum_words_per_minute"])
-        <= _number(item["estimated_words_per_minute"])
-        <= _number(automated["maximum_words_per_minute"])
+        number(automated["minimum_words_per_minute"])
+        <= number(item["estimated_words_per_minute"])
+        <= number(automated["maximum_words_per_minute"])
         for item in audio
     )
     assert all(
-        _number(automated["minimum_loudness_lufs"])
-        <= _number(item["integrated_loudness_lufs"])
-        <= _number(automated["maximum_loudness_lufs"])
+        number(automated["minimum_loudness_lufs"])
+        <= number(item["integrated_loudness_lufs"])
+        <= number(automated["maximum_loudness_lufs"])
         for item in audio
     )
     assert all(
-        _number(item[edge]) <= _number(automated["maximum_edge_silence_seconds"])
+        number(item[edge]) <= number(automated["maximum_edge_silence_seconds"])
         for item in audio
         for edge in ("leading_silence_seconds", "trailing_silence_seconds")
     )
@@ -217,7 +218,7 @@ def test_qa_package_preserves_audio_metrics_and_human_review_contract(
     silence_windows = cast(list[dict[str, object]], report["silence_windows"])
     audition_inputs = cast(dict[str, dict[str, object]], report["audition_inputs"])
     assert len(timeline) == len(_synthesis_chunks(local_e2e.plan))
-    assert _number(assembly["duration_delta_ms"]) <= 1.0
+    assert number(assembly["duration_delta_ms"]) <= 1.0
     assert any(
         item["boundary"] == "sentence" and item["pause_after_ms"] == 100
         for item in timeline
@@ -228,34 +229,34 @@ def test_qa_package_preserves_audio_metrics_and_human_review_contract(
     )
     assert any(
         item["boundary"] == "explicit_pause"
-        and round(_number(item["audio_duration_seconds"]) * 1_000) == 450
+        and round(number(item["audio_duration_seconds"]) * 1_000) == 450
         for item in timeline
     )
-    assert _has_required_silence_boundaries(
+    assert has_required_silence_boundaries(
         silence_windows, cast(list[str], qa["required_boundaries"])
     )
     assert all(item["all_samples_silent"] is True for item in silence_windows)
     assert all(
-        _number(item[edge]) <= _number(automated["maximum_splice_step_dbfs"])
+        number(item[edge]) <= number(automated["maximum_splice_step_dbfs"])
         for item in silence_windows
         for edge in ("start_step_dbfs", "end_step_dbfs")
     )
     speech_timeline = [item for item in timeline if item["kind"] == "speech"]
     assert all(
-        _number(item["estimated_words_per_minute"])
-        <= _number(automated["maximum_words_per_minute"])
+        number(item["estimated_words_per_minute"])
+        <= number(automated["maximum_words_per_minute"])
         and (
-            _integer(item["spoken_words"])
-            < _integer(automated["minimum_chunk_words_for_pace"])
-            or _number(item["estimated_words_per_minute"])
-            >= _number(automated["minimum_words_per_minute"])
+            integer(item["spoken_words"])
+            < integer(automated["minimum_chunk_words_for_pace"])
+            or number(item["estimated_words_per_minute"])
+            >= number(automated["minimum_words_per_minute"])
         )
         for item in speech_timeline
     )
     assert set(audition_inputs) == {item.id for item in passages}
     assert all(
         item["pronunciation_rules_changed_text"] is False
-        and _integer(item["normalized_spoken_words"]) == _integer(item["written_words"])
+        and integer(item["normalized_spoken_words"]) == integer(item["written_words"])
         for item in audition_inputs.values()
     )
     assert local_e2e.review_path.is_file()
@@ -351,18 +352,6 @@ def _command_data(payload: dict[str, object]) -> dict[str, object]:
     return cast(dict[str, object], payload["data"])
 
 
-def _integer(value: object) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
-        pytest.fail(f"Expected integer QA value, received {value!r}")
-    return value
-
-
-def _number(value: object) -> float:
-    if isinstance(value, bool) or not isinstance(value, int | float):
-        pytest.fail(f"Expected numeric QA value, received {value!r}")
-    return float(value)
-
-
 def _qa_config(workspace: Path) -> dict[str, object]:
     return cast(
         dict[str, object],
@@ -455,10 +444,8 @@ def _write_qa_package(
         )
         for path in audio_paths
     ]
-    chunk_timeline, assembly = _chunk_timeline(workspace)
-    silence_windows = _silence_windows(
-        workspace / str(assembly["raw_path"]), chunk_timeline
-    )
+    timeline, assembly = chunk_timeline(workspace)
+    silence_windows = _silence_windows(workspace / str(assembly["raw_path"]), timeline)
     report = {
         "schema_version": 1,
         "created_at": datetime.now(UTC).isoformat(),
@@ -473,7 +460,7 @@ def _write_qa_package(
             "resumed_build": resumed,
         },
         "chunks": _synthesis_chunks(plan),
-        "chunk_timeline": chunk_timeline,
+        "chunk_timeline": timeline,
         "assembly": assembly,
         "silence_windows": silence_windows,
         "audition_inputs": {
@@ -491,7 +478,7 @@ def _write_qa_package(
     )
     review_path = package / "listening-review.md"
     review_path.write_text(
-        _listening_review(workspace, qa, audio, chunk_timeline, silence_windows),
+        _listening_review(workspace, qa, audio, timeline, silence_windows),
         encoding="utf-8",
     )
     structured_review_path = package / "listening-review.toml"
@@ -544,22 +531,6 @@ def _spoken_word_count(workspace: Path) -> int:
         for item in chapter.segments
         if isinstance(item, SpeechSegment)
     )
-
-
-def _duration_within_qa_bounds(
-    item: dict[str, object], automated: dict[str, object]
-) -> bool:
-    duration = _number(item["duration_seconds"])
-    return duration >= _number(automated["minimum_clip_seconds"]) and (
-        item["kind"] != "audition"
-        or duration <= _number(automated["maximum_clip_seconds"])
-    )
-
-
-def _has_required_silence_boundaries(
-    windows: list[dict[str, object]], required: list[str]
-) -> bool:
-    return set(required).issubset(item["boundary"] for item in windows)
 
 
 def _audio_evidence(
@@ -617,95 +588,6 @@ def _audio_kind(path: Path) -> str:
     return "unknown"
 
 
-def _chunk_timeline(
-    workspace: Path,
-) -> tuple[list[dict[str, object]], dict[str, object]]:
-    manifest = load_manifest(workspace / "yakbox.toml")
-    document = normalize_sources(
-        manifest.sources,
-        pronunciations=manifest.pronunciations,
-        max_pause_ms=manifest.max_pause_ms,
-        strip_attribution_tags=manifest.dialogue.strip_attribution_tags,
-        dialogue_routes=manifest.dialogue.routes,
-        expressive_tag_handling=manifest.dialogue.expressive_tag_handling,
-        retain_first_attribution_per_scene=(
-            manifest.dialogue.retain_first_attribution_per_scene
-        ),
-    )
-    plan = plan_audiobook(manifest, document)
-    node = next(item for item in plan.nodes if item.stage == "synthesize")
-    assembly = load_assembly_manifest(
-        assembly_manifest_path(
-            workspace, target=plan.target, chapter_id=node.chapter_id
-        ),
-        workspace=workspace,
-    )
-    assert assembly["synthesis_fingerprint"] == node.fingerprint
-    chunks = cast(list[dict[str, object]], assembly["chunks"])
-    timeline = [
-        _timeline_row(workspace, chunk, text)
-        for chunk, text in zip(chunks, node.chunks, strict=True)
-    ]
-    raw = workspace / str(assembly["raw_audio"])
-    actual_duration = _wav_duration(raw)
-    planned_duration = (
-        _integer(chunks[-1]["end_frame"])
-        + _integer(chunks[-1]["inserted_pause_after_frames"])
-    ) / _integer(assembly["sample_rate"])
-    return timeline, {
-        "raw_path": raw.relative_to(workspace).as_posix(),
-        "planned_duration_seconds": round(planned_duration, 6),
-        "actual_duration_seconds": round(actual_duration, 6),
-        "duration_delta_ms": round(abs(actual_duration - planned_duration) * 1_000, 6),
-    }
-
-
-def _timeline_row(
-    workspace: Path, chunk: dict[str, object], text: str
-) -> dict[str, object]:
-    assert chunk["text_sha256"] == hashlib.sha256(text.encode()).hexdigest()
-    rate = _integer(chunk["sample_rate"])
-    start_frame = _integer(chunk["start_frame"])
-    end_frame = _integer(chunk["end_frame"])
-    pause_frames = _integer(chunk["inserted_pause_after_frames"])
-    duration = (end_frame - start_frame) / rate
-    words = len(text.split()) if chunk["kind"] == "speech" else 0
-    fingerprint = chunk.get("cache_fingerprint")
-    cached = (
-        build_module._cached_chunk(workspace, fingerprint)
-        if isinstance(fingerprint, str)
-        else None
-    )
-    return {
-        "index": chunk["index"],
-        "kind": chunk["kind"],
-        "speaker": chunk["speaker"],
-        "profile": chunk["profile"],
-        "characters": chunk["characters"],
-        "boundary": chunk["boundary"],
-        "source": chunk["source"],
-        "start_frame": start_frame,
-        "end_frame": end_frame,
-        "pause_frames": pause_frames,
-        "start_seconds": round(start_frame / rate, 6),
-        "end_seconds": round(end_frame / rate, 6),
-        "audio_duration_seconds": round(duration, 6),
-        "spoken_words": words,
-        "estimated_words_per_minute": round(words * 60 / duration, 2)
-        if words
-        else None,
-        "pause_after_ms": round(pause_frames * 1_000 / rate),
-        "next_start_seconds": round((end_frame + pause_frames) / rate, 6),
-        "cache_sha256": sha256_file(cached) if cached is not None else None,
-        "audio_sha256": chunk["audio_sha256"],
-    }
-
-
-def _wav_duration(path: Path) -> float:
-    with wave.open(str(path), "rb") as audio:
-        return audio.getnframes() / audio.getframerate()
-
-
 def _silence_windows(
     raw: Path, chunk_timeline: list[dict[str, object]]
 ) -> list[dict[str, object]]:
@@ -717,10 +599,10 @@ def _silence_windows(
         silent_sample = b"\x80" if sample_width == 1 else b"\0" * sample_width
         for item in chunk_timeline:
             explicit = item["kind"] == "explicit_pause"
-            end_frame = _integer(item["end_frame"])
-            start_frame = _integer(item["start_frame"]) if explicit else end_frame
+            end_frame = integer(item["end_frame"])
+            start_frame = integer(item["start_frame"]) if explicit else end_frame
             frames = (
-                end_frame - start_frame if explicit else _integer(item["pause_frames"])
+                end_frame - start_frame if explicit else integer(item["pause_frames"])
             )
             if not frames:
                 continue
@@ -735,38 +617,11 @@ def _silence_windows(
                     "milliseconds": round(frames * 1_000 / sample_rate),
                     "frames": frames,
                     "all_samples_silent": content == expected,
-                    "start_step_dbfs": _splice_step_dbfs(audio, start_frame),
-                    "end_step_dbfs": _splice_step_dbfs(audio, start_frame + frames),
+                    "start_step_dbfs": splice_step_dbfs(audio, start_frame),
+                    "end_step_dbfs": splice_step_dbfs(audio, start_frame + frames),
                 }
             )
     return evidence
-
-
-def _splice_step_dbfs(audio: wave.Wave_read, frame: int) -> float:
-    if frame <= 0 or frame >= audio.getnframes():
-        return -120.0
-    audio.setpos(frame - 1)
-    content = audio.readframes(2)
-    width = audio.getsampwidth()
-    channels = audio.getnchannels()
-    samples = _pcm_samples(content, width)
-    difference = max(
-        abs(samples[channel] - samples[channel + channels])
-        for channel in range(channels)
-    )
-    if difference == 0:
-        return -120.0
-    full_scale = (1 << (width * 8 - 1)) - 1
-    return round(20 * math.log10(difference / full_scale), 2)
-
-
-def _pcm_samples(content: bytes, width: int) -> tuple[int, ...]:
-    signed = width != 1
-    offset = 128 if width == 1 else 0
-    return tuple(
-        int.from_bytes(content[index : index + width], "little", signed=signed) - offset
-        for index in range(0, len(content), width)
-    )
 
 
 def _listening_review(
@@ -898,19 +753,19 @@ def _audio_review_label(item: dict[str, object]) -> str:
 def _join_review_row(item: dict[str, object]) -> str:
     explicit = item["kind"] == "explicit_pause"
     timestamp = (
-        _number(item["start_seconds"]) if explicit else _number(item["end_seconds"])
+        number(item["start_seconds"]) if explicit else number(item["end_seconds"])
     )
     silence_ms = (
-        round(_number(item["audio_duration_seconds"]) * 1_000)
+        round(number(item["audio_duration_seconds"]) * 1_000)
         if explicit
-        else _integer(item["pause_after_ms"])
+        else integer(item["pause_after_ms"])
     )
     source = cast(dict[str, object], item["source"])
-    words = _integer(item["spoken_words"])
+    words = integer(item["spoken_words"])
     words_per_minute = item["estimated_words_per_minute"]
-    cadence = "—" if words_per_minute is None else f"{_number(words_per_minute):.2f}"
+    cadence = "—" if words_per_minute is None else f"{number(words_per_minute):.2f}"
     return (
-        f"| {_integer(item['index'])} | {timestamp:.2f} s | {item['boundary']} | "
+        f"| {integer(item['index'])} | {timestamp:.2f} s | {item['boundary']} | "
         f"{words} | {cadence} | {silence_ms} ms | "
         f"{source['path']}:{source['start_line']} |"
     )
@@ -919,8 +774,8 @@ def _join_review_row(item: dict[str, object]) -> str:
 def _splice_review_row(item: dict[str, object]) -> str:
     silent = "yes" if item["all_samples_silent"] is True else "no"
     return (
-        f"| {item['boundary']} | {_number(item['start_seconds']):.2f} s | "
-        f"{_integer(item['milliseconds'])} ms | "
-        f"{_number(item['start_step_dbfs']):.1f} dBFS | "
-        f"{_number(item['end_step_dbfs']):.1f} dBFS | {silent} |"
+        f"| {item['boundary']} | {number(item['start_seconds']):.2f} s | "
+        f"{integer(item['milliseconds'])} ms | "
+        f"{number(item['start_step_dbfs']):.1f} dBFS | "
+        f"{number(item['end_step_dbfs']):.1f} dBFS | {silent} |"
     )

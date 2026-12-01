@@ -9,13 +9,13 @@ from typing import cast
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from tests.unit.test_speech_analysis_contracts import (
+from tests.support.speech_analysis import (
     SHA_A,
     SHA_B,
     SHA_C,
-    _alignment,
-    _recognition,
-    _write_wav,
+    make_forced_alignment,
+    make_recognition,
+    write_audio_span,
 )
 
 from yakbox.errors import SpeechAnalysisError, ValidationError, WorkerProtocolError
@@ -52,7 +52,12 @@ def _worker(root: Path, family: str = "whisper") -> IsolatedAnalysisWorker:
 
 def _request() -> RecognitionManyWorkerRequest:
     item = RecognitionBatchItem(
-        0, SHA_C, "window.wav", SHA_A, "en", _recognition("whisper", ("hello",)).span
+        0,
+        SHA_C,
+        "window.wav",
+        SHA_A,
+        "en",
+        make_recognition("whisper", ("hello",)).span,
     )
     return RecognitionManyWorkerRequest(
         "request-1", "batch-1", "whisper", SHA_B, 1000, (item,)
@@ -65,7 +70,7 @@ def _success() -> WorkerItemSuccess:
         "batch-1",
         0,
         SHA_C,
-        _recognition("whisper", ("hello",)),
+        make_recognition("whisper", ("hello",)),
         OperationMetrics(16000, 16000, 1, 1, None, False, 1),
     )
 
@@ -185,9 +190,9 @@ async def test_forced_aligner_client_preserves_exact_materialized_audio_identity
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     audio = tmp_path / "window.wav"
-    span = _write_wav(audio)
+    span = write_audio_span(audio)
     worker = _worker(tmp_path, "qwen")
-    evidence = _alignment(span)
+    evidence = make_forced_alignment(span)
     request = AsyncMock(return_value=WorkerSuccess("force-align-1", evidence))
     monkeypatch.setattr(worker, "request", request)
     aligner = WorkerBackedForcedAligner(
@@ -236,7 +241,7 @@ async def test_forced_aligner_client_rejects_failures_and_wrong_evidence_types(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, response: AnalysisWorkerResponse
 ) -> None:
     audio = tmp_path / "window.wav"
-    _write_wav(audio)
+    write_audio_span(audio)
     worker = _worker(tmp_path, "qwen")
     monkeypatch.setattr(worker, "request", AsyncMock(return_value=response))
     aligner = WorkerBackedForcedAligner(

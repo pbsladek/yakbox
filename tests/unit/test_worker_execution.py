@@ -10,14 +10,14 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from tests.unit.test_speech_analysis_contracts import (
+from tests.support.speech_analysis import (
     SHA_A,
     SHA_B,
     SHA_C,
-    _alignment,
-    _FakeFactory,
-    _recognition,
-    _write_wav,
+    FakeEngineFactory,
+    make_forced_alignment,
+    make_recognition,
+    write_audio_span,
 )
 
 import yakbox.speech.analysis_worker as worker
@@ -53,17 +53,17 @@ def _application(root: Path) -> worker.AnalysisWorkerApplication:
     return worker.AnalysisWorkerApplication(
         family="qwen",
         audio_root=root,
-        factory=_FakeFactory(
+        factory=FakeEngineFactory(
             FakeSpeechRecognizer(
                 SHA_B,
-                lambda _path, _language, span: _recognition(
+                lambda _path, _language, span: make_recognition(
                     "qwen", ("hello",), span=span
                 ),
             ),
             FakeForcedAligner(
                 SHA_C,
-                lambda _path, _text, _language, _purpose, _verified, span: _alignment(
-                    span
+                lambda _path, _text, _language, _purpose, _verified, span: (
+                    make_forced_alignment(span)
                 ),
             ),
         ),
@@ -75,7 +75,7 @@ async def test_forced_alignment_batch_isolates_corrupt_audio_and_reuses_model(
     tmp_path: Path,
 ) -> None:
     audio = tmp_path / "clip.wav"
-    span = _write_wav(audio)
+    span = write_audio_span(audio)
     application = _application(tmp_path)
     good = ForcedAlignmentBatchItem(
         1,
@@ -115,7 +115,7 @@ async def test_forced_alignment_batch_isolates_corrupt_audio_and_reuses_model(
 async def test_expired_analysis_batch_reports_every_item_without_loading_models(
     tmp_path: Path,
 ) -> None:
-    span = _write_wav(tmp_path / "clip.wav")
+    span = write_audio_span(tmp_path / "clip.wav")
     item = ForcedAlignmentBatchItem(
         0,
         SHA_A,

@@ -221,7 +221,7 @@ class _GitHub:
         raise ReleasePreflightError("Timed out waiting for the release merge queue")
 
     def manifest_version(self, commit: str) -> str:
-        # gh api has no --repo option; keep the repository in its fixed endpoint.
+        # gh api requires the repository in the endpoint.
         output = self.runner(
             (
                 self.executable,

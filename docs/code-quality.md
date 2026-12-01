@@ -1,9 +1,5 @@
 # Code quality standard
 
-Yakbox favors code that is easy to change safely over code that is merely
-compact. A change is ready when its behavior is covered, its failure modes are
-explicit, and the standard checks pass without broad exemptions.
-
 ## Required checks
 
 Run these commands from the repository root:
@@ -45,41 +41,13 @@ analysis workers before a merge.
 Wheel and source installs must print the package version and the build commit
 with `yakbox --version`, matching the commit tested by CI.
 
-Dependabot checks all four uv projects and pinned GitHub Actions weekly.
-Dependency upgrades should arrive through pull requests and pass `CI gate`.
-Google Release Please maintains the release PR, version, and changelog from
-Conventional Commits. Release preparation refreshes `uv.lock` with uv and
-rebuilds the packaged worker before explicitly dispatching CI on that head.
-Preparation takes the PR number directly from the action output. A fallback
-uses the pull-request API rather than GitHub's eventually consistent search.
-The fallback paginates the API. A merged release awaiting publication is a
-normal handoff: preparation reports a notice and defers the next PR. Successful
-publication to both GitHub and PyPI marks the release PR as tagged before
-dispatching preparation for changes now on `main`. `make release` joins a
-queued or running publication, including a dispatch still becoming visible, before considering
-a retry of a failed publication.
-The package job uses `uv run --locked` so a stale lock fails before uv can
-modify the checkout and obscure the cause with a dirty-worktree error.
-Quality, test, and release build jobs check lock freshness before installing
-or running project tools, so an implicit uv refresh cannot hide a stale lock.
-`make release` waits for that CI, merges with an exact head check under normal
-repository rules, and waits for checked GitHub and PyPI publication. Published
-tags remain immutable. Both destinations receive the same tested distributions;
-a failed or partial upload leaves the release pending. Retries verify existing
-file hashes and retain an existing tag’s commit. TestPyPI is not part of the
-release process.
-
-Release decisions live in tested Python helpers. A shared composite action
-downloads and verifies artifacts for both publishers and the completion job.
-Run titles show the release version or preparation stage; the CLI tracks
-dispatches by GitHub run ID rather than embedding UUIDs in workflow names.
-Worker packaging tests check that each adapter is exactly pinned, matches its
-frozen lockfile, and stays isolated from the other adapter families. They read
-the version from the packaged project so a dependency update does not require
-editing an old version assertion in the test.
-Qualified model-loader versions and the reviewed Hugging Face Hub API range
-remain pinned; changing them also requires the speech-analysis qualification
-workflow. Transitive updates do not establish narration quality.
+Dependabot checks the root project, the three worker projects, and pinned
+GitHub Actions. CI checks lock freshness before project tools can update a
+lockfile. Worker tests verify each adapter's exact pin, frozen dependency
+graph, and isolation. Changes to qualified model loaders also require
+[speech-analysis qualification](speech-analysis-qualification.md).
+For release preparation, retries, and publication, see
+[Installing and releasing Yakbox](installing-and-releasing.md).
 
 Update dependencies with `uv lock --upgrade`, then run
 `uv lock --project src/yakbox/runtimes/FAMILY --upgrade` for each worker.
@@ -97,6 +65,8 @@ request and release. The contracts in `pyproject.toml` enforce that:
 - speech models, capabilities, and guardrails do not depend on concrete local backends;
 - audio processing does not depend on audiobook orchestration, diagnostics,
   speech, or concrete backends;
+- the manifest, planner, and synthesis cache stay independent of build execution
+  and repair orchestration;
 - imports within the audio, audiobook, diagnostics, and speech packages
   remain acyclic.
 
@@ -209,15 +179,35 @@ order unless ordering is itself part of the behavior. Use temporary workspaces,
 fixed clocks or injected randomness where needed, and bounded asynchronous
 operations.
 
+### Running and organizing tests
+
+Use `uv run pytest tests/unit` for component and contract tests, and
+`uv run pytest tests/integration` for CLI, build, and process workflows.
+A plain `uv run pytest` collects both. To inspect slow calls and fixture
+setup, use `uv run pytest --durations=10`. CI and release runs print the same
+timings. The scheduled benchmarks run with
+`uv run pytest -m performance tests/performance`. Live tests have their own
+opt-in requirements in [Local narration QA](local-narration-qa.md#smoke-tests).
+
+Put reusable speech doubles, model builders, and QA measurements in
+`tests/support/`. Keep helpers used by one test module beside their tests.
+Ruff flags imports from test suite directories so a targeted unit run can
+load its helpers without importing another suite.
+
+Use `book_workspace` for a fresh copy of the tiny book, especially when
+testing first builds, interruption, cache creation, or run history. Use
+`built_book_workspace` in integration tests that start with finished
+artifacts. Each test gets private copies of the real media and sidecars from
+one session build. Journals, synthesis caches, and locks start fresh.
+The default suite still runs the full 21-chapter build, resume, and release.
+
 ### Mutation testing
 
 The weekly Linux assurance workflow runs Mutmut over the covered lines in the
 safety-critical filesystem, runtime-contract, artifact, journal, and compatibility-guardrail
 modules listed under `[tool.mutmut]`. It requires at least an 80%
 mutation score, rejects mutants with no associated tests, and uploads the JSON
-statistics for review. The initial baseline is 261 killed of 315 total mutants
-(82.86%), with no untested, timed-out, suspicious, interrupted, or crashing
-mutants.
+statistics for review.
 
 Run the same scope locally on macOS or Linux with:
 

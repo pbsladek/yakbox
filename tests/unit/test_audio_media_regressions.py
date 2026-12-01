@@ -23,13 +23,13 @@ from yakbox.audio.crop import (
 from yakbox.audio.inspect import AudioQualityPolicy, inspect_audio
 from yakbox.audio.master import encode_mp3, master_wav
 from yakbox.audio.processes import run_command
-from yakbox.audiobook.build import _normalize_synthesis_chunks
 from yakbox.audiobook.planner import BuildStage, PlanNode
+from yakbox.audiobook.synthesis import _normalize_synthesis_chunks
 from yakbox.errors import ArtifactError
 from yakbox.speech.canonical_audio import CanonicalAudioPreparer
 
 inspection_module = importlib.import_module("yakbox.audio.inspect")
-module = importlib.import_module("yakbox.audiobook.build")
+module = importlib.import_module("yakbox.audiobook.synthesis")
 
 
 def write_pcm(path: Path, *, seconds: float = 1, rate: int = 24_000) -> None:

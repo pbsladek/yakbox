@@ -10,12 +10,15 @@ from unittest.mock import AsyncMock
 import pytest
 
 from yakbox.errors import BuildError, ValidationError
+from yakbox.local_runtime import _artifact_from_runtime
 from yakbox.speech.accelerator import AcceleratorLease
-from yakbox.speech.models import AudioFormat, SpeechSynthesisRequest
+from yakbox.speech.artifact_codec import encode_artifact
+from yakbox.speech.models import AudioFormat, SpeechArtifact, SpeechSynthesisRequest
 from yakbox.speech.workers import (
     WORKER_PROTOCOL_VERSION,
     IsolatedLocalSpeechService,
     LocalWorkerRequest,
+    _artifact_from_result,
     _read_request,
     _remove_stale_part_files,
 )
@@ -464,3 +467,33 @@ async def test_terminated_worker_is_reported_and_protocol_files_are_cleaned(
     assert "private manuscript excerpt" not in str(failure.value)
     assert "private manuscript excerpt" not in (tmp_path / "worker.log").read_text()
     assert not (tmp_path / "never.wav").exists()
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("sample_rate", True),
+        ("duration_seconds", float("nan")),
+        ("sha256", "bad"),
+        ("bytes_written", "1"),
+        ("voice", ""),
+    ],
+)
+def test_synthesis_transports_reject_same_invalid_fields(
+    tmp_path: Path, key: str, value: object
+) -> None:
+    artifact = SpeechArtifact(
+        path=tmp_path / "part.wav",
+        backend="fake",
+        voice="narrator",
+        output_format=AudioFormat.WAV,
+        bytes_written=100,
+        sha256="a" * 64,
+        duration_seconds=1.0,
+        sample_rate=16000,
+    )
+    payload = encode_artifact(artifact)
+    for decode in (_artifact_from_runtime, _artifact_from_result):
+        assert decode(payload) == artifact
+        with pytest.raises(BuildError, match=key):
+            decode({**payload, key: value})

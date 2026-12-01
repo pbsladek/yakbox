@@ -12,10 +12,10 @@ downloads a model during an audiobook build.
 
 ## Install and verify the runtime
 
-Install the optional package, then explicitly install the pinned model:
+Install the [alignment extra](getting-started.md#install) on Apple Silicon, then
+install and verify the pinned model:
 
 ```console
-uv sync --extra alignment
 yakbox whisper models install
 yakbox whisper models status
 yakbox whisper models verify
@@ -141,8 +141,9 @@ chapter_verification = true
 
 Yakbox then inserts `verify_manuscript` between `master` and `encode_mp3` for
 every chapter. A mismatch stops the graph before delivery encoding. Release
-checks independently require a current, digest-valid, passing verification
-artifact.
+checks independently require a passing verification artifact bound to the
+current master WAV digest. Moving the workspace or changing the Whisper cache
+location preserves the verification fingerprint.
 
 ## Inspect every audio join
 
@@ -315,6 +316,11 @@ selected audio checksum. Regenerating either the report or audio invalidates
 the decision. One-word audiobook output still stops for listening review unless
 `require_review_for_one_word = false` is set explicitly.
 
+Before changing the default short-utterance strategy, listen to the one-word
+`Third.` and `No.` crops in context for extra speech, clipped consonants, and
+audible joins. The full Chapter 1 listening review must pass without blocking
+short-utterance defects.
+
 ## Calibrate threshold changes
 
 ```console
@@ -337,7 +343,7 @@ Linux runners.
 
 ## Configuration
 
-The defaults live in `yakbox.toml` and can be changed per repository:
+To opt into context extraction, configure the project in `yakbox.toml`:
 
 ```toml
 [whisper_qa]

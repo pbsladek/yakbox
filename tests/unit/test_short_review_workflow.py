@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 from click.testing import CliRunner
+from tests.support.short_speech import write_review_report
 
 import yakbox.short_testing as short
 from yakbox._files import sha256_file
@@ -15,30 +16,6 @@ from yakbox.cli import main
 from yakbox.errors import BuildError, ValidationError
 from yakbox.speech.models import SpeechSynthesisRequest
 from yakbox.speech.services import FakeSpeechService
-
-
-def _report(root: Path) -> Path:
-    root.mkdir(parents=True, exist_ok=True)
-    audio = root / "selected.wav"
-    audio.write_bytes(b"reviewed-audio")
-    report = root / "report.json"
-    report.write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "kind": "short_utterance_qa",
-                "selected_candidate": 1,
-                "candidates": [
-                    {
-                        "candidate_index": 1,
-                        "extracted_audio": audio.name,
-                        "extracted_audio_sha256": sha256_file(audio),
-                    }
-                ],
-            }
-        )
-    )
-    return report
 
 
 @pytest.mark.asyncio
@@ -62,7 +39,7 @@ async def test_short_test_writes_a_complete_bound_diagnostic_package(
         await FakeSpeechService().synthesize_to_file(
             SpeechSynthesisRequest(text="Hello", voice="narrator"), destination
         )
-        report = _report(destination.parent / "candidate-report")
+        report = write_review_report(destination.parent / "candidate-report")
         return SimpleNamespace(
             selected=SimpleNamespace(recipe=SimpleNamespace(candidate_index=1)),
             report=report,
@@ -91,7 +68,7 @@ async def test_short_test_writes_a_complete_bound_diagnostic_package(
 def test_short_review_decisions_bind_report_and_audio_and_surface_in_cli(
     tmp_path: Path,
 ) -> None:
-    report = _report(tmp_path / "qa")
+    report = write_review_report(tmp_path / "qa")
     assert short.list_short_reviews(tmp_path)[0]["status"] == "unreviewed"
     assert short.review_audio_path(report) == report.parent / "selected.wav"
     review = short.write_short_review(
@@ -149,7 +126,7 @@ def test_short_review_rejects_invalid_reports_and_discovery_skips_them(
 def test_short_review_requires_safe_complete_audio_evidence(
     tmp_path: Path, mutation: str
 ) -> None:
-    report = _report(tmp_path / "qa")
+    report = write_review_report(tmp_path / "qa")
     raw = json.loads(report.read_text())
     if mutation == "missing-selection":
         raw["selected_candidate"] = None
@@ -174,7 +151,7 @@ def test_short_review_requires_safe_complete_audio_evidence(
 def test_short_review_playback_uses_the_integrity_checked_take(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, platform: str, opener: str
 ) -> None:
-    report = _report(tmp_path)
+    report = write_review_report(tmp_path)
     launch = Mock()
     monkeypatch.setattr(short.sys, "platform", platform)
     monkeypatch.setattr(short.subprocess, "run", launch)

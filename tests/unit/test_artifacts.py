@@ -3,6 +3,7 @@ from __future__ import annotations
 import errno
 import json
 import os
+from dataclasses import replace
 from pathlib import Path
 from types import TracebackType
 
@@ -145,6 +146,7 @@ def test_verify_artifact_checks_size_and_digest(tmp_path: Path) -> None:
         ("dependencies", "dependency"),
         ("logical_voices", {"narrator": True}),
         ("logical_voice", 1),
+        ("master_sha256", 1),
         ("schema_version", True),
     ],
 )
@@ -209,3 +211,34 @@ def test_repair_metadata_explicitly_accepts_valid_current_json(
     path.write_text("{", encoding="utf-8")
     with pytest.raises(ArtifactError, match="malformed JSON"):
         repair_artifact_metadata(repaired, root=root)
+
+
+def test_repair_refuses_replaced_or_removed_sidecar(tmp_path: Path) -> None:
+    old = _record(tmp_path, "chapter.wav", artifact_id="one")
+    newer = replace(old, run_id="later", fingerprint="new-inputs")
+    sidecar = write_artifact_record(newer, root=tmp_path)
+    before = sidecar.read_bytes()
+
+    with pytest.raises(ArtifactError, match="changed since verification"):
+        repair_artifact_metadata(old, root=tmp_path)
+    assert sidecar.read_bytes() == before
+
+    sidecar.unlink()
+    with pytest.raises(ArtifactError, match="Cannot recheck"):
+        repair_artifact_metadata(old, root=tmp_path)
+    assert not sidecar.exists()
+
+
+def test_master_digest_is_optional_but_must_be_sha256(tmp_path: Path) -> None:
+    record = _record(tmp_path, "one.wav", artifact_id="one")
+    metadata = record.path.with_suffix(".wav.artifact.json")
+    document = json.loads(metadata.read_bytes())
+    del document["master_sha256"]
+    metadata.write_text(json.dumps(document))
+    assert load_artifact_record(metadata, root=tmp_path).master_sha256 is None
+    document["master_sha256"] = "invalid"
+    metadata.write_text(json.dumps(document))
+    with pytest.raises(SchemaViolation):
+        Draft202012Validator(load_schema("audiobook-artifact")).validate(document)
+    with pytest.raises(ArtifactError, match="master digest"):
+        load_artifact_record(metadata, root=tmp_path)

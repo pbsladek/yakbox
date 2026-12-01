@@ -30,7 +30,6 @@ from yakbox.audiobook import (
     assemble_release,
     audit_pronunciations,
     audition_audiobook,
-    build_audiobook,
     check_release,
     diff_releases,
     explain_synthesis_chunk,
@@ -38,7 +37,6 @@ from yakbox.audiobook import (
     inventory_artifacts,
     inventory_synthesis_cache,
     load_manifest,
-    normalize_sources,
     plan_audiobook,
     plan_cache_cleanup,
     plan_cleanup,
@@ -47,11 +45,12 @@ from yakbox.audiobook import (
     purge_trash,
     repair_artifact_metadata,
     restore_trash,
-    select_build_chapters,
     verify_shard_manifests,
 )
 from yakbox.audiobook.artifacts import verify_artifact
-from yakbox.audiobook.manifest import AudiobookManifest, BuildTarget
+from yakbox.audiobook.build import execute_prepared, prepare_build
+from yakbox.audiobook.manifest import AudiobookManifest
+from yakbox.audiobook.sources import normalize_manifest
 from yakbox.audiobook.status import read_run_history
 from yakbox.chatterbox_models import VARIANTS, record_snapshot, verify_snapshot
 from yakbox.cli_completion import configure_cli_completion
@@ -214,17 +213,7 @@ def validate_command(manifest: Path) -> None:
     """Validate an audiobook manifest and normalized source."""
     try:
         loaded = load_manifest(manifest)
-        document = normalize_sources(
-            loaded.sources,
-            pronunciations=loaded.pronunciations,
-            max_pause_ms=loaded.max_pause_ms,
-            strip_attribution_tags=loaded.dialogue.strip_attribution_tags,
-            dialogue_routes=loaded.dialogue.routes,
-            expressive_tag_handling=loaded.dialogue.expressive_tag_handling,
-            retain_first_attribution_per_scene=(
-                loaded.dialogue.retain_first_attribution_per_scene
-            ),
-        )
+        document = normalize_manifest(loaded)
         attribution_findings: dict[str, dict[str, object]] = {}
         for target in loaded.targets:
             plan = plan_audiobook(loaded, document, target_name=target.name)
@@ -255,30 +244,14 @@ def plan_command(manifest: Path, target: str, chapter: str | None) -> None:
     """Resolve a deterministic build plan without generating audio."""
     try:
         loaded = load_manifest(manifest)
-        document = normalize_sources(
-            loaded.sources,
-            pronunciations=loaded.pronunciations,
-            max_pause_ms=loaded.max_pause_ms,
-            strip_attribution_tags=loaded.dialogue.strip_attribution_tags,
-            dialogue_routes=loaded.dialogue.routes,
-            expressive_tag_handling=loaded.dialogue.expressive_tag_handling,
-            retain_first_attribution_per_scene=(
-                loaded.dialogue.retain_first_attribution_per_scene
-            ),
-        )
-        plan = plan_audiobook(
-            loaded, document, target_name=target, chapter_selector=chapter
-        )
-        preflight = preflight_audiobook_build(
-            loaded,
-            target_name=target,
-            chapter_selector=chapter,
-        )
+        prepared = prepare_build(loaded, target_name=target, chapter_selector=chapter)
+        plan = prepared.plan
+        preflight = prepared.preflight()
     except (YakboxError, ValueError) as error:
         _fail(error)
     _emit(
         {
-            **plan.to_dict(root=loaded.root),
+            **prepared.plan_document(),
             "change_summary": preflight.change_summary.to_dict(),
             "preflight": preflight.to_dict(),
         },
@@ -452,30 +425,33 @@ class _ResolvedBuildRequest:
 def _run_build_command(options: _BuildCommandOptions) -> BuildResult | None:
     request = _resolve_build_request(options)
     manifest = load_manifest(options.manifest)
-    target = manifest.target(request.target)
-    chapter = _selected_chapter_filter(options, request, manifest, target)
-    if request.selection is not None and chapter is None:
-        _emit_up_to_date(request)
-        return None
-    preflight = preflight_audiobook_build(
+    prepared = prepare_build(
         manifest,
         target_name=request.target,
         profile_override=options.profile,
-        chapter_selector=chapter,
+        chapter_selector=options.chapter,
         from_stage=request.from_stage,
         through_stage=request.through_stage,
     )
-    with _build_progress(options, preflight.planned_nodes) as progress:
+    if request.selection is not None:
+        since = (
+            _release_manifest_path(
+                options.since, prepared.target.output_root / "release"
+            )
+            if options.since is not None
+            else None
+        )
+        selected = prepared.select(request.selection, since)
+        if selected is None:
+            _emit_up_to_date(request)
+            return None
+        prepared = selected
+    with _build_progress(options, len(prepared.nodes)) as progress:
         return asyncio.run(
-            build_audiobook(
-                manifest,
-                target_name=request.target,
-                profile_override=options.profile,
-                chapter_selector=chapter,
+            execute_prepared(
+                prepared,
                 dry_run=options.dry_run,
                 resume=options.resume,
-                from_stage=request.from_stage,
-                through_stage=request.through_stage,
                 progress=progress,
             )
         )
@@ -512,32 +488,6 @@ def _resolve_build_request(options: _BuildCommandOptions) -> _ResolvedBuildReque
         from_stage=options.stage or options.from_stage,
         through_stage=options.stage or options.through_stage,
     )
-
-
-def _selected_chapter_filter(
-    options: _BuildCommandOptions,
-    request: _ResolvedBuildRequest,
-    manifest: AudiobookManifest,
-    target: BuildTarget,
-) -> str | None:
-    if request.selection is None:
-        return options.chapter
-    since_manifest = (
-        _release_manifest_path(options.since, target.output_root / "release")
-        if options.since is not None
-        else None
-    )
-    selected = select_build_chapters(
-        manifest,
-        selection=request.selection,
-        target_name=request.target,
-        profile_override=options.profile,
-        chapter_selector=options.chapter,
-        since_release=since_manifest,
-        from_stage=request.from_stage,
-        through_stage=request.through_stage,
-    )
-    return ",".join(selected) if selected else None
 
 
 @contextmanager
@@ -905,17 +855,7 @@ def explain_command(
     """Explain planned fingerprints and artifact reuse."""
     try:
         loaded = load_manifest(manifest)
-        document = normalize_sources(
-            loaded.sources,
-            pronunciations=loaded.pronunciations,
-            max_pause_ms=loaded.max_pause_ms,
-            strip_attribution_tags=loaded.dialogue.strip_attribution_tags,
-            dialogue_routes=loaded.dialogue.routes,
-            expressive_tag_handling=loaded.dialogue.expressive_tag_handling,
-            retain_first_attribution_per_scene=(
-                loaded.dialogue.retain_first_attribution_per_scene
-            ),
-        )
+        document = normalize_manifest(loaded)
         plan = plan_audiobook(
             loaded, document, target_name=target, chapter_selector=chapter
         )
@@ -1248,17 +1188,7 @@ def artifacts_clean_command(  # noqa: PLR0917 - Click injects CLI parameters.
     try:
         current_plan = plan_audiobook(
             loaded,
-            normalize_sources(
-                loaded.sources,
-                pronunciations=loaded.pronunciations,
-                max_pause_ms=loaded.max_pause_ms,
-                strip_attribution_tags=loaded.dialogue.strip_attribution_tags,
-                dialogue_routes=loaded.dialogue.routes,
-                expressive_tag_handling=loaded.dialogue.expressive_tag_handling,
-                retain_first_attribution_per_scene=(
-                    loaded.dialogue.retain_first_attribution_per_scene
-                ),
-            ),
+            normalize_manifest(loaded),
             target_name=target,
         )
         plan = plan_cleanup(
@@ -1642,17 +1572,7 @@ def shards_export_command(
 ) -> None:
     try:
         loaded = load_manifest(manifest)
-        document = normalize_sources(
-            loaded.sources,
-            pronunciations=loaded.pronunciations,
-            max_pause_ms=loaded.max_pause_ms,
-            strip_attribution_tags=loaded.dialogue.strip_attribution_tags,
-            dialogue_routes=loaded.dialogue.routes,
-            expressive_tag_handling=loaded.dialogue.expressive_tag_handling,
-            retain_first_attribution_per_scene=(
-                loaded.dialogue.retain_first_attribution_per_scene
-            ),
-        )
+        document = normalize_manifest(loaded)
         plan = plan_audiobook(loaded, document, target_name=target)
         directory = (
             out_dir if out_dir.is_absolute() else loaded.root / out_dir
