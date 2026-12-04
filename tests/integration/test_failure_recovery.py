@@ -13,7 +13,12 @@ from tests.schema_helpers import validate_contract
 import yakbox.audiobook.backend as backend_module
 import yakbox.audiobook.build as build_module
 from yakbox.audio import AudioInspection, AudioQualityPolicy
-from yakbox.audiobook import build_audiobook, check_release, load_manifest
+from yakbox.audiobook import (
+    build_audiobook,
+    check_release,
+    load_manifest,
+    release_storage,
+)
 from yakbox.audiobook import stages as stages_module
 from yakbox.audiobook.journal import target_locked
 from yakbox.audiobook.status import read_run_history, read_run_progress
@@ -210,27 +215,27 @@ def test_release_check_reports_corrupt_sidecars_in_json_cli(
     assert any("size mismatch" in diagnostic for diagnostic in report["data"]["issues"])
 
 
-def test_release_snapshot_disk_exhaustion_fails_before_copy(
+@pytest.mark.asyncio
+async def test_release_snapshot_disk_exhaustion_leaves_no_partial_publication(
     book_workspace: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     manifest = load_manifest(book_workspace / "yakbox.toml")
+    await build_audiobook(manifest)
     target = manifest.target("default")
-    master = target.output_root / "mastered" / "chapter.wav"
-    delivery = target.output_root / "release" / "mp3" / "chapter.mp3"
-    master.parent.mkdir(parents=True)
-    delivery.parent.mkdir(parents=True)
-    master.write_bytes(b"master")
-    delivery.write_bytes(b"delivery")
 
     class _Usage:
         free = 0
 
-    monkeypatch.setattr(build_module.shutil, "disk_usage", lambda _path: _Usage())
+    monkeypatch.setattr(
+        release_storage, "clone_file", lambda _source, _destination: False
+    )
+    monkeypatch.setattr(release_storage.shutil, "disk_usage", lambda _path: _Usage())
     with pytest.raises(ArtifactError, match="only 0 are free"):
-        build_module._validate_release_storage(target, (master, delivery))
+        check_release(manifest, write_manifest=True)
     release_root = target.output_root / "release"
     assert {path.name for path in release_root.iterdir() if path.is_dir()} == {"mp3"}
+    assert list((release_root / "mp3").glob("*.mp3"))
 
 
 @pytest.mark.asyncio

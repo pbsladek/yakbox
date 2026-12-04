@@ -9,12 +9,14 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import NamedTuple
 
+from yakbox.audiobook.cache import SpeechCacheUnavailableError
 from yakbox.audiobook.manifest import (
     AudiobookManifest,
     BackendProfile,
     ChatterboxOptions,
     FakeOptions,
 )
+from yakbox.audiobook.memory_budget import AdaptiveBatchBudget
 from yakbox.speech import (
     AudioFormat,
     ChatterboxSynthesisOptions,
@@ -177,8 +179,14 @@ class BuildSpeechSession:
     log_path: Path
     stack: AsyncExitStack
     service: TextToSpeechService | None = None
+    cache_only: bool = False
+    batch_budget: AdaptiveBatchBudget | None = None
 
     async def get(self) -> TextToSpeechService:
+        if self.cache_only:
+            raise SpeechCacheUnavailableError(
+                "Speech cache became unavailable after cache-only preflight"
+            )
         if self.service is None:
             self.service = await self.stack.enter_async_context(
                 self.config.open(self.manifest, self.log_path)

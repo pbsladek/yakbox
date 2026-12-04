@@ -33,6 +33,7 @@ class CleanupCandidate:
     sha256: str
     metadata_sha256: str
     reason: str
+    kind: ArtifactKind | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,6 +53,15 @@ class CleanupPlan:
         """Return the total candidate bytes represented by the plan."""
         return sum(item.size for item in self.candidates)
 
+    @property
+    def bytes_by_kind(self) -> dict[str, int]:
+        """Group candidate payload sizes by artifact kind."""
+        sizes: dict[str, int] = {}
+        for candidate in self.candidates:
+            kind = candidate.kind.value if candidate.kind is not None else "unknown"
+            sizes[kind] = sizes.get(kind, 0) + candidate.size
+        return dict(sorted(sizes.items()))
+
     def to_dict(self) -> dict[str, object]:
         """Serialize the cleanup plan using its versioned contract."""
         return {
@@ -64,6 +74,8 @@ class CleanupPlan:
             "bytes_to_quarantine": self.bytes_reclaimable,
             "bytes_reclaimable_after_purge": self.bytes_reclaimable,
             "bytes_reclaimable": self.bytes_reclaimable,
+            "bytes_by_kind": self.bytes_by_kind,
+            "bytes_freed_on_apply": 0,
             "candidates": [
                 {
                     "id": item.id,
@@ -153,6 +165,7 @@ def plan_cleanup(
                     record.path.with_suffix(f"{record.path.suffix}.artifact.json")
                 ),
                 reason="managed artifact outside the protected current graph",
+                kind=record.kind,
             )
         )
     return CleanupPlan(

@@ -50,6 +50,17 @@ backslashes, and Unicode are safely encoded in `yakbox.toml`. Initialization
 refuses an existing manifest and preserves existing `pronunciations.toml`
 and `source/book.md` files.
 
+To start with an existing manuscript, repeat `--source` in book order.
+
+```console
+yakbox init my-book --source opening.md --source chapter-two.txt
+yakbox init word-book --source manuscript.docx
+yakbox init epub-book --source manuscript.epub
+```
+
+Yakbox copies the UTF-8 files into `source/` and records that order in the
+manifest. Give the input files distinct names.
+
 Choose a backend when creating the project:
 
 ```console
@@ -62,6 +73,43 @@ Install the local dependencies separately using the
 [installation guide](installing-and-releasing.md). For voice cloning, configure
 your authorized reference audio and its rights basis in the manifest.
 Creating a project does not load models or download anything.
+
+Add `--credits` to `init` to create opening and closing Markdown passages from
+the title, author, and narrator. Yakbox places the passages before and after
+the manuscript files in the manifest.
+
+Project commands look for the nearest `yakbox.toml` in the current
+directory or its parents. An explicit manifest path takes precedence.
+
+DOCX and EPUB imports write editable Markdown under `source/`. DOCX heading
+styles, including styles based on Heading 1 or Heading 2, define chapter
+breaks. EPUB chapter breaks follow headings or spine documents. Yakbox imports
+the book title, author, and language when you leave those options unset.
+Check the generated chapter list with `yakbox chapters`. Images and page
+layout stay in the original document.
+
+## Queue builds
+
+Use one queue file for several books or editions.
+
+```console
+yakbox queue --file ~/books/queue.json add /books/novel/yakbox.toml --target release
+yakbox queue --file ~/books/queue.json add /books/next/yakbox.toml --chapter 1-3
+yakbox queue --file ~/books/queue.json run
+```
+
+From another terminal, use `queue list` to see completed chapters and
+`queue pause` to stop after the active chapter. Use `queue resume` followed
+by `queue run` to continue. Use `queue list --estimate` to see a time range
+for the remaining work based on successful local runs and current reuse.
+An interrupted runner can restart with
+`queue run`, which verifies existing chapter artifacts before reusing them.
+Before rendering, the queue checks storage for all pending chapters in the
+job. It reads build history once per job, locks the target, and shares one
+speech session across chapters. The lock and session close when the job
+finishes or pauses. A failed job pauses the queue so you can correct it
+before retrying.
+Publish finished editions with the usual release command.
 
 ## Listen to previews and auditions
 
@@ -84,6 +132,18 @@ Without `--play`, these commands only generate and report their artifacts.
 `--json` can be combined with `--play`: player diagnostics stay out of the
 single JSON response. Launching a player does not approve a listening review
 or establish narration quality.
+
+To hear a scene with its planned speakers and spoken text, select one chapter
+and an inclusive source line range.
+
+```console
+yakbox preview --chapter 1 --lines 80-110 --play
+```
+
+The preview renders complete planned chunks that overlap those lines. It keeps
+pronunciation and dialogue-tag settings and writes a separate preview WAV.
+Select at most 2,000 spoken characters and 30 seconds of explicit pauses.
+The preview uses direct synthesis and leaves chapter mastering and QA to builds.
 
 ## Watch a build
 
@@ -129,6 +189,7 @@ have not written a summary appear only in watch mode. Limit history with:
 
 ```console
 yakbox status --target default --latest
+yakbox status --timings
 yakbox --json status --target default --limit 5
 ```
 
@@ -136,6 +197,12 @@ yakbox --json status --target default --limit 5
 and neither option can be combined with `--watch`. Filtering and limiting run
 history leave the target's artifact totals unchanged. JSON keeps the same
 `runs`, `managed_artifacts`, `managed_bytes`, and `unknown_files` fields.
+
+On a failed run, `--latest` shows the chapter and stage, the source lines when
+available, and a retry command with the saved profile, stage range, and
+resource limits. `--timings` shows elapsed time, time per stage, and the
+three slowest chapters from saved performance reports.
+It defaults to the latest run. Add `--limit 5` to compare recent runs.
 
 `yakbox explain --artifact VALUE` accepts a planned node ID or its output
 path. An unmatched value returns a validation error instead of an empty

@@ -11,6 +11,16 @@ from enum import StrEnum
 from pathlib import Path
 from typing import cast
 
+from yakbox._files import sha256_file
+from yakbox.audio.cues import AudioCue
+from yakbox.audio.master import (
+    DEFAULT_MASTERING_LUFS,
+    DEFAULT_MASTERING_TRUE_PEAK_DBFS,
+    MAX_MP3_QUALITY,
+    WAV_BIT_DEPTHS,
+    validate_mastering_levels,
+)
+from yakbox.audio.voice_mix import NEUTRAL_VOICE_MIX, VoiceMix
 from yakbox.contracts import schema_uri
 from yakbox.errors import ValidationError
 from yakbox.speech.alignment import lexical_tokens
@@ -21,8 +31,11 @@ from yakbox.speech.short_utterances import (
     ShortUtterancePolicy,
     ShortUtteranceStrategy,
 )
+from yakbox.speech.spoken_locale import validate_spoken_locale
 
 _MAXIMUM_REPAIR_TAKES = 20
+_MIN_CUE_GAIN_DB = -60
+_MAX_CUE_GAIN_DB = 12
 
 
 @dataclass(frozen=True, slots=True)
@@ -108,6 +121,7 @@ class CharacterRole:
     exaggeration: float | None = None
     seed: int | None = None
     gender: str = "unspecified"
+    mix: VoiceMix = NEUTRAL_VOICE_MIX
 
 
 @dataclass(frozen=True, slots=True)
@@ -157,6 +171,9 @@ class WhisperQaPolicy:
         return dict(self.manuscript_aliases)
 
 
+MAX_PAUSE_MS = 30_000
+
+
 @dataclass(frozen=True, slots=True)
 class BuildTarget:
     """Named output pipeline with stage, quality, concurrency, and budget policy."""
@@ -188,6 +205,69 @@ class BuildTarget:
     confirm_above_characters: int | None = None
     confirm_above_requests: int | None = None
     storage_budget_bytes: int | None = None
+    mastering_lufs: float = DEFAULT_MASTERING_LUFS
+    mastering_true_peak_dbfs: float = DEFAULT_MASTERING_TRUE_PEAK_DBFS
+    mp3_quality: int | None = None
+    single_voice: bool = False
+    sentence_pause_ms: int | None = None
+    paragraph_pause_ms: int | None = None
+    memory_aware: bool = False
+    spoken_locale: str | None = None
+    chapter_lead_ms: int = 0
+    chapter_tail_ms: int = 0
+    wav_bit_depth: int | None = None
+    title: str | None = None
+    subtitle: str | None = None
+    narrator: str | None = None
+
+    def __post_init__(self) -> None:
+        validate_mastering_levels(self.mastering_lufs, self.mastering_true_peak_dbfs)
+        validate_spoken_locale(self.spoken_locale)
+        if (
+            self.mp3_quality is not None
+            and not 0 <= self.mp3_quality <= MAX_MP3_QUALITY
+        ):
+            raise ValidationError("mp3_quality must be an integer from 0 to 9")
+
+        if self.wav_bit_depth is not None and (
+            type(self.wav_bit_depth) is not int
+            or self.wav_bit_depth not in WAV_BIT_DEPTHS
+        ):
+            raise ValidationError("wav_bit_depth must be 16 or 24")
+
+        for name, value in (
+            ("chapter_lead_ms", self.chapter_lead_ms),
+            ("chapter_tail_ms", self.chapter_tail_ms),
+        ):
+            _validate_pause_ms(name, value)
+        for name, value in (
+            ("sentence_pause_ms", self.sentence_pause_ms),
+            ("paragraph_pause_ms", self.paragraph_pause_ms),
+        ):
+            if value is not None:
+                _validate_pause_ms(name, value)
+
+    def book_metadata(self, book: BookMetadata) -> BookMetadata:
+        """Apply edition-specific credits to the shared book metadata."""
+        return replace(
+            book,
+            title=self.title if self.title is not None else book.title,
+            subtitle=self.subtitle if self.subtitle is not None else book.subtitle,
+            narrator=self.narrator if self.narrator is not None else book.narrator,
+        )
+
+    def pause_after(self, boundary: str) -> int | None:
+        """Return the edition's override for an implicit join."""
+        if boundary == "sentence":
+            return self.sentence_pause_ms
+        if boundary == "paragraph":
+            return self.paragraph_pause_ms
+        return None
+
+
+def _validate_pause_ms(name: str, value: int) -> None:
+    if type(value) is not int or not 0 <= value <= MAX_PAUSE_MS:
+        raise ValidationError(f"{name} must be an integer from 0 to 30000")
 
 
 @dataclass(frozen=True, slots=True)
@@ -240,7 +320,8 @@ class AudiobookManifest:
     retention: RetentionPolicy
     repairs: RepairPolicy = RepairPolicy()
     runtime: RuntimePolicy = RuntimePolicy()
-    max_pause_ms: int = 30_000
+    max_pause_ms: int = MAX_PAUSE_MS
+    audio_cues: tuple[AudioCue, ...] = ()
 
     @property
     def root(self) -> Path:
@@ -256,10 +337,7 @@ class AudiobookManifest:
 
     def target(self, name: str) -> BuildTarget:
         """Return a named build target or raise `ValidationError`."""
-        for target in self.targets:
-            if target.name == name:
-                return target
-        raise _unknown_name("target", name, (item.name for item in self.targets))
+        return find_target(self.targets, name)
 
     def voice(self, name: str) -> LogicalVoice:
         """Return a named logical voice or raise `ValidationError`."""
@@ -274,6 +352,13 @@ class AudiobookManifest:
             if character.name == name:
                 return character
         raise _unknown_name("character", name, (item.name for item in self.characters))
+
+    def audio_cue(self, name: str) -> AudioCue:
+        """Return one named music or sound cue."""
+        for cue in self.audio_cues:
+            if cue.name == name:
+                return cue
+        raise _unknown_name("audio cue", name, (cue.name for cue in self.audio_cues))
 
     def profile_for_speaker(
         self,
@@ -335,6 +420,7 @@ _ROOT_KEYS = {
     "targets",
     "source",
     "retention",
+    "audio_cues",
 }
 
 
@@ -382,7 +468,68 @@ def load_manifest(path: Path) -> AudiobookManifest:
         repairs=_parse_repairs(raw.get("repairs")),
         runtime=_parse_runtime(raw.get("runtime")),
         max_pause_ms=_parse_source_options(raw),
+        audio_cues=_parse_audio_cues(raw.get("audio_cues"), root),
     )
+
+
+def _parse_audio_cues(value: object, root: Path) -> tuple[AudioCue, ...]:
+    if value is None:
+        return ()
+    table = _named_tables(value, "audio_cues", {})
+    return tuple(_parse_audio_cue(name, item, root) for name, item in table.items())
+
+
+def _parse_audio_cue(name: str, value: object, root: Path) -> AudioCue:
+    context = f"audio_cues.{name}"
+    if not re.fullmatch(r"[a-z][a-z0-9_-]{0,79}", name) or not isinstance(value, dict):
+        raise ValidationError(f"Invalid audio cue: {name}")
+    item = cast(dict[str, object], value)
+    _reject_unknown(
+        item, {"path", "mode", "gain_db", "fade_in_ms", "fade_out_ms"}, context
+    )
+    path = _workspace_path(
+        root,
+        _required_string(item, "path", context),
+        f"{context}.path",
+        must_exist=True,
+    )
+    mode = _string_or_default(item.get("mode"), f"{context}.mode", "insert")
+    if mode not in {"insert", "overlay"}:
+        raise ValidationError(f"{context}.mode must be insert or overlay")
+    gain = _number_or_default(item.get("gain_db"), f"{context}.gain_db", -12.0)
+    if not _MIN_CUE_GAIN_DB <= gain <= _MAX_CUE_GAIN_DB:
+        raise ValidationError(f"{context}.gain_db must be between -60 and 12")
+    fade_in = _nonnegative_int(item.get("fade_in_ms", 0), f"{context}.fade_in_ms")
+    fade_out = _nonnegative_int(item.get("fade_out_ms", 0), f"{context}.fade_out_ms")
+    _validate_pause_ms(f"{context}.fade_in_ms", fade_in)
+    _validate_pause_ms(f"{context}.fade_out_ms", fade_out)
+    return AudioCue(name, path, sha256_file(path), mode, gain, fade_in, fade_out)
+
+
+def find_target(targets: tuple[BuildTarget, ...], name: str) -> BuildTarget:
+    """Resolve a target name for build and release operations."""
+    for target in targets:
+        if target.name == name:
+            return target
+    raise _unknown_name("target", name, (item.name for item in targets))
+
+
+def load_release_targets(path: Path) -> tuple[BuildTarget, ...]:
+    """Resolve delivery locations without requiring the original build inputs."""
+    resolved = path.expanduser().resolve()
+    raw = _read_manifest(resolved)
+    _validate_manifest_header(raw)
+    return _parse_targets(raw.get("targets"), resolved.parent)
+
+
+def load_release_cover(path: Path) -> Path | None:
+    """Resolve optional workspace artwork for legacy snapshots."""
+    resolved = path.expanduser().resolve()
+    table = _read_manifest(resolved).get("book")
+    cover = table.get("cover") if isinstance(table, dict) else None
+    if not isinstance(cover, str):
+        return None
+    return _workspace_path(resolved.parent, cover, "book.cover", must_exist=False)
 
 
 def _read_manifest(path: Path) -> dict[str, object]:
@@ -594,7 +741,7 @@ def _parse_source_options(raw: dict[str, object]) -> int:
         source_table = cast(dict[str, object], source_table)
         _reject_unknown(source_table, {"paths", "max_pause_ms"}, "source")
         return _positive_int(
-            source_table.get("max_pause_ms", 30_000), "source.max_pause_ms"
+            source_table.get("max_pause_ms", MAX_PAUSE_MS), "source.max_pause_ms"
         )
     return 30_000
 
@@ -815,6 +962,7 @@ def _parse_characters(value: object) -> tuple[CharacterRole, ...]:
                 "display_name",
                 "profile",
                 "gender",
+                "mix",
                 "cfg_weight",
                 "exaggeration",
                 "seed",
@@ -829,6 +977,7 @@ def _parse_characters(value: object) -> tuple[CharacterRole, ...]:
                 ),
                 profile=_required_string(item, "profile", context),
                 gender=_character_gender(item.get("gender"), f"{context}.gender"),
+                mix=_parse_voice_mix(item.get("mix"), f"{context}.mix"),
                 cfg_weight=_float_or_none(
                     item.get("cfg_weight"), f"{context}.cfg_weight"
                 ),
@@ -839,6 +988,22 @@ def _parse_characters(value: object) -> tuple[CharacterRole, ...]:
             )
         )
     return tuple(result)
+
+
+def _parse_voice_mix(value: object, context: str) -> VoiceMix:
+    if value is None:
+        return NEUTRAL_VOICE_MIX
+    if not isinstance(value, dict):
+        raise ValidationError(f"{context} must be a TOML table")
+    item = cast(dict[str, object], value)
+    controls = ("gain_db", "bass_db", "treble_db", "pan")
+    _reject_unknown(item, set(controls), context)
+    return VoiceMix(
+        *(
+            _number_or_default(item.get(key), f"{context}.{key}", 0.0)
+            for key in controls
+        )
+    )
 
 
 def _parse_dialogue(value: object, root: Path) -> DialoguePolicy:
@@ -1346,8 +1511,22 @@ def _parse_targets(value: object, root: Path) -> tuple[BuildTarget, ...]:
         "output_root",
         "chunk_chars",
         "mastering",
+        "mastering_lufs",
+        "mastering_true_peak_dbfs",
         "wav_sample_rate",
         "mp3_bitrate",
+        "mp3_quality",
+        "single_voice",
+        "sentence_pause_ms",
+        "paragraph_pause_ms",
+        "memory_aware",
+        "spoken_locale",
+        "chapter_lead_ms",
+        "chapter_tail_ms",
+        "wav_bit_depth",
+        "title",
+        "subtitle",
+        "narrator",
         "m4b",
         "m4b_bitrate",
         "provider_concurrency",
@@ -1468,9 +1647,53 @@ def _parse_targets(value: object, root: Path) -> tuple[BuildTarget, ...]:
                 mastering=_boolean(
                     item.get("mastering", True), f"targets.{name}.mastering"
                 ),
+                mastering_lufs=_number_or_default(
+                    item.get("mastering_lufs"),
+                    f"targets.{name}.mastering_lufs",
+                    DEFAULT_MASTERING_LUFS,
+                ),
+                mastering_true_peak_dbfs=_number_or_default(
+                    item.get("mastering_true_peak_dbfs"),
+                    f"targets.{name}.mastering_true_peak_dbfs",
+                    DEFAULT_MASTERING_TRUE_PEAK_DBFS,
+                ),
                 wav_sample_rate=_positive_int(
                     item.get("wav_sample_rate", 44_100),
                     f"targets.{name}.wav_sample_rate",
+                ),
+                single_voice=_boolean(
+                    item.get("single_voice", False), f"targets.{name}.single_voice"
+                ),
+                sentence_pause_ms=_nonnegative_int_or_none(
+                    item.get("sentence_pause_ms"), f"targets.{name}.sentence_pause_ms"
+                ),
+                paragraph_pause_ms=_nonnegative_int_or_none(
+                    item.get("paragraph_pause_ms"), f"targets.{name}.paragraph_pause_ms"
+                ),
+                spoken_locale=_optional_string(
+                    item.get("spoken_locale"), f"targets.{name}.spoken_locale"
+                ),
+                memory_aware=_boolean(
+                    item.get("memory_aware", False), f"targets.{name}.memory_aware"
+                ),
+                chapter_lead_ms=_nonnegative_int(
+                    item.get("chapter_lead_ms", 0), f"targets.{name}.chapter_lead_ms"
+                ),
+                chapter_tail_ms=_nonnegative_int(
+                    item.get("chapter_tail_ms", 0), f"targets.{name}.chapter_tail_ms"
+                ),
+                wav_bit_depth=_positive_int_or_none(
+                    item.get("wav_bit_depth"), f"targets.{name}.wav_bit_depth"
+                ),
+                title=_optional_string(item.get("title"), f"targets.{name}.title"),
+                subtitle=_optional_string(
+                    item.get("subtitle"), f"targets.{name}.subtitle"
+                ),
+                narrator=_optional_string(
+                    item.get("narrator"), f"targets.{name}.narrator"
+                ),
+                mp3_quality=_nonnegative_int_or_none(
+                    item.get("mp3_quality"), f"targets.{name}.mp3_quality"
                 ),
                 mp3_bitrate=_mp3_bitrate(
                     item.get("mp3_bitrate", "192k"),
@@ -1689,9 +1912,26 @@ def _paths(value: object, root: Path) -> tuple[Path, ...]:
     for entry in value:
         if not isinstance(entry, str):
             raise ValidationError("Every source path must be a string")
-        candidate = _workspace_path(root, entry, "source", must_exist=True)
-        paths.append(candidate)
+        paths.extend(_expand_source(root, entry))
     return tuple(paths)
+
+
+def _expand_source(root: Path, value: str) -> tuple[Path, ...]:
+    literal = _workspace_path(root, value, "source")
+    if literal.is_file() or not any(mark in value for mark in "*?["):
+        return (_workspace_path(root, value, "source", must_exist=True),)
+    if ".." in Path(value).parts:
+        raise ValidationError(f"Source glob must stay inside the workspace: {value}")
+    paths = tuple(
+        _workspace_path(
+            root, path.relative_to(root).as_posix(), "source", must_exist=True
+        )
+        for path in sorted(root.glob(value))
+        if path.is_file() and path.suffix.casefold() in {".md", ".txt"}
+    )
+    if not paths:
+        raise ValidationError(f"Source glob matches no Markdown or text files: {value}")
+    return paths
 
 
 def _table(raw: dict[str, object], name: str) -> dict[str, object]:

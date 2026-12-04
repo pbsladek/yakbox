@@ -5,33 +5,38 @@ import hashlib
 import itertools
 import json
 import math
+import mimetypes
 import re
 import shutil
+from collections import defaultdict
 from collections.abc import Awaitable, Callable, Mapping
-from contextlib import AsyncExitStack, nullcontext
+from contextlib import AbstractContextManager, AsyncExitStack, nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
 from typing import cast
 
-from yakbox._files import atomic_write_json, sha256_file
+from yakbox._files import atomic_write_json, safe_child, sha256_file
 from yakbox.audio import (
     AudioQualityPolicy,
     assemble_m4b,
     inspect_audio,
 )
-from yakbox.audio.master import copy_audio
 from yakbox.audiobook.artifacts import (
     ArtifactKind,
     ArtifactRecord,
     write_artifact_record,
 )
-from yakbox.audiobook.assembly_manifest import assembly_manifest_path
+from yakbox.audiobook.assembly_manifest import (
+    assembly_manifest_path,
+    refresh_reused_sources,
+)
 from yakbox.audiobook.backend import BackendSession, BuildSpeechSession, chunk_request
 from yakbox.audiobook.backend import resolved_speech as _resolved_speech
 from yakbox.audiobook.build_artifacts import STAGE_KINDS, PlanArtifacts
 from yakbox.audiobook.cache import (
+    SpeechCacheUnavailableError,
     _cache_request_metadata,
     cache_miss_reason,
 )
@@ -50,18 +55,29 @@ from yakbox.audiobook.manifest import (
     ChatterboxOptions,
     FakeOptions,
     LogicalVoice,
+    find_target,
+    load_release_targets,
 )
+from yakbox.audiobook.memory_budget import AdaptiveBatchBudget, media_jobs
 from yakbox.audiobook.performance import write_performance_report
 from yakbox.audiobook.planner import (
     BuildPlan,
     BuildStage,
     PauseChunk,
     PlanNode,
+    SpeechChunk,
+    _select_chapters,
     plan_audiobook,
     profile_from_route,
     select_plan_chapters,
 )
 from yakbox.audiobook.planner import effective_chunk_ids as _node_chunk_ids
+from yakbox.audiobook.release_stats import (
+    ReleaseStatistics,
+    measure_release,
+    snapshot_statistics,
+)
+from yakbox.audiobook.release_storage import ReleaseStorage
 from yakbox.audiobook.sources import (
     NormalizedDocument,
     SpeechSegment,
@@ -75,6 +91,7 @@ from yakbox.audiobook.stages import (
     quality_policy,
     verify_chapter,
 )
+from yakbox.audiobook.storage_estimate import estimate_storage
 from yakbox.audiobook.synthesis import (
     ChunkSynthesisError,
     _node_repair_fingerprints,
@@ -82,6 +99,12 @@ from yakbox.audiobook.synthesis import (
     _node_short_utterances,
     planned_chunk_fingerprint,
     synthesize_chapter,
+)
+from yakbox.audiobook.time_estimate import (
+    BuildTimeEstimate,
+    TimedWork,
+    estimate_build_time,
+    timing_fingerprint,
 )
 from yakbox.contracts import runtime_metadata, schema_uri
 from yakbox.errors import (
@@ -108,8 +131,6 @@ from yakbox.speech.alignment import lexical_tokens
 from yakbox.speech.chunking import CHATTERBOX_CHUNK_CHARACTERS, chunk_text
 from yakbox.speech.short_utterances import ShortUtteranceStrategy
 
-_STORAGE_BYTES_PER_CHARACTER = 16_000
-_STORAGE_BYTES_PER_CHAPTER_FLOOR = 256 * 1024
 _EXECUTION_STAGES = (
     BuildStage.SYNTHESIZE,
     BuildStage.MASTER,
@@ -145,6 +166,16 @@ class BuildChangeSummary:
 
 
 @dataclass(frozen=True, slots=True)
+class _ChapterBuildWork:
+    chapter_id: str
+    pending_stages: tuple[str, ...]
+    reusable_stages: tuple[str, ...]
+    chunks_to_generate: int
+    cached_chunks: int
+    approved_repairs: int
+
+
+@dataclass(frozen=True, slots=True)
 class BuildPreflight:
     """Reuse, storage, and synthesis-work estimates computed before a build."""
 
@@ -170,16 +201,24 @@ class BuildPreflight:
     affected_join_count: int = 0
     estimated_synthesis_characters: int = 0
     estimated_model_loads: int = 0
+    chapter_work: tuple[_ChapterBuildWork, ...] = ()
+    time_estimate: BuildTimeEstimate | None = None
+    estimated_temporary_bytes: int = 0
 
     @property
     def storage_sufficient(self) -> bool:
         """Return whether free space and configured storage budget are sufficient."""
-        within_free_space = self.estimated_output_bytes <= self.available_bytes
+        within_free_space = self.required_disk_bytes <= self.available_bytes
         within_budget = (
             self.storage_budget_bytes is None
             or self.estimated_output_bytes <= self.storage_budget_bytes
         )
         return within_free_space and within_budget
+
+    @property
+    def required_disk_bytes(self) -> int:
+        """Return the free-space estimate, including peak temporary files."""
+        return self.estimated_output_bytes + self.estimated_temporary_bytes
 
     def to_dict(self) -> dict[str, object]:
         """Serialize the preflight estimate and reuse summary."""
@@ -191,6 +230,7 @@ class BuildPreflight:
             "pending_nodes": self.pending_nodes,
             "pending_chapters": self.pending_chapters,
             "estimated_output_bytes": self.estimated_output_bytes,
+            "estimated_temporary_bytes": self.estimated_temporary_bytes,
             "available_bytes": self.available_bytes,
             "storage_budget_bytes": self.storage_budget_bytes,
             "storage_sufficient": self.storage_sufficient,
@@ -205,6 +245,22 @@ class BuildPreflight:
             "maximum_short_utterance_generations": (
                 self.maximum_short_utterance_generations
             ),
+            **(
+                {"time_estimate": self.time_estimate.to_dict()}
+                if self.time_estimate is not None
+                else {}
+            ),
+            "chapter_work": [
+                {
+                    "chapter_id": chapter.chapter_id,
+                    "pending_stages": list(chapter.pending_stages),
+                    "reusable_stages": list(chapter.reusable_stages),
+                    "chunks_to_generate": chapter.chunks_to_generate,
+                    "cached_chunks": chapter.cached_chunks,
+                    "approved_repairs": chapter.approved_repairs,
+                }
+                for chapter in self.chapter_work
+            ],
             "incremental_synthesis": {
                 "chunks": self.synthesis_chunks,
                 "reusable_chunks": self.reusable_synthesis_chunks,
@@ -439,7 +495,7 @@ def explain_synthesis_chunk(
     target_name: str = "default",
 ) -> dict[str, object]:
     """Explain the exact reusable audio identity and any cache miss."""
-    document = normalize_manifest(manifest)
+    document = normalize_manifest(manifest, target_name=target_name)
     plan = plan_audiobook(manifest, document, target_name=target_name)
     match = next(
         (
@@ -567,22 +623,58 @@ async def execute_prepared(
     resume: bool,
     progress: BuildProgressCallback | None,
 ) -> BuildResult:
-    manifest = prepared.manifest
-    work = prepared.work()
-    _validate_storage_preflight(work.report)
-    lock = (
-        nullcontext()
-        if dry_run
-        else target_lock(
-            manifest.root / ".yakbox",
-            prepared.target.name,
-            output_root=prepared.target.output_root,
-        )
-    )
+    work = _execution_work(prepared, dry_run=dry_run)
+    lock = nullcontext() if dry_run else prepared.execution_lock()
     with lock:
         return await _run_prepared(
             prepared, work, dry_run=dry_run, resume=resume, progress=progress
         )
+
+
+async def _execute_prepared_locked(
+    prepared: PreparedBuild,
+    *,
+    dry_run: bool,
+    resume: bool,
+    progress: BuildProgressCallback | None,
+    shared_speech: BuildSpeechSession | None = None,
+    retain_speech: bool = False,
+) -> BuildResult:
+    return await _run_prepared(
+        prepared,
+        _execution_work(prepared, dry_run=dry_run),
+        dry_run=dry_run,
+        resume=resume,
+        progress=progress,
+        shared_speech=shared_speech,
+        retain_speech=retain_speech,
+    )
+
+
+def _execution_work(prepared: PreparedBuild, *, dry_run: bool) -> _BuildWork:
+    work = prepared.work()
+    if dry_run:
+        work = replace(work, report=prepared.with_time_estimate(work.report))
+    _validate_storage_preflight(work.report)
+    return work
+
+
+def _save_execution_plan(
+    prepared: PreparedBuild,
+    run_directory: Path,
+    preflight: BuildPreflight,
+    *,
+    resumed: bool,
+) -> None:
+    atomic_write_json(
+        run_directory / "plan.json",
+        {
+            **prepared.plan_document(),
+            "change_summary": preflight.change_summary.to_dict(),
+            "preflight": preflight.to_dict(),
+        },
+        overwrite=resumed,
+    )
 
 
 async def _run_prepared(
@@ -592,6 +684,8 @@ async def _run_prepared(
     dry_run: bool,
     resume: bool,
     progress: BuildProgressCallback | None,
+    shared_speech: BuildSpeechSession | None = None,
+    retain_speech: bool = False,
 ) -> BuildResult:
     manifest, plan, target = prepared.manifest, prepared.plan, prepared.target
     target_name = target.name
@@ -602,11 +696,7 @@ async def _run_prepared(
         execution_nodes,
         target=target,
     )
-    resumed_run = (
-        _find_resumable_run(manifest.root, target_name, plan.fingerprint)
-        if resume
-        else None
-    )
+    resumed_run = prepared.resumable_run() if resume and not prepared.refresh else None
     run_id = resumed_run.name if resumed_run is not None else new_run_id()
     run_directory = (
         resumed_run
@@ -632,16 +722,9 @@ async def _run_prepared(
     service_failure: Exception | None = None
     progress_tracker = _BuildProgressTracker(progress, len(execution_nodes))
     run_directory.mkdir(parents=True, exist_ok=resumed_run is not None)
-    if resumed_run is None:
-        atomic_write_json(
-            run_directory / "plan.json",
-            {
-                **prepared.plan_document(),
-                "change_summary": preflight.change_summary.to_dict(),
-                "preflight": preflight.to_dict(),
-            },
-            overwrite=False,
-        )
+    _save_execution_plan(
+        prepared, run_directory, preflight, resumed=resumed_run is not None
+    )
     journal = RunJournal(run_directory / "journal.ndjson", run_id)
     if resumed_run is not None:
         journal.events()
@@ -650,11 +733,8 @@ async def _run_prepared(
         journal.append("run_started", fingerprint=plan.fingerprint)
     try:
         async with AsyncExitStack() as speech_stack:
-            speech = BuildSpeechSession(
-                BackendSession.for_profile(prepared.profile),
-                manifest,
-                run_directory / "logs" / "local-worker.log",
-                speech_stack,
+            speech = shared_speech or prepared.speech_session(
+                speech_stack, run_directory / "logs" / "local-worker.log"
             )
             outcome = await _execute_node_chain(
                 execution_nodes,
@@ -664,9 +744,16 @@ async def _run_prepared(
                 run_id=run_id,
                 speech=speech,
                 journal=journal,
-                media_semaphore=asyncio.Semaphore(target.media_concurrency),
+                media_semaphore=asyncio.Semaphore(
+                    await media_jobs(
+                        target.media_concurrency, memory_aware=target.memory_aware
+                    )
+                ),
                 progress=progress_tracker,
                 speech_nodes=work.speech_nodes,
+                retain_speech=retain_speech,
+                refresh=prepared.refresh,
+                keep_going=prepared.keep_going,
             )
             artifacts.extend(outcome.records)
             reused.extend(outcome.reused)
@@ -722,7 +809,7 @@ async def _run_prepared(
     atomic_write_json(run_directory / "run.json", _result_dict(result))
     if service_failure is not None:
         raise service_failure
-    if failed:
+    if failed and not prepared.keep_going:
         detail = _failed_node_detail(journal, failed[0])
         suffix = f": {detail}" if detail else ""
         raise BuildError(f"Build failed at {failed[0]}{suffix}; see {run_directory}")
@@ -760,30 +847,117 @@ class PreparedBuild:
     through_stage: BuildStage
     profile: BackendProfile
     target: BuildTarget
+    refresh: bool = False
+    keep_going: bool = False
+    cache_only: bool = False
+
+    history: _RunHistory | None = None
+
+    def with_run_history(self) -> PreparedBuild:
+        """Index prior runs once for a sequence of disjoint queued chapter builds."""
+        return replace(self, history=_RunHistory(self.manifest.root, self.target.name))
+
+    def resumable_run(self) -> Path | None:
+        """Find an interrupted attempt that matches the prepared graph."""
+        if self.history is not None:
+            return self.history.resumable.get(self.plan.fingerprint)
+        return _find_resumable_run(
+            self.manifest.root, self.target.name, self.plan.fingerprint
+        )
+
+    def execution_lock(self) -> AbstractContextManager[None]:
+        """Hold exclusive access to this target and its managed output."""
+        return target_lock(
+            self.manifest.root / ".yakbox",
+            self.target.name,
+            output_root=self.target.output_root,
+        )
+
+    def speech_session(
+        self, stack: AsyncExitStack, log_path: Path
+    ) -> BuildSpeechSession:
+        """Create a lazy speech session scoped to the caller's exit stack."""
+        return BuildSpeechSession(
+            BackendSession.for_profile(self.profile),
+            self.manifest,
+            log_path,
+            stack,
+            cache_only=self.cache_only,
+            batch_budget=AdaptiveBatchBudget() if self.target.memory_aware else None,
+        )
 
     def preflight(self) -> BuildPreflight:
-        return self.work().report
+        return self.with_time_estimate(self.work().report)
+
+    def with_time_estimate(self, report: BuildPreflight) -> BuildPreflight:
+        counts = {
+            node.chapter_id: sum(
+                len(part.text)
+                for part in node.iter_parts()
+                if isinstance(part, SpeechChunk)
+            )
+            for node in self.plan.nodes
+            if node.stage is BuildStage.SYNTHESIZE
+        }
+        work = tuple(
+            TimedWork(
+                chapter.chapter_id,
+                stage,
+                counts.get(chapter.chapter_id, 0),
+                chapter.chunks_to_generate,
+            )
+            for chapter in report.chapter_work
+            for stage in chapter.pending_stages
+        )
+        return replace(
+            report,
+            time_estimate=estimate_build_time(
+                self.manifest.root,
+                self.target.name,
+                self.profile.name,
+                timing_fingerprint(self.profile),
+                work,
+            ),
+        )
 
     def work(self) -> _BuildWork:
-        return _preflight_for_plan(
+        work = _preflight_for_plan(
             self.manifest,
             self.plan,
             self.profile,
             self.target,
+            document=self.document,
             execution_nodes=self.nodes,
             from_stage=self.from_stage,
             through_stage=self.through_stage,
+            refresh=self.refresh,
+            history=self.history,
         )
+        if self.cache_only and work.missing_chunks:
+            limit = 20
+            examples = ", ".join(work.missing_chunks[:limit])
+            extra = len(work.missing_chunks) - limit
+            if extra > 0:
+                examples += f", and {extra} more"
+            raise SpeechCacheUnavailableError(
+                f"Cache-only build for {self.target.name} is missing "
+                f"{len(work.missing_chunks)} speech chunk(s): {examples}"
+            )
+        return work
 
     def select(
-        self, selection: str, since_release: Path | None
+        self, selection: str, since_release: Path | None, *, limit: int | None = None
     ) -> PreparedBuild | None:
-        ids = _selected_chapters(self, selection=selection, since_release=since_release)
+        ids = _selected_chapters(
+            self, selection=selection, since_release=since_release
+        )[:limit]
         if not ids:
             return None
-        full = select_plan_chapters(
-            self.full_plan, self.manifest, self.document, frozenset(ids)
-        )
+        return self.for_chapters(frozenset(ids))
+
+    def for_chapters(self, ids: frozenset[str]) -> PreparedBuild:
+        """Keep the full book context while executing a subset of chapters."""
+        full = select_plan_chapters(self.full_plan, self.manifest, self.document, ids)
         plan, nodes, _, _ = _select_stages(
             full, from_stage=self.from_stage, through_stage=self.through_stage
         )
@@ -793,10 +967,16 @@ class PreparedBuild:
         return {
             **self.plan.to_dict(root=self.manifest.root),
             "full_plan_fingerprint": self.full_plan.fingerprint,
+            "timing_fingerprint": timing_fingerprint(self.profile),
             "execution": {
                 "from_stage": self.from_stage.value,
                 "through_stage": self.through_stage.value,
                 "node_ids": [node.id for node in self.nodes],
+                **({"keep_going": True} if self.keep_going else {}),
+                **({"refresh": True} if self.refresh else {}),
+                **({"cache_only": True} if self.cache_only else {}),
+                "media_jobs": self.target.media_concurrency,
+                "memory_aware": self.target.memory_aware,
             },
         }
 
@@ -809,8 +989,13 @@ def prepare_build(
     chapter_selector: str | None = None,
     from_stage: BuildStage | str | None = None,
     through_stage: BuildStage | str | None = None,
+    exclude_chapters: tuple[str, ...] = (),
 ) -> PreparedBuild:
-    document = normalize_manifest(manifest)
+    document = normalize_manifest(manifest, target_name=target_name)
+    if exclude_chapters:
+        chapter_selector = _exclude_chapter_selection(
+            document, chapter_selector, exclude_chapters
+        )
     full_plan = plan_audiobook(
         manifest,
         document,
@@ -835,6 +1020,26 @@ def prepare_build(
         manifest.profile(plan.profile),
         target,
     )
+
+
+def _exclude_chapter_selection(
+    document: NormalizedDocument,
+    chapter_selector: str | None,
+    exclude_chapters: tuple[str, ...],
+) -> str:
+    try:
+        excluded = {
+            chapter.id
+            for selector in exclude_chapters
+            for chapter in _select_chapters(document.chapters, selector)
+        }
+        included = _select_chapters(document.chapters, chapter_selector)
+    except ValueError as error:
+        raise ValidationError(str(error)) from error
+    result = ",".join(chapter.id for chapter in included if chapter.id not in excluded)
+    if not result:
+        raise ValidationError("Chapter exclusions leave nothing to build")
+    return result
 
 
 def preflight_audiobook_build(
@@ -870,17 +1075,35 @@ async def _execute_node_chain(
     media_semaphore: asyncio.Semaphore,
     progress: _BuildProgressTracker,
     speech_nodes: frozenset[str],
+    retain_speech: bool = False,
+    refresh: bool = False,
+    keep_going: bool = False,
 ) -> _ExecutionOutcome:
     target = manifest.target(plan.target)
     records: list[ArtifactRecord] = []
     reused: list[str] = []
+    failures: list[str] = []
+    failed_chapters: set[str] = set()
     artifacts = PlanArtifacts(plan, target.output_root)
     remaining_speech = set(speech_nodes)
     for node in nodes:
         remaining_speech.discard(node.id)
-        existing = artifacts.reusable(node)
+        if node.chapter_id in failed_chapters:
+            _skip_failed_chapter_stage(node, journal, progress)
+            continue
+        existing = None if refresh else artifacts.reusable(node)
         if existing is not None:
-            if not remaining_speech:
+            if node.stage is BuildStage.SYNTHESIZE:
+                refresh_reused_sources(
+                    assembly_manifest_path(
+                        manifest.root, target=target.name, chapter_id=node.chapter_id
+                    ),
+                    workspace=manifest.root,
+                    raw_digest=existing.sha256,
+                    fingerprint=node.fingerprint,
+                    sources=node.chunk_sources,
+                )
+            if not retain_speech and not remaining_speech:
                 await speech.release()
             expected_voices = _node_logical_voice_names(plan, node, manifest)
             if existing.logical_voices != expected_voices:
@@ -915,7 +1138,11 @@ async def _execute_node_chain(
                 run_id=run_id,
                 speech=speech,
                 media_semaphore=media_semaphore,
-                release_speech=speech.release if not remaining_speech else None,
+                release_speech=(
+                    speech.release
+                    if not retain_speech and not remaining_speech
+                    else None
+                ),
                 master_sha256=artifacts.master_digest(node),
             )
         except Exception as error:  # noqa: BLE001 - node boundary records safe failure
@@ -936,7 +1163,11 @@ async def _execute_node_chain(
                 terminal=True,
                 error=detail,
             )
-            return _ExecutionOutcome(tuple(records), tuple(reused), (node.id,))
+            failures.append(node.id)
+            if not keep_going:
+                break
+            failed_chapters.add(node.chapter_id)
+            continue
         artifacts.remember_verified(node, record)
         records.append(record)
         journal.append(
@@ -947,7 +1178,19 @@ async def _execute_node_chain(
             artifact_sha256=record.sha256,
         )
         progress.emit(BuildProgressEvent.COMPLETED, node, terminal=True)
-    return _ExecutionOutcome(tuple(records), tuple(reused), ())
+    return _ExecutionOutcome(tuple(records), tuple(reused), tuple(failures))
+
+
+def _skip_failed_chapter_stage(
+    node: PlanNode, journal: RunJournal, progress: _BuildProgressTracker
+) -> None:
+    journal.append(
+        "node_not_run",
+        node_id=node.id,
+        fingerprint=node.fingerprint,
+        error="earlier chapter stage failed",
+    )
+    progress.emit(BuildProgressEvent.NOT_RUN, node, terminal=True)
 
 
 async def audition_audiobook(
@@ -960,11 +1203,13 @@ async def audition_audiobook(
     matrix: tuple[str, ...] = (),
 ) -> tuple[ArtifactRecord, ...]:
     """Render bounded comparison samples for one or more backend profiles."""
-    document = normalize_manifest(manifest)
+    document = normalize_manifest(manifest, target_name=target_name)
     sample = (
         _audition_text(document, chapter_selector)
         if text is None
-        else apply_pronunciations(text, manifest.pronunciations)
+        else apply_pronunciations(
+            text, manifest.pronunciations, spoken_locale=document.spoken_locale
+        )
     )
     run_id = new_run_id()
     target = manifest.target(target_name)
@@ -1240,11 +1485,13 @@ async def preview_audiobook(
 ) -> ArtifactRecord:
     """Render a bounded chapter/selection preview outside the production DAG."""
 
-    document = normalize_manifest(manifest)
+    document = normalize_manifest(manifest, target_name=target_name)
     sample = (
         _audition_text(document, chapter_selector)
         if text is None
-        else apply_pronunciations(text, manifest.pronunciations)
+        else apply_pronunciations(
+            text, manifest.pronunciations, spoken_locale=document.spoken_locale
+        )
     )
     if not sample.strip():
         raise BuildError("Preview text must not be empty")
@@ -1307,8 +1554,12 @@ def check_release(
     *,
     target_name: str = "default",
     write_manifest: bool = False,
+    label: str | None = None,
 ) -> ReleaseCheck:
     """Validate release completeness and optionally publish immutable evidence."""
+    if label is not None and not write_manifest:
+        raise ValidationError("A label requires publishing a release")
+    label = publication_label(label)
     target = manifest.target(target_name)
     lock = (
         target_lock(
@@ -1321,10 +1572,48 @@ def check_release(
         return _check_release(
             prepare_build(manifest, target_name=target_name),
             write_manifest=write_manifest,
+            label=label,
         )
 
 
-def _check_release(prepared: PreparedBuild, *, write_manifest: bool) -> ReleaseCheck:
+def publish_completed_build(
+    manifest: AudiobookManifest, result: BuildResult, *, label: str | None = None
+) -> ReleaseCheck:
+    """Publish only if the current full target still matches the finished build."""
+    label = publication_label(label)
+    target = manifest.target(result.target)
+    with target_lock(
+        manifest.root / ".yakbox", target.name, output_root=target.output_root
+    ):
+        prepared = prepare_build(manifest, target_name=target.name)
+        if result.status is not BuildStatus.COMPLETE or (
+            prepared.plan.fingerprint != result.plan_fingerprint
+        ):
+            raise BuildError(
+                "The full target changed after the build. "
+                "Build it again before publishing."
+            )
+        return _check_release(prepared, write_manifest=True, label=label)
+
+
+_MAX_RELEASE_LABEL_LENGTH = 120
+
+
+def publication_label(label: str | None) -> str | None:
+    """Validate optional single-line metadata for a publication."""
+    if label is None:
+        return None
+    cleaned = label.strip()
+    if not 1 <= len(cleaned) <= _MAX_RELEASE_LABEL_LENGTH or not label.isprintable():
+        raise ValidationError(
+            "Release label must contain 1 to 120 printable characters"
+        )
+    return cleaned
+
+
+def _check_release(
+    prepared: PreparedBuild, *, write_manifest: bool, label: str | None = None
+) -> ReleaseCheck:
     manifest, document, plan, target = (
         prepared.manifest,
         prepared.document,
@@ -1389,6 +1678,7 @@ def _check_release(prepared: PreparedBuild, *, write_manifest: bool) -> ReleaseC
             mp3s=mp3s,
             release_voice=release_voice,
             release_voices=release_voices,
+            label=label,
         )
     return ReleaseCheck(
         complete=not issues,
@@ -1443,6 +1733,72 @@ def _node_logical_voice_names(
     return tuple(names)
 
 
+@dataclass(frozen=True, slots=True)
+class ReleaseListing:
+    """Metadata from a saved immutable audiobook release."""
+
+    release_id: str
+    published_at: datetime
+    target: str
+    formats: tuple[str, ...]
+    manifest_path: Path
+    statistics: ReleaseStatistics
+    label: str | None = None
+
+
+def list_releases(manifest_path: Path, target_name: str) -> tuple[ReleaseListing, ...]:
+    """List immutable snapshots for a target in reverse chronological order."""
+    output = find_target(load_release_targets(manifest_path), target_name).output_root
+    root = safe_child(output, output / "release")
+    records = (
+        _release_listing(safe_child(root, path), target_name, output)
+        for path in sorted(root.glob("*/release.json"))
+        if not path.is_symlink() and not path.parent.is_symlink()
+    )
+    return tuple(
+        sorted(
+            (entry for entry in records if entry.target == target_name),
+            key=lambda entry: (entry.published_at, entry.release_id),
+            reverse=True,
+        )
+    )
+
+
+def _release_listing(path: Path, target_name: str, output: Path) -> ReleaseListing:
+    raw = _load_release_document(path)
+    timestamp, target = raw.get("timestamp"), raw.get("target", target_name)
+    label = raw.get("label")
+    if (
+        raw["release_id"] != path.parent.name
+        or raw.get("$schema") != schema_uri("audiobook-release")
+        or raw.get("schema_version") != 1
+        or not isinstance(timestamp, str)
+        or not isinstance(target, str)
+        or (label is not None and not isinstance(label, str))
+    ):
+        raise ArtifactError(f"Invalid release manifest: {path}")
+    try:
+        published_at = datetime.fromisoformat(timestamp)
+    except ValueError as error:
+        raise ArtifactError(f"Invalid release date: {path}") from error
+    if published_at.utcoffset() is None:
+        raise ArtifactError(f"Missing release timezone: {path}")
+    formats = tuple(
+        key
+        for key, group in (("wav", "master_wavs"), ("mp3", "delivery_mp3s"))
+        if raw.get(group)
+    )
+    return ReleaseListing(
+        path.parent.name,
+        published_at.astimezone(UTC),
+        target,
+        formats,
+        path,
+        snapshot_statistics(raw, output, path.parent),
+        label,
+    )
+
+
 def diff_releases(left: Path, right: Path) -> ReleaseDiff:
     """Compare two immutable release manifests by artifact and metadata identity."""
     left_document = _load_release_document(left)
@@ -1477,9 +1833,18 @@ def diff_releases(left: Path, right: Path) -> ReleaseDiff:
         metadata_changes=tuple(
             key
             for key in metadata_keys
-            if left_document.get(key) != right_document.get(key)
+            if _release_metadata(left_document, key)
+            != _release_metadata(right_document, key)
         ),
     )
+
+
+def _release_metadata(document: dict[str, object], key: str) -> object:
+    value = document.get(key)
+    if key == "book" and isinstance(value, dict):
+        # The cover digest identifies the artwork in both legacy and new snapshots.
+        return {name: item for name, item in value.items() if name != "cover_path"}
+    return value
 
 
 def _load_release_document(path: Path) -> dict[str, object]:
@@ -1540,14 +1905,21 @@ def _snapshot_release(
     mp3s: tuple[Path, ...],
     release_voice: LogicalVoice,
     release_voices: tuple[LogicalVoice, ...],
+    label: str | None,
 ) -> tuple[tuple[Path, ...], tuple[Path, ...], Path]:
+    book = target.book_metadata(manifest.book)
     release_root = target.output_root / "release" / release_id
-    _validate_release_storage(target, (*masters, *mp3s))
+    media = (*masters, *mp3s)
+    if book.cover is not None:
+        media = (*media, book.cover)
+    _validate_release_budget(target, media)
+    storage = ReleaseStorage(target.output_root)
     snapshot_masters = tuple(release_root / "wav" / source.name for source in masters)
     snapshot_mp3s = tuple(release_root / "mp3" / source.name for source in mp3s)
     release_manifest = release_root / "release.json"
     profile = manifest.profile(plan.profile)
     try:
+        cover = _snapshot_cover(book.cover, release_root, target, release_id, storage)
         for source, destination in zip(masters, snapshot_masters, strict=True):
             _copy_release_artifact(
                 source,
@@ -1560,6 +1932,7 @@ def _snapshot_release(
                 release_voice=release_voice,
                 release_voices=release_voices,
                 profile=profile,
+                storage=storage,
             )
         for source, destination in zip(mp3s, snapshot_mp3s, strict=True):
             _copy_release_artifact(
@@ -1573,12 +1946,14 @@ def _snapshot_release(
                 release_voice=release_voice,
                 release_voices=release_voices,
                 profile=profile,
+                storage=storage,
             )
         atomic_write_json(
             release_manifest,
             {
                 **runtime_metadata("audiobook-release"),
                 "release_id": release_id,
+                **({"label": label} if label is not None else {}),
                 "target": target_name,
                 "profile": plan.profile,
                 "plan_fingerprint": plan.fingerprint,
@@ -1592,24 +1967,32 @@ def _snapshot_release(
                     "media_tools": media_tool_versions(),
                 },
                 "book": {
-                    "title": manifest.book.title,
-                    "subtitle": manifest.book.subtitle,
-                    "author": manifest.book.author,
-                    "narrator": manifest.book.narrator,
-                    "language": manifest.book.language,
-                    "copyright": manifest.book.copyright,
-                    "publisher": manifest.book.publisher,
-                    "genre": manifest.book.genre,
-                    "series": manifest.book.series,
-                    "series_position": manifest.book.series_position,
-                    "isbn": manifest.book.isbn,
-                    "publication_date": manifest.book.publication_date,
-                    "cover_sha256": (
-                        sha256_file(manifest.book.cover)
-                        if manifest.book.cover is not None
-                        else None
+                    "title": book.title,
+                    "subtitle": book.subtitle,
+                    "author": book.author,
+                    "narrator": book.narrator,
+                    "language": book.language,
+                    "copyright": book.copyright,
+                    "publisher": book.publisher,
+                    "genre": book.genre,
+                    "series": book.series,
+                    "series_position": book.series_position,
+                    "isbn": book.isbn,
+                    "publication_date": book.publication_date,
+                    "cover_sha256": cover.sha256 if cover is not None else None,
+                    **(
+                        {"cover_path": cover.path.relative_to(release_root).as_posix()}
+                        if cover is not None
+                        else {}
                     ),
                 },
+                "storage": {
+                    "shared_audio_bytes": storage.shared_audio_bytes,
+                    "copied_audio_bytes": storage.copied_audio_bytes,
+                },
+                "statistics": measure_release(
+                    len(document.chapters), snapshot_masters, snapshot_mp3s
+                ).to_dict(),
                 "chapters": [
                     {
                         "id": chapter.id,
@@ -1693,18 +2076,40 @@ def _snapshot_release(
     return snapshot_masters, snapshot_mp3s, release_manifest
 
 
-def _validate_release_storage(
+def _snapshot_cover(
+    source: Path | None,
+    release_root: Path,
     target: BuildTarget,
-    sources: tuple[Path, ...],
-) -> None:
-    required = sum(path.stat().st_size for path in sources)
-    available = shutil.disk_usage(target.output_root).free
-    if required > available:
-        raise ArtifactError(
-            f"Release snapshot requires {required} bytes but only {available} are free"
-        )
+    release_id: str,
+    storage: ReleaseStorage,
+) -> ArtifactRecord | None:
+    if source is None:
+        return None
+    destination = safe_child(
+        release_root, release_root / "assets" / f"cover{source.suffix.lower()}"
+    )
+    digest = storage.store(source, destination, audio=False)
+    record = ArtifactRecord(
+        schema_version=1,
+        id=f"{target.name}:release:{release_id}:cover",
+        kind=ArtifactKind.RELEASE,
+        path=destination,
+        sha256=digest,
+        size=destination.stat().st_size,
+        fingerprint=digest,
+        target=target.name,
+        run_id=release_id,
+        protected=True,
+        media_type=mimetypes.guess_file_type(destination)[0],
+    )
+    write_artifact_record(record, root=target.output_root)
+    return record
+
+
+def _validate_release_budget(target: BuildTarget, sources: tuple[Path, ...]) -> None:
     if target.storage_budget_bytes is None:
         return
+    required = sum(path.stat().st_size for path in sources)
     existing = sum(
         path.stat().st_size for path in target.output_root.rglob("*") if path.is_file()
     )
@@ -1727,9 +2132,9 @@ def _copy_release_artifact(
     release_voice: LogicalVoice,
     release_voices: tuple[LogicalVoice, ...],
     profile: BackendProfile,
+    storage: ReleaseStorage,
 ) -> None:
-    copy_audio(source, destination)
-    digest = sha256_file(destination)
+    digest = storage.store(source, destination)
     write_artifact_record(
         ArtifactRecord(
             schema_version=1,
@@ -1841,14 +2246,21 @@ def _release_file_integrity_issue(record: ArtifactRecord, path: Path) -> str | N
 
 
 def assemble_release(
-    manifest: AudiobookManifest, *, target_name: str = "default"
+    manifest: AudiobookManifest,
+    *,
+    target_name: str = "default",
+    chapter_selector: str | None = None,
 ) -> Path:
-    """Assemble the configured M4B output for a completed build target."""
+    """Assemble a full target or an excerpt from verified chapter masters."""
     target = manifest.target(target_name)
     with target_lock(
         manifest.root / ".yakbox", target.name, output_root=target.output_root
     ):
-        return _assemble_release(prepare_build(manifest, target_name=target_name))
+        return _assemble_release(
+            prepare_build(
+                manifest, target_name=target_name, chapter_selector=chapter_selector
+            )
+        )
 
 
 def _assemble_release(prepared: PreparedBuild) -> Path:
@@ -1858,38 +2270,39 @@ def _assemble_release(prepared: PreparedBuild) -> Path:
         prepared.full_plan,
         prepared.target,
     )
+    book = target.book_metadata(manifest.book)
     target_name = target.name
-    check = _check_release(prepared, write_manifest=False)
-    if not check.complete:
-        raise BuildError(
-            "Cannot assemble incomplete release: " + "; ".join(check.issues)
-        )
+    masters = _assembly_masters(prepared)
     if not target.m4b:
         raise BuildError("M4B assembly is not enabled for this target")
     release_voices = _plan_logical_voices(plan, manifest)
     assembly_id = new_run_id()
+    suffix = "" if plan.complete_document else "-excerpt"
     destination = (
         target.output_root
         / "release"
         / assembly_id
-        / f"{_safe_name(manifest.book.title)}.m4b"
+        / f"{_safe_name(book.title)}{suffix}.m4b"
     )
-    chapter_titles = tuple(chapter.title for chapter in document.chapters)
+    selected = {path.stem for path in masters}
+    chapter_titles = tuple(
+        chapter.title for chapter in document.chapters if chapter.id in selected
+    )
     assemble_m4b(
-        check.master_wavs,
+        masters,
         destination,
-        title=manifest.book.title,
-        author=manifest.book.author,
-        narrator=manifest.book.narrator,
-        subtitle=manifest.book.subtitle,
-        genre=manifest.book.genre,
-        publisher=manifest.book.publisher,
-        copyright=manifest.book.copyright,
-        language=manifest.book.language,
-        date=manifest.book.publication_date,
-        series=manifest.book.series,
-        series_position=manifest.book.series_position,
-        cover=manifest.book.cover,
+        title=book.title,
+        author=book.author,
+        narrator=book.narrator,
+        subtitle=book.subtitle,
+        genre=book.genre,
+        publisher=book.publisher,
+        copyright=book.copyright,
+        language=book.language,
+        date=book.publication_date,
+        series=book.series,
+        series_position=book.series_position,
+        cover=book.cover,
         chapter_titles=chapter_titles,
         bitrate=target.m4b_bitrate,
     )
@@ -1900,13 +2313,11 @@ def _assemble_release(prepared: PreparedBuild) -> Path:
         path=destination.resolve(),
         sha256=sha256_file(destination),
         size=destination.stat().st_size,
-        fingerprint=_assembly_fingerprint(
-            check.master_wavs, chapter_titles, manifest, target
-        ),
+        fingerprint=_assembly_fingerprint(masters, chapter_titles, manifest, target),
         target=target_name,
         run_id=assembly_id,
         protected=True,
-        dependencies=tuple(f"{path.stem}:master" for path in check.master_wavs),
+        dependencies=tuple(f"{path.stem}:master" for path in masters),
         media_type="audio/mp4",
         logical_voice=manifest.profile(plan.profile).voice,
         logical_voices=tuple(voice.name for voice in release_voices),
@@ -1917,6 +2328,34 @@ def _assemble_release(prepared: PreparedBuild) -> Path:
     )
     write_artifact_record(record, root=target.output_root)
     return destination
+
+
+def _assembly_masters(prepared: PreparedBuild) -> tuple[Path, ...]:
+    plan = prepared.full_plan
+    if plan.complete_document:
+        check = _check_release(prepared, write_manifest=False)
+        if not check.complete:
+            raise BuildError(
+                "Cannot assemble incomplete release: " + "; ".join(check.issues)
+            )
+        return check.master_wavs
+    target, manifest = prepared.target, prepared.manifest
+    artifacts = PlanArtifacts(plan, target.output_root)
+    masters = tuple(node for node in plan.nodes if node.stage is BuildStage.MASTER)
+    issues = [
+        issue
+        for node in masters
+        for issue in _release_artifact_issues(
+            node.output,
+            node,
+            artifacts=artifacts,
+            expected_voices=_node_logical_voice_names(plan, node, manifest),
+            quality=quality_policy(target),
+        )
+    ]
+    if issues:
+        raise BuildError("Cannot assemble excerpt: " + "; ".join(issues))
+    return tuple(node.output for node in masters)
 
 
 async def _execute_node(
@@ -1935,6 +2374,7 @@ async def _execute_node(
     profile = manifest.profile(plan.profile)
     logical_voice = manifest.voice(profile.voice)
     logical_voices = _node_logical_voice_names(plan, node, manifest)
+    output_digest = None
     if node.stage is BuildStage.SYNTHESIZE:
         async with chapter_cache_lock(manifest.root):
             await synthesize_chapter(
@@ -1948,7 +2388,9 @@ async def _execute_node(
             )
         media_type = "audio/wav"
     elif node.stage is BuildStage.MASTER:
-        await master_chapter(node, plan, target, media_semaphore)
+        output_digest = await master_chapter(
+            node, plan, target, media_semaphore, manifest=manifest, document=document
+        )
         media_type = "audio/wav"
     elif node.stage is BuildStage.VERIFY_MANUSCRIPT:
         await verify_chapter(node, plan, document, manifest)
@@ -1973,7 +2415,7 @@ async def _execute_node(
         id=node.id,
         kind=STAGE_KINDS[node.stage],
         path=node.output.resolve(),
-        sha256=sha256_file(node.output),
+        sha256=output_digest or sha256_file(node.output),
         size=node.output.stat().st_size,
         fingerprint=node.fingerprint,
         target=plan.target,
@@ -2123,6 +2565,7 @@ def _preview_sample(text: str, profile: BackendProfile) -> str:
 class _BuildWork:
     report: BuildPreflight
     speech_nodes: frozenset[str]
+    missing_chunks: tuple[str, ...]
 
 
 def _preflight_for_plan(
@@ -2131,13 +2574,20 @@ def _preflight_for_plan(
     profile: BackendProfile,
     target: BuildTarget,
     *,
+    document: NormalizedDocument,
     execution_nodes: tuple[PlanNode, ...] | None = None,
     from_stage: BuildStage = BuildStage.SYNTHESIZE,
     through_stage: BuildStage = BuildStage.INSPECT,
+    refresh: bool = False,
+    history: _RunHistory | None = None,
 ) -> _BuildWork:
     selected = execution_nodes if execution_nodes is not None else plan.nodes
     artifacts = PlanArtifacts(plan, target.output_root)
-    reusable = {node.id for node in selected if artifacts.reusable(node) is not None}
+    reusable = (
+        set()
+        if refresh
+        else {node.id for node in selected if artifacts.reusable(node) is not None}
+    )
     pending = tuple(node for node in selected if node.id not in reusable)
     pending_chapter_ids = {node.chapter_id for node in pending}
     synthesis_nodes = tuple(
@@ -2149,22 +2599,8 @@ def _preflight_for_plan(
         synthesis_nodes,
     )
     texts = cache_analysis.texts
-    chapter_characters = {
-        node.chapter_id: sum(
-            len(chunk)
-            for index, chunk in enumerate(node.chunks)
-            if node.pause_milliseconds(index) is None
-        )
-        for node in plan.nodes
-        if node.stage is BuildStage.SYNTHESIZE
-        and node.chapter_id in pending_chapter_ids
-    }
-    estimated_output_bytes = sum(
-        max(
-            _STORAGE_BYTES_PER_CHAPTER_FLOOR,
-            characters * _STORAGE_BYTES_PER_CHARACTER,
-        )
-        for characters in chapter_characters.values()
+    storage = estimate_storage(
+        manifest, document, plan, target, profile, pending=pending
     )
     short_utterance_chunks = (
         sum(
@@ -2183,12 +2619,13 @@ def _preflight_for_plan(
         reusable_nodes=len(reusable),
         pending_nodes=len(pending),
         pending_chapters=len(pending_chapter_ids),
-        estimated_output_bytes=estimated_output_bytes,
+        estimated_output_bytes=storage.output_bytes,
+        estimated_temporary_bytes=storage.temporary_bytes,
         available_bytes=shutil.disk_usage(storage_path).free,
         storage_budget_bytes=target.storage_budget_bytes,
         hosted_work=None,
         reusable_node_ids=tuple(sorted(reusable)),
-        change_summary=_compare_to_previous_success(manifest, plan),
+        change_summary=_compare_to_previous_success(manifest, plan, history=history),
         from_stage=from_stage,
         through_stage=through_stage,
         short_utterance_chunks=short_utterance_chunks,
@@ -2200,11 +2637,14 @@ def _preflight_for_plan(
         pending_synthesis_chunks=cache_analysis.pending_chunks,
         affected_join_count=cache_analysis.affected_join_count,
         estimated_synthesis_characters=sum(len(text) for text in texts),
+        chapter_work=_chapter_build_work(selected, reusable, cache_analysis),
         estimated_model_loads=(
             1 if texts and isinstance(profile.options, ChatterboxOptions) else 0
         ),
     )
-    return _BuildWork(report, cache_analysis.speech_nodes)
+    return _BuildWork(
+        report, cache_analysis.speech_nodes, cache_analysis.missing_chunks
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -2215,6 +2655,27 @@ class _SynthesisCacheAnalysis:
     reusable_chunks: int
     pending_chunks: int
     affected_join_count: int
+    chapter_chunks: dict[str, tuple[int, int, int]]
+    missing_chunks: tuple[str, ...]
+
+
+def _chapter_build_work(
+    selected: tuple[PlanNode, ...],
+    reusable: set[str],
+    cache_analysis: _SynthesisCacheAnalysis,
+) -> tuple[_ChapterBuildWork, ...]:
+    chapters: dict[str, list[PlanNode]] = {}
+    for node in selected:
+        chapters.setdefault(node.chapter_id, []).append(node)
+    return tuple(
+        _ChapterBuildWork(
+            chapter_id,
+            tuple(node.stage.value for node in nodes if node.id not in reusable),
+            tuple(node.stage.value for node in nodes if node.id in reusable),
+            *cache_analysis.chapter_chunks.get(chapter_id, (0, 0, 0)),
+        )
+        for chapter_id, nodes in chapters.items()
+    )
 
 
 def _analyze_synthesis_cache(
@@ -2223,10 +2684,13 @@ def _analyze_synthesis_cache(
     nodes: tuple[PlanNode, ...],
 ) -> _SynthesisCacheAnalysis:
     texts: list[str] = []
+    missing_chunks: list[str] = []
     total = 0
     speech_nodes: set[str] = set()
     dirty_indices: dict[str, set[int]] = {}
+    chapter_chunks: dict[str, tuple[int, int, int]] = {}
     for node in nodes:
+        before, cached, repairs = len(texts), 0, 0
         for index, part in enumerate(node.iter_parts(), start=1):
             if isinstance(part, PauseChunk):
                 continue
@@ -2238,6 +2702,7 @@ def _analyze_synthesis_cache(
             )
             total += 1
             if repair_fingerprint is not None:
+                repairs += 1
                 dirty_indices.setdefault(node.id, set()).add(index - 1)
                 continue
             routed_profile = profile_from_route(manifest, route, profile)
@@ -2266,7 +2731,11 @@ def _analyze_synthesis_cache(
             ):
                 speech_nodes.add(node.id)
                 texts.append(chunk)
+                missing_chunks.append(f"{node.chapter_id}/{chunk_id}")
                 dirty_indices.setdefault(node.id, set()).add(index - 1)
+            else:
+                cached += 1
+        chapter_chunks[node.chapter_id] = (len(texts) - before, cached, repairs)
     affected = sum(
         len(
             {
@@ -2286,6 +2755,8 @@ def _analyze_synthesis_cache(
         reusable_chunks=total - len(texts),
         pending_chunks=len(texts),
         affected_join_count=affected,
+        chapter_chunks=chapter_chunks,
+        missing_chunks=tuple(missing_chunks),
     )
 
 
@@ -2384,10 +2855,10 @@ def _nearest_existing_parent(path: Path) -> Path:
 
 
 def _validate_storage_preflight(preflight: BuildPreflight) -> None:
-    if preflight.estimated_output_bytes > preflight.available_bytes:
+    if preflight.required_disk_bytes > preflight.available_bytes:
         raise BuildError(
             "Insufficient free disk space before synthesis: approximately "
-            f"{preflight.estimated_output_bytes} byte(s) are required but "
+            f"{preflight.required_disk_bytes} byte(s) are required but "
             f"{preflight.available_bytes} are available"
         )
     if (
@@ -2401,9 +2872,91 @@ def _validate_storage_preflight(preflight: BuildPreflight) -> None:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class _SuccessfulRun:
+    directory: Path
+    node_ids: frozenset[str]
+
+
+class _RunHistory:
+    """A snapshot of candidate run identities, with full plans read only on demand."""
+
+    def __init__(self, workspace: Path, target: str) -> None:
+        self.resumable: dict[str, Path] = {}
+        self.complete: _SuccessfulRun | None = None
+        self.successful: dict[str, list[_SuccessfulRun]] = defaultdict(list)
+        for directory in _run_directories(workspace):
+            plan_path, summary_path = directory / "plan.json", directory / "run.json"
+            if not plan_path.is_file():
+                continue
+            plan = _read_prior_run_plan(plan_path)
+            if plan.get("target") != target:
+                continue
+            summary = (
+                _read_prior_run_summary(summary_path) if summary_path.is_file() else {}
+            )
+            if summary.get("status") != "complete":
+                if isinstance(fingerprint := plan.get("fingerprint"), str):
+                    self.resumable.setdefault(fingerprint, directory)
+            elif summary.get("target") == target:
+                self._index_success(directory, plan)
+
+    def _index_success(self, directory: Path, plan: dict[str, object]) -> None:
+        run = _SuccessfulRun(directory, frozenset(_serialized_plan_nodes(plan)))
+        if self.complete is None and plan.get("complete_document", True) is True:
+            self.complete = run
+        for node_id in run.node_ids:
+            self.successful[node_id].append(run)
+
+    def previous(
+        self, *, complete_document: bool, node_ids: frozenset[str]
+    ) -> tuple[str, dict[str, object]] | None:
+        run = self.complete if complete_document else self._matching_success(node_ids)
+        if run is None:
+            return None
+        return run.directory.name, _read_prior_run_plan(run.directory / "plan.json")
+
+    def _matching_success(self, node_ids: frozenset[str]) -> _SuccessfulRun | None:
+        if not node_ids:
+            return None
+        key = min(node_ids, key=lambda node_id: len(self.successful.get(node_id, ())))
+        return next(
+            (run for run in self.successful.get(key, ()) if node_ids <= run.node_ids),
+            None,
+        )
+
+
+def _run_directories(workspace: Path) -> tuple[Path, ...]:
+    root = workspace.resolve() / ".yakbox" / "runs"
+    if not root.exists():
+        return ()
+    return tuple(
+        sorted((path for path in root.iterdir() if path.is_dir()), reverse=True)
+    )
+
+
+def _read_prior_run_plan(path: Path) -> dict[str, object]:
+    plan = _load_json_object(path, "prior run plan")
+    if (
+        plan.get("$schema") != schema_uri("audiobook-plan")
+        or plan.get("schema_version") != 1
+    ):
+        raise BuildError(f"Unsupported prior run plan: {path}")
+    return plan
+
+
+def _read_prior_run_summary(path: Path) -> dict[str, object]:
+    summary = _load_json_object(path, "prior run")
+    if summary.get("schema_version") != 1:
+        raise BuildError(f"Unsupported prior run summary: {path}")
+    return summary
+
+
 def _compare_to_previous_success(
     manifest: AudiobookManifest,
     plan: BuildPlan,
+    *,
+    history: _RunHistory | None = None,
 ) -> BuildChangeSummary:
     current = {
         node.id: {
@@ -2412,11 +2965,16 @@ def _compare_to_previous_success(
         }
         for node in plan.nodes
     }
-    previous = _latest_successful_plan(
-        manifest.root,
-        plan.target,
-        complete_document=plan.complete_document,
-        current_node_ids=frozenset(current),
+    node_ids = frozenset(current)
+    previous = (
+        history.previous(complete_document=plan.complete_document, node_ids=node_ids)
+        if history is not None
+        else _latest_successful_plan(
+            manifest.root,
+            plan.target,
+            complete_document=plan.complete_document,
+            current_node_ids=node_ids,
+        )
     )
     if previous is None:
         added = tuple(sorted(current))
@@ -2474,30 +3032,15 @@ def _latest_successful_plan(
     complete_document: bool,
     current_node_ids: frozenset[str],
 ) -> tuple[str, dict[str, object]] | None:
-    runs = workspace.resolve() / ".yakbox" / "runs"
-    if not runs.exists():
-        return None
-    directories = sorted(
-        (path for path in runs.iterdir() if path.is_dir()),
-        key=lambda path: path.name,
-        reverse=True,
-    )
-    for directory in directories:
+    for directory in _run_directories(workspace):
         summary_path = directory / "run.json"
         plan_path = directory / "plan.json"
         if not summary_path.is_file() or not plan_path.is_file():
             continue
-        summary = _load_json_object(summary_path, "prior run")
-        if summary.get("schema_version") != 1:
-            raise BuildError(f"Unsupported prior run summary: {summary_path}")
+        summary = _read_prior_run_summary(summary_path)
         if summary.get("status") != "complete" or summary.get("target") != target:
             continue
-        previous_plan = _load_json_object(plan_path, "prior run plan")
-        if (
-            previous_plan.get("$schema") != schema_uri("audiobook-plan")
-            or previous_plan.get("schema_version") != 1
-        ):
-            raise BuildError(f"Unsupported prior run plan: {plan_path}")
+        previous_plan = _read_prior_run_plan(plan_path)
         prior_complete = previous_plan.get("complete_document", True)
         if complete_document and prior_complete is not True:
             continue
@@ -2551,35 +3094,21 @@ def _find_resumable_run(
     target: str,
     plan_fingerprint: str,
 ) -> Path | None:
-    runs = workspace.resolve() / ".yakbox" / "runs"
-    if not runs.exists():
-        return None
-    for directory in sorted(
-        (path for path in runs.iterdir() if path.is_dir()),
-        key=lambda path: path.name,
-        reverse=True,
-    ):
+    for directory in _run_directories(workspace):
         plan_path = directory / "plan.json"
         if not plan_path.is_file():
             continue
-        prior_plan = _load_json_object(plan_path, "prior run plan")
-        if (
-            prior_plan.get("$schema") != schema_uri("audiobook-plan")
-            or prior_plan.get("schema_version") != 1
-        ):
-            raise BuildError(f"Unsupported prior run plan: {plan_path}")
+        prior_plan = _read_prior_run_plan(plan_path)
         if (
             prior_plan.get("target") != target
             or prior_plan.get("fingerprint") != plan_fingerprint
         ):
             continue
         summary = directory / "run.json"
-        if not summary.exists():
-            return directory
-        result = _load_json_object(summary, "prior run")
-        if result.get("schema_version") != 1:
-            raise BuildError(f"Unsupported prior run summary: {summary}")
-        if result.get("status") != "complete":
+        if (
+            not summary.exists()
+            or _read_prior_run_summary(summary).get("status") != "complete"
+        ):
             return directory
     return None
 
@@ -2700,26 +3229,27 @@ def _assembly_fingerprint(
     manifest: AudiobookManifest,
     target: BuildTarget,
 ) -> str:
-    digest = hashlib.sha256(b"audiobook-m4b-v3")
+    book = target.book_metadata(manifest.book)
+    digest = hashlib.sha256(b"audiobook-m4b-v5")
+    if book.subtitle is not None:
+        digest.update(b":description-tag")
     for chapter in chapters:
         digest.update(bytes.fromhex(sha256_file(chapter)))
     metadata = {
         "book": {
-            "title": manifest.book.title,
-            "subtitle": manifest.book.subtitle,
-            "author": manifest.book.author,
-            "narrator": manifest.book.narrator,
-            "language": manifest.book.language,
-            "copyright": manifest.book.copyright,
-            "publisher": manifest.book.publisher,
-            "genre": manifest.book.genre,
-            "series": manifest.book.series,
-            "series_position": manifest.book.series_position,
-            "publication_date": manifest.book.publication_date,
+            "title": book.title,
+            "subtitle": book.subtitle,
+            "author": book.author,
+            "narrator": book.narrator,
+            "language": book.language,
+            "copyright": book.copyright,
+            "publisher": book.publisher,
+            "genre": book.genre,
+            "series": book.series,
+            "series_position": book.series_position,
+            "publication_date": book.publication_date,
             "cover_sha256": (
-                sha256_file(manifest.book.cover)
-                if manifest.book.cover is not None
-                else None
+                sha256_file(book.cover) if book.cover is not None else None
             ),
         },
         "bitrate": target.m4b_bitrate,

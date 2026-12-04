@@ -153,13 +153,23 @@ Each event reports `content_match`, `metadata_missing`, `audio_missing`,
 
 ## Finding a problem by timestamp
 
-Every raw chapter build writes an exact frame timeline under
-`.yakbox/assemblies/<target>/<chapter>.json`. Map a heard timestamp back to its
-source with:
+Every raw chapter build writes a frame timeline under
+`.yakbox/assemblies/<target>/<chapter>.json`. Look up a heard timestamp in the
+working master with:
 
 ```console
-yakbox repair locate 0002-new-partner 197.42 yakbox.toml
+yakbox repair locate 0002-new-partner 03:17.420 yakbox.toml
 ```
+
+Use seconds, `MM:SS`, or `HH:MM:SS`, with optional fractional seconds.
+The lookup accounts for inserted cues and reports when the timestamp lands
+inside a cue or beyond the chapter. A digest-verified master can still be
+located after raw audio cleanup. Pass `--raw` when listening to the raw
+narration WAV. Yakbox also uses the raw timeline when the chapter has no
+working master. If the master timing is missing or stale, run
+`yakbox build --refresh-from master` for that chapter before looking up
+a master timestamp. Line numbers follow the source used by the latest build,
+including builds that reuse the narration WAV.
 
 The result contains the stable chunk ID, source lines, speaker/profile route,
 and the two adjacent join indices. After a repair, automatic join QA runs only

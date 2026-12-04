@@ -9,11 +9,13 @@ from enum import StrEnum
 from pathlib import Path
 
 from yakbox._files import sha256_file
+from yakbox.audio.master import DEFAULT_MASTERING_LUFS, DEFAULT_MASTERING_TRUE_PEAK_DBFS
 from yakbox.audiobook.backend import (
     chunk_request,
     phoneme_policy_fingerprint,
     render_fingerprint,
 )
+from yakbox.audiobook.chapter_cues import chapter_cue_identity, chapter_voice_mix
 from yakbox.audiobook.manifest import (
     AudiobookManifest,
     BackendProfile,
@@ -31,6 +33,7 @@ from yakbox.audiobook.sources import (
     Pause,
     SourceLocation,
     SpeechSegment,
+    normalize_manifest,
     plan_text_chunks,
 )
 from yakbox.contracts import runtime_metadata
@@ -309,32 +312,44 @@ def plan_audiobook(
 ) -> BuildPlan:
     """Create a deterministic build graph without model, network, or file writes."""
     target = manifest.target(target_name)
-    profile = _primary_profile(manifest, target.profile, profile_override)
+    if (document.single_voice, document.spoken_locale) != (
+        target.single_voice,
+        target.spoken_locale,
+    ):
+        document = normalize_manifest(manifest, target_name=target_name)
+    profile = (
+        manifest.profile(profile_override or target.profile)
+        if target.single_voice
+        else _primary_profile(manifest, target.profile, profile_override)
+    )
     chapters, chapter_keys = (
         _select_chapters(document.chapters, chapter_selector),
         _stable_chapter_keys(document, workspace=manifest.root),
     )
-    attribution_findings = _attribution_findings(manifest, chapters, profile)
+    attribution_findings = (
+        ()
+        if target.single_voice
+        else _attribution_findings(manifest, chapters, profile)
+    )
     _validate_attribution_policy(manifest, attribution_findings)
     media_runtime = media_tool_fingerprint()
+    book = target.book_metadata(manifest.book)
     book_payload = json.dumps(
         {
-            "title": manifest.book.title,
-            "subtitle": manifest.book.subtitle,
-            "author": manifest.book.author,
-            "narrator": manifest.book.narrator,
-            "language": manifest.book.language,
-            "copyright": manifest.book.copyright,
-            "publisher": manifest.book.publisher,
-            "genre": manifest.book.genre,
-            "series": manifest.book.series,
-            "series_position": manifest.book.series_position,
-            "isbn": manifest.book.isbn,
-            "publication_date": manifest.book.publication_date,
+            "title": book.title,
+            "subtitle": book.subtitle,
+            "author": book.author,
+            "narrator": book.narrator,
+            "language": book.language,
+            "copyright": book.copyright,
+            "publisher": book.publisher,
+            "genre": book.genre,
+            "series": book.series,
+            "series_position": book.series_position,
+            "isbn": book.isbn,
+            "publication_date": book.publication_date,
             "cover_sha256": (
-                sha256_file(manifest.book.cover)
-                if manifest.book.cover is not None
-                else None
+                sha256_file(book.cover) if book.cover is not None else None
             ),
         },
         sort_keys=True,
@@ -362,6 +377,18 @@ def plan_audiobook(
             str(target.wav_sample_rate),
             str(target.mastering),
             media_runtime,
+            *_custom_mastering_identity(target),
+            *chapter_cue_identity(manifest, chapter, synthesis.chunk_sources),
+            *chapter_voice_mix(
+                manifest,
+                target,
+                tuple(route.speaker for route in synthesis.chunk_routes),
+            ).identity(),
+            *(
+                (f"pcm:{target.wav_bit_depth}",)
+                if target.wav_bit_depth is not None
+                else ()
+            ),
         )
         master_id = f"{chapter.id}:master"
         master_output = target.output_root / "mastered" / f"{chapter.id}.wav"
@@ -384,12 +411,16 @@ def plan_audiobook(
             master_fingerprint=master_fingerprint,
         )
         mp3_fingerprint = _fingerprint(
-            "mp3-v2",
+            "mp3-v3",
             delivery_fingerprint,
-            target.mp3_bitrate,
+            target.mp3_bitrate
+            if target.mp3_quality is None
+            else f"vbr:{target.mp3_quality}",
             chapter.title,
             str(chapter.order),
+            str(len(document.chapters)),
             book_payload,
+            *(("subtitle-tag-v1",) if book.subtitle is not None else ()),
             media_runtime,
         )
         mp3_id = f"{chapter.id}:encode_mp3"
@@ -434,6 +465,16 @@ def plan_audiobook(
     )
 
 
+def _custom_mastering_identity(target: BuildTarget) -> tuple[str, ...]:
+    levels = (target.mastering_lufs, target.mastering_true_peak_dbfs)
+    if not target.mastering or levels == (
+        DEFAULT_MASTERING_LUFS,
+        DEFAULT_MASTERING_TRUE_PEAK_DBFS,
+    ):
+        return ()
+    return tuple(f"{level:g}" for level in levels)
+
+
 def select_plan_chapters(
     plan: BuildPlan,
     manifest: AudiobookManifest,
@@ -441,7 +482,11 @@ def select_plan_chapters(
     ids: frozenset[str],
 ) -> BuildPlan:
     chapters = tuple(chapter for chapter in document.chapters if chapter.id in ids)
-    findings = _attribution_findings(manifest, chapters, manifest.profile(plan.profile))
+    findings = (
+        ()
+        if manifest.target(plan.target).single_voice
+        else _attribution_findings(manifest, chapters, manifest.profile(plan.profile))
+    )
     return _chapter_plan(
         manifest,
         document,
@@ -470,7 +515,7 @@ def _chapter_plan(
         document_sha256=document.sha256,
         fingerprint=_fingerprint(
             "audiobook-plan-v1",
-            manifest.book.title,
+            manifest.target(target_name).book_metadata(manifest.book).title,
             target_name,
             profile_name,
             document.sha256,
@@ -533,16 +578,19 @@ def _synthesis_node(
     occurrences: dict[str, int] = {}
     for item in chapter.segments:
         if isinstance(item, Pause):
-            identity = _fingerprint(
-                "pause-chunk-v2",
+            identity = _pause_chunk_id(
+                item,
                 chapter_key,
-                str(item.milliseconds),
-                item.source.path.relative_to(manifest.root).as_posix(),
-                str(item.source.start_line),
-            )[:24]
+                manifest.root,
+                position=len(parts) if chapter.explicit_id else None,
+            )
             parts.append(PauseChunk(identity, item.milliseconds, item.source))
         else:
-            routed = _segment_profile(manifest, item, profile)
+            routed = (
+                profile
+                if target.single_voice
+                else _segment_profile(manifest, item, profile)
+            )
             _validate_routed_profile(profile, routed, item.speaker)
             parts.extend(
                 _plan_speech_chunks(
@@ -555,7 +603,7 @@ def _synthesis_node(
                     approved=approved,
                 )
             )
-    fingerprint = _chapter_synthesis_identity(parts, manifest, profile)
+    fingerprint = _chapter_synthesis_identity(parts, manifest, profile, target)
     node = PlanNode(
         id=f"{chapter.id}:synthesize",
         stage=BuildStage.SYNTHESIZE,
@@ -590,10 +638,30 @@ def _synthesis_node(
     return node
 
 
+def _pause_chunk_id(
+    pause: Pause, chapter_key: str, workspace: Path, *, position: int | None
+) -> str:
+    if position is not None:
+        return _fingerprint(
+            "chapter-relative-pause-v1",
+            chapter_key,
+            str(pause.milliseconds),
+            str(position),
+        )[:24]
+    return _fingerprint(
+        "pause-chunk-v2",
+        chapter_key,
+        str(pause.milliseconds),
+        pause.source.path.relative_to(workspace).as_posix(),
+        str(pause.source.start_line),
+    )[:24]
+
+
 def _chapter_synthesis_identity(
     parts: list[SpeechChunk | PauseChunk],
     manifest: AudiobookManifest,
     primary: BackendProfile,
+    target: BuildTarget,
 ) -> str:
     identities: list[object] = []
     for part in parts:
@@ -629,6 +697,19 @@ def _chapter_synthesis_identity(
         if any(isinstance(p, SpeechChunk) and p.short for p in parts)
         else "",
         phoneme_policy_fingerprint(manifest),
+        *(
+            f"{edge}:{milliseconds}"
+            for edge, milliseconds in (
+                ("lead", target.chapter_lead_ms),
+                ("tail", target.chapter_tail_ms),
+            )
+            if milliseconds
+        ),
+        *(
+            f"{boundary}:{pause}"
+            for boundary in ("sentence", "paragraph")
+            if (pause := target.pause_after(boundary)) is not None
+        ),
     )
 
 
@@ -711,6 +792,9 @@ def _stable_chapter_keys(
     occurrences: dict[tuple[str, str], int] = {}
     result: dict[str, str] = {}
     for chapter in document.chapters:
+        if chapter.explicit_id:
+            result[chapter.id] = _fingerprint("explicit-chapter-v1", chapter.id)[:24]
+            continue
         path = chapter.source_path.relative_to(workspace).as_posix()
         base = (path, chapter.title.strip().casefold())
         occurrence = occurrences.get(base, 0) + 1
@@ -960,38 +1044,48 @@ def shard_plan(plan: BuildPlan, count: int) -> tuple[tuple[PlanNode, ...], ...]:
 
 
 def _select_chapters(
-    chapters: tuple[Chapter, ...], selector: str | None
+    chapters: tuple[Chapter, ...], selector: str | None, *, strict: bool = False
 ) -> tuple[Chapter, ...]:
     if selector is None:
         return chapters
-    terms = tuple(term.strip() for term in selector.split(",") if term.strip())
-    if not terms:
+    terms = tuple(term.strip() for term in selector.split(","))
+    if not any(terms):
         raise ValueError("Chapter selector must not be empty")
-    orders: set[int] = set()
-    labels: list[str] = []
+    selected: set[str] = set()
     for term in terms:
-        match = re.fullmatch(r"(\d+)-(\d+)", term)
-        if match:
-            start, end = (int(value) for value in match.groups())
-            if start > end:
-                raise ValueError(f"Chapter range starts after it ends: {term}")
-            orders.update(range(start, end + 1))
-        elif term.isdecimal():
-            orders.add(int(term))
-        else:
-            labels.append(term)
-    selected = tuple(
-        chapter
-        for chapter in chapters
-        if chapter.order in orders
-        or any(
-            label == chapter.id or label.casefold() in chapter.title.casefold()
-            for label in labels
-        )
-    )
+        if not term and not strict:
+            continue
+        if not term:
+            raise ValueError("Chapter selector contains an empty term")
+        matches = _match_chapter_term(chapters, term, strict=strict)
+        if strict and not matches:
+            raise ValueError(f"No chapter matches {term!r}")
+        selected.update(chapter.id for chapter in matches)
     if not selected:
         raise ValueError(f"No chapter matches {selector!r}")
-    return selected
+    return tuple(chapter for chapter in chapters if chapter.id in selected)
+
+
+def _match_chapter_term(
+    chapters: tuple[Chapter, ...], term: str, *, strict: bool
+) -> tuple[Chapter, ...]:
+    if match := re.fullmatch(r"(\d+)-(\d+)", term):
+        start, end = (int(value) for value in match.groups())
+        if start > end:
+            raise ValueError(f"Chapter range starts after it ends: {term}")
+        matches = tuple(
+            chapter for chapter in chapters if start <= chapter.order <= end
+        )
+        if strict and len(matches) != end - start + 1:
+            raise ValueError(f"Chapter range includes unavailable chapters: {term}")
+        return matches
+    if term.isdecimal():
+        order = int(term)
+        return tuple(chapter for chapter in chapters if chapter.order == order)
+    exact = tuple(chapter for chapter in chapters if chapter.id == term)
+    return exact or tuple(
+        chapter for chapter in chapters if term.casefold() in chapter.title.casefold()
+    )
 
 
 def _fingerprint(*parts: str) -> str:

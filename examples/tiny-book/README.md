@@ -8,10 +8,12 @@ yakbox validate
 yakbox plan
 yakbox audition --profile default --text "A short voice check."
 yakbox build
-yakbox status --latest
+yakbox status --latest --timings
 yakbox --json status --target default --limit 5
 yakbox artifacts list --voice narrator --limit 5
-yakbox release check --write-manifest
+yakbox build --publish
+yakbox release list
+yakbox artifacts clean
 ```
 
 To create a separate starter project with your own book metadata, run:
@@ -58,3 +60,13 @@ To cancel the build itself, press Ctrl+C in its build terminal. Yakbox keeps
 the target locked until media writers stop; run `yakbox build` again to resume.
 See [failure recovery](../../docs/operations.md#failure-recovery) for artifact
 validation and media inspection behavior.
+
+For a standalone line with this book's voice and pronunciation settings:
+
+```console
+yakbox tts "A short sample." --manifest yakbox.toml --profile default --format mp3
+```
+
+
+When starting a new book, add `--credits` to generate editable opening
+and closing passages from the title, author, and narrator.

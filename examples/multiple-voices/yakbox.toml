@@ -25,14 +25,47 @@ backend = "fake"
 voice = "character"
 sample_rate = 22050
 
+[characters.narrator]
+profile = "narrator"
+
+[characters.character]
+profile = "character"
+
+[characters.character.mix]
+gain_db = -3
+treble_db = -1
+pan = 0.25
+
+[dialogue]
+strip_attribution_tags = true
+
 [targets.narrator-edition]
 profile = "narrator"
+title = "Two Editions — Narrator Edition"
+narrator = "Narrator"
+chapter_lead_ms = 250
+chapter_tail_ms = 400
+wav_bit_depth = 16
+single_voice = true
+spoken_locale = "en-GB"
+sentence_pause_ms = 120
+paragraph_pause_ms = 320
 output_root = "build/narrator-edition"
 mastering = true
 m4b = false
 
 [targets.character-edition]
 profile = "character"
+single_voice = true
 output_root = "build/character-edition"
+mastering = true
+m4b = false
+
+[targets.cast-edition]
+profile = "narrator"
+title = "Two Editions — Cast Edition"
+subtitle = "The Meeting"
+narrator = "Narrator and Character"
+output_root = "build/cast-edition"
 mastering = true
 m4b = false

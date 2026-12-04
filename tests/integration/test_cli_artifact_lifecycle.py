@@ -116,6 +116,9 @@ def test_cli_cleanup_requires_apply_and_trash_can_be_restored_and_purged(
         ).output
     )["data"]
     assert not dry["applied"] and dry["candidates"]
+    assert dry["bytes_freed_on_apply"] == 0
+    assert dry["bytes_by_kind"] == {"preview": dry["bytes_to_quarantine"]}
+    assert dry["bytes_reclaimable_after_purge"] == dry["bytes_to_quarantine"]
     applied = json.loads(
         _invoke(
             "artifacts",
@@ -221,6 +224,12 @@ def test_cli_release_manifest_can_be_compared_to_itself(
     manifest = str(built_book_workspace / "yakbox.toml")
     _invoke("assemble", manifest)
     _invoke("release", "check", manifest, "--write-manifest")
+    listing = json.loads(_invoke("release", "list", manifest).output)["data"]
+    validate_contract("audiobook-release-list", listing)
+    [release] = listing["releases"]
+    assert release["formats"] == ["wav", "mp3"]
+    assert release["target"] == "default"
+    assert (built_book_workspace / release["manifest"]).is_file()
     manifests = sorted(
         (built_book_workspace / "build/yakbox/release").glob("*/release.json")
     )

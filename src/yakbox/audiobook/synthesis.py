@@ -7,6 +7,7 @@ import hashlib
 import itertools
 import json
 import wave
+from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -67,6 +68,7 @@ from yakbox.speech import (
     TextToSpeechService,
 )
 from yakbox.speech.alignment import SpeechAligner, WindowSpeechAligner
+from yakbox.speech.memory import is_memory_failure
 from yakbox.speech.phonemes import PhonemeAligner
 from yakbox.speech.short_synthesis import synthesize_short_utterance
 from yakbox.speech.short_utterances import (
@@ -191,13 +193,21 @@ async def synthesize_chapter(
                 path,
                 boundary,
                 explicit_pause=node.pause_milliseconds(index) is not None,
+                pause_after_ms=target.pause_after(boundary),
             )
             for index, (path, boundary) in enumerate(
                 zip(chunk_paths, _node_boundaries(node), strict=True)
             )
         )
         async with media_semaphore:
-            await run_media(concatenate_wavs, join_parts, node.output, overwrite=True)
+            await run_media(
+                concatenate_wavs,
+                join_parts,
+                node.output,
+                overwrite=True,
+                lead_ms=target.chapter_lead_ms,
+                tail_ms=target.chapter_tail_ms,
+            )
         if (
             aligner is not None
             and manifest.whisper_qa.chapter_verification
@@ -252,6 +262,7 @@ async def synthesize_chapter(
                 boundaries=_node_boundaries(node),
                 cache_fingerprints=prepared.cache_fingerprints,
                 parts=join_parts,
+                lead_ms=target.chapter_lead_ms,
             ),
             workspace=manifest.root,
         )
@@ -274,16 +285,21 @@ async def _render_prepared(
             raise BuildError("Short-utterance alignment was not initialized")
         await _render_short_utterances(
             list(prepared.short_pending),
-            service=await speech.get(),
+            speech=speech,
             aligner=aligner,
             phoneme_aligner=phoneme_aligner,
             manifest=manifest,
             report_path=report_path,
         )
     if prepared.pending:
-        await _render_pending_chunks(
-            list(prepared.pending), await speech.get(), workspace=manifest.root
-        )
+        if speech.batch_budget is not None:
+            await _render_adaptive_chunks(
+                prepared.pending, speech, workspace=manifest.root
+            )
+        else:
+            await _render_pending_chunks(
+                list(prepared.pending), await speech.get(), workspace=manifest.root
+            )
 
 
 def _prepare_synthesis_chunks(
@@ -555,6 +571,35 @@ def _short_utterance_seed_material(
     return f"{base}:profile={route.profile}:seed={seed if seed is not None else 0}"
 
 
+async def _render_adaptive_chunks(
+    pending: tuple[tuple[SpeechSynthesisRequest, Path, str], ...],
+    speech: BuildSpeechSession,
+    *,
+    workspace: Path,
+) -> None:
+    budget = speech.batch_budget
+    if budget is None:
+        raise BuildError("Adaptive synthesis has no memory budget")
+    remaining = deque(pending)
+    singleton_retried = False
+    while remaining:
+        size = await budget.request_size()
+        batch = [remaining.popleft() for _ in range(min(size, len(remaining)))]
+        try:
+            await _render_pending_chunks(batch, await speech.get(), workspace=workspace)
+        except (BuildError, MemoryError, OSError, RuntimeError) as error:
+            if not is_memory_failure(error) or (len(batch) == 1 and singleton_retried):
+                raise
+            budget.reduce_after_failure(len(batch))
+            await speech.release()
+            # Each completed file is atomic and already cached by the batch renderer.
+            failed = [item for item in batch if not _is_readable_wav(item[1])]
+            remaining.extendleft(reversed(failed))
+            singleton_retried = len(batch) == 1 and bool(failed)
+        else:
+            singleton_retried = False
+
+
 async def _render_pending_chunks(
     pending: list[tuple[SpeechSynthesisRequest, Path, str]],
     service: TextToSpeechService,
@@ -589,7 +634,7 @@ async def _render_pending_chunks(
 async def _render_short_utterances(
     pending: list[_PendingShortUtterance],
     *,
-    service: TextToSpeechService,
+    speech: BuildSpeechSession,
     aligner: SpeechAligner,
     phoneme_aligner: PhonemeAligner | None,
     manifest: AudiobookManifest,
@@ -599,23 +644,12 @@ async def _render_short_utterances(
     for item in pending:
         error: str | None = None
         try:
-            await synthesize_short_utterance(
-                service=service,
+            await _synthesize_short_with_budget(
+                item,
+                speech,
                 aligner=aligner,
-                request=item.request,
-                destination=item.destination,
-                recipes=item.recipes,
-                policy=manifest.short_utterances,
-                language=manifest.book.language,
-                qa_directory=item.qa_directory,
                 phoneme_aligner=phoneme_aligner,
-                phoneme_language=manifest.whisper_qa.phoneme_language,
-                minimum_phoneme_confidence=(
-                    manifest.whisper_qa.minimum_phoneme_confidence
-                ),
-                candidate_cache_directory=(
-                    manifest.root / ".yakbox" / "cache" / "short-utterance-candidates"
-                ),
+                manifest=manifest,
             )
             if _is_readable_wav(item.destination):
                 store_cached_chunk(
@@ -663,6 +697,42 @@ def _uses_context_extraction(node: PlanNode, manifest: AudiobookManifest) -> boo
         manifest.short_utterances.strategy is ShortUtteranceStrategy.CONTEXT_EXTRACT
         and any(marker is not None for marker in _node_short_utterances(node))
     )
+
+
+async def _synthesize_short_with_budget(
+    item: _PendingShortUtterance,
+    speech: BuildSpeechSession,
+    *,
+    aligner: SpeechAligner,
+    phoneme_aligner: PhonemeAligner | None,
+    manifest: AudiobookManifest,
+) -> None:
+    async def render() -> None:
+        await synthesize_short_utterance(
+            service=await speech.get(),
+            aligner=aligner,
+            request=item.request,
+            destination=item.destination,
+            recipes=item.recipes,
+            policy=manifest.short_utterances,
+            language=manifest.book.language,
+            qa_directory=item.qa_directory,
+            phoneme_aligner=phoneme_aligner,
+            phoneme_language=manifest.whisper_qa.phoneme_language,
+            minimum_phoneme_confidence=(manifest.whisper_qa.minimum_phoneme_confidence),
+            candidate_cache_directory=(
+                manifest.root / ".yakbox" / "cache" / "short-utterance-candidates"
+            ),
+        )
+
+    try:
+        await render()
+    except (BuildError, MemoryError, OSError, RuntimeError) as error:
+        if speech.batch_budget is None or not is_memory_failure(error):
+            raise
+        speech.batch_budget.reduce_after_failure(1)
+        await speech.release()
+        await render()
 
 
 def _uses_alignment_for_synthesis(node: PlanNode, manifest: AudiobookManifest) -> bool:
@@ -753,7 +823,7 @@ async def _inspect_synthesis_joins(
 ) -> None:
     boundaries = tuple(
         boundary
-        for boundary in wav_join_boundaries(join_parts)
+        for boundary in wav_join_boundaries(join_parts, lead_ms=target.chapter_lead_ms)
         if join_indices is None or boundary.part_index - 1 in join_indices
     )
     if not boundaries:
@@ -996,6 +1066,15 @@ def _normalize_synthesis_chunks(
         for index, path in enumerate(chunk_paths)
         if node.pause_milliseconds(index) is None
     )
+    return normalize_speech_wavs(
+        speech_paths, preferred_sample_rate=preferred_sample_rate
+    )
+
+
+def normalize_speech_wavs(
+    speech_paths: tuple[Path, ...], *, preferred_sample_rate: int
+) -> tuple[int, int, int]:
+    """Reconcile incompatible WAV formats before joining generated speech."""
     if not speech_paths:
         return 1, 2, preferred_sample_rate
     params = tuple(_wav_params(path) for path in speech_paths)

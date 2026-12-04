@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+import re
 from collections.abc import Callable
 from pathlib import Path
 
@@ -55,3 +57,24 @@ def audio_output_options[**P, R](
         )(decorated)
 
     return decorate
+
+
+def timestamp_seconds(value: str, *, parameter: str) -> float:
+    """Read a finite audio timestamp in seconds or clock notation."""
+    try:
+        if ":" not in value:
+            seconds = float(value)
+        elif match := re.fullmatch(r"(?:(\d+):)?(\d+):([0-5]\d(?:\.\d+)?)", value):
+            hours, minutes, remainder = match.groups()
+            if hours is not None and re.fullmatch(r"[0-5][0-9]", minutes) is None:
+                raise ValueError
+            seconds = 3600 * int(hours or 0) + 60 * int(minutes) + float(remainder)
+        else:
+            raise ValueError
+        if math.isfinite(seconds) and seconds >= 0:
+            return seconds
+    except ValueError, OverflowError:
+        pass
+    raise click.BadParameter(
+        "Enter nonnegative seconds, MM:SS, or HH:MM:SS", param_hint=parameter
+    )

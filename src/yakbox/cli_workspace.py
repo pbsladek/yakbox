@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import re
+import string
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import NoReturn
 
@@ -12,7 +15,12 @@ from click.shell_completion import ShellComplete, get_completion_class
 
 from yakbox._files import atomic_write_bytes, safe_child
 from yakbox.audiobook.manifest import BookMetadata
-from yakbox.errors import YakboxError
+from yakbox.audiobook.manuscript_import import (
+    IMPORT_FORMATS,
+    ImportedManuscript,
+    import_manuscript,
+)
+from yakbox.errors import ValidationError, YakboxError
 
 
 def register_workspace_commands(
@@ -37,6 +45,18 @@ def register_workspace_commands(
         default="fake",
         help="Configure the starter profile for this speech backend.",
     )
+    @click.option(
+        "--source",
+        "sources",
+        multiple=True,
+        type=click.Path(exists=True, dir_okay=False, path_type=Path),
+        help="Import Markdown, text, DOCX, or EPUB. Repeat in chapter order.",
+    )
+    @click.option(
+        "--credits",
+        is_flag=True,
+        help="Create opening and closing credits from book metadata.",
+    )
     def init_command(  # noqa: PLR0917 - Click injects one parameter per CLI option.
         directory: Path,
         title: str,
@@ -44,6 +64,8 @@ def register_workspace_commands(
         narrator: str,
         language: str,
         backend: str,
+        sources: tuple[Path, ...],
+        credits: bool,
     ) -> None:
         """Initialize a minimal audiobook workspace."""
         for name, value in (
@@ -55,16 +77,31 @@ def register_workspace_commands(
             if not value.strip():
                 raise click.BadParameter("must not be blank", param_hint=f"--{name}")
         try:
-            manifest, source = _initialize_workspace(
+            manifest, copied = _initialize_workspace(
                 directory,
                 BookMetadata(
                     title=title, author=author, narrator=narrator, language=language
                 ),
                 _starter_profile(backend),
+                sources=sources,
+                credits=credits,
+                file_metadata=frozenset(
+                    field
+                    for field in ("title", "author", "language")
+                    if click.get_current_context().get_parameter_source(field)
+                    is click.core.ParameterSource.DEFAULT
+                ),
             )
         except (YakboxError, OSError) as error:
             fail(error)
-        emit({"manifest": str(manifest), "source": str(source)}, f"Created {manifest}")
+        emit(
+            {
+                "manifest": str(manifest),
+                "source": str(copied[0]),
+                "sources": [str(path) for path in copied],
+            },
+            f"Created {manifest}",
+        )
 
     @main.command("completion")
     @click.option(
@@ -90,18 +127,42 @@ def register_workspace_commands(
 
 
 def _initialize_workspace(
-    directory: Path, book: BookMetadata, profile: str
-) -> tuple[Path, Path]:
+    directory: Path,
+    book: BookMetadata,
+    profile: str,
+    *,
+    sources: tuple[Path, ...] = (),
+    credits: bool = False,
+    file_metadata: frozenset[str] = frozenset(),
+) -> tuple[Path, tuple[Path, ...]]:
     root = directory.resolve()
     manifest = safe_child(root, root / "yakbox.toml")
-    source = safe_child(root, root / "source" / "book.md")
     pronunciation_path = safe_child(root, root / "pronunciations.toml")
     if manifest.exists():
         raise click.ClickException(f"Manifest already exists: {manifest}")
-    source.parent.mkdir(parents=True, exist_ok=True)
+    imports, metadata = _source_imports(root, sources)
+    if metadata is not None:
+        book = replace(
+            book,
+            title=metadata.title or book.title
+            if "title" in file_metadata
+            else book.title,
+            author=metadata.author or book.author
+            if "author" in file_metadata
+            else book.author,
+            language=metadata.language or book.language
+            if "language" in file_metadata
+            else book.language,
+        )
+    if credits:
+        imports = _with_credits(root, book, imports)
+    paths = tuple(path for path, _ in imports)
+    source_list = ", ".join(
+        _toml_string(path.relative_to(root).as_posix()) for path in paths
+    )
     template = f""""$schema" = "https://yakbox.dev/schemas/audiobook-manifest-v1.schema.json"
 schema_version = 1
-sources = ["source/book.md"]
+sources = [{source_list}]
 pronunciations = "pronunciations.toml"
 
 [book]
@@ -174,15 +235,105 @@ raw_until_release = true
 # status = "approved"
 # enabled = true
 """
-    atomic_write_bytes(manifest, template.encode())
+    for path, payload in imports:
+        if payload is not None and not path.exists():
+            atomic_write_bytes(path, payload)
     if not pronunciation_path.exists():
         atomic_write_bytes(pronunciation_path, pronunciations.encode())
-    if not source.exists():
-        atomic_write_bytes(
-            source,
-            b"# Chapter One\n\nReplace this text with your manuscript.\n",
+    atomic_write_bytes(manifest, template.encode())
+    return manifest, paths
+
+
+type _ManuscriptFiles = tuple[tuple[Path, bytes | None], ...]
+
+
+def _source_imports(
+    root: Path, sources: tuple[Path, ...]
+) -> tuple[_ManuscriptFiles, ImportedManuscript | None]:
+    source_root = safe_child(root, root / "source")
+    if not sources:
+        return (
+            (
+                (
+                    safe_child(source_root, source_root / "book.md"),
+                    b"# Chapter One\n\nReplace this text with your manuscript.\n",
+                ),
+            ),
+            None,
         )
-    return manifest, source
+    names: set[str] = set()
+    result: list[tuple[Path, bytes | None]] = []
+    metadata: ImportedManuscript | None = None
+    for source in sources:
+        name, data, imported = _input_manuscript(source)
+        key = name.casefold()
+        if key in names:
+            raise ValidationError(f"Duplicate manuscript filename: {name}")
+        names.add(key)
+        destination = safe_child(source_root, source_root / name)
+        if destination.exists() and destination.read_bytes() != data:
+            raise ValidationError(
+                f"Manuscript destination already exists: {destination}"
+            )
+        result.append((destination, data))
+        if metadata is None:
+            metadata = imported
+    return tuple(result), metadata
+
+
+def _input_manuscript(source: Path) -> tuple[str, bytes, ImportedManuscript | None]:
+    suffix = source.suffix.casefold()
+    if suffix in IMPORT_FORMATS:
+        imported = import_manuscript(source)
+        return source.with_suffix(".md").name, imported.markdown, imported
+    if suffix not in {".md", ".txt"}:
+        raise ValidationError("Manuscript sources must use .md, .txt, .docx, or .epub")
+    data = source.read_bytes()
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise ValidationError(
+            f"Manuscript is not valid UTF-8: {source.name}"
+        ) from error
+    return source.name, data, None
+
+
+def _with_credits(
+    root: Path, book: BookMetadata, sources: tuple[tuple[Path, bytes | None], ...]
+) -> tuple[tuple[Path, bytes | None], ...]:
+    source_root = safe_child(root, root / "source")
+    title = _credit_text(book.title)
+    author = _credit_text(book.author or "Author Name")
+    narrator = _credit_text(book.narrator or "Narrator Name")
+    output = (
+        (
+            "opening-credits.md",
+            f"# Opening Credits\n\n{title}, by {author}. Read by {narrator}.\n",
+        ),
+        (
+            "closing-credits.md",
+            f"# Closing Credits\n\nYou have been listening to {title}, by {author}. "
+            f"Read by {narrator}.\n",
+        ),
+    )
+    paths = {path.name.casefold() for path, _ in sources}
+    credits: list[tuple[Path, bytes]] = []
+    for name, text in output:
+        destination = safe_child(source_root, source_root / name)
+        if destination.name.casefold() in paths:
+            raise ValidationError(
+                f"Credit filename conflicts with a manuscript: {name}"
+            )
+        payload = text.encode()
+        if destination.exists() and destination.read_bytes() != payload:
+            raise ValidationError(f"Credit file already exists: {destination}")
+        credits.append((destination, payload))
+    return (credits[0], *sources, credits[1])
+
+
+def _credit_text(value: str) -> str:
+    pattern = f"[{re.escape(string.punctuation)}]"
+    return re.sub(pattern, lambda match: chr(92) + match[0], " ".join(value.split()))
 
 
 def _starter_profile(backend: str) -> str:

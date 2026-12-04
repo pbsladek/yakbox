@@ -12,7 +12,32 @@
     "run_id": {"type": "string"},
     "target": {"type": "string"},
     "status": {"enum": ["planned", "complete", "failed", "cancelled"]},
-    "plan_fingerprint": {"type": "string"}
+    "plan_fingerprint": {"type": "string"},
+    "preflight": {"type": "object", "properties": {
+      "estimated_temporary_bytes": {"type": "integer", "minimum": 0},
+      "time_estimate": {
+        "type": "object",
+        "required": ["lower_seconds", "upper_seconds", "sample_runs", "missing_stages"],
+        "properties": {
+          "lower_seconds": {"type": ["number", "null"], "minimum": 0},
+          "upper_seconds": {"type": ["number", "null"], "minimum": 0},
+          "sample_runs": {"type": "integer", "minimum": 0},
+          "missing_stages": {"type": "array", "uniqueItems": true, "items": {"type": "string"}}
+        },
+        "additionalProperties": false
+      },
+      "chapter_work": {"type": "array", "items": {"type": "object",
+        "required": ["chapter_id", "pending_stages", "reusable_stages", "chunks_to_generate", "cached_chunks", "approved_repairs"],
+        "properties": {
+          "chapter_id": {"type": "string"},
+          "pending_stages": {"type": "array", "items": {"type": "string"}},
+          "reusable_stages": {"type": "array", "items": {"type": "string"}},
+          "chunks_to_generate": {"type": "integer", "minimum": 0},
+          "cached_chunks": {"type": "integer", "minimum": 0},
+          "approved_repairs": {"type": "integer", "minimum": 0}
+        }
+      }}
+    }}
   },
   "additionalProperties": true
 }

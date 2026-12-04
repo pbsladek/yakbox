@@ -66,6 +66,19 @@
       "not": {"required": ["data"]}
     }
   ],
+  "$defs": {
+    "time_estimate": {
+      "type": "object",
+      "required": ["lower_seconds", "upper_seconds", "sample_runs", "missing_stages"],
+      "properties": {
+        "lower_seconds": {"type": ["number", "null"], "minimum": 0},
+        "upper_seconds": {"type": ["number", "null"], "minimum": 0},
+        "sample_runs": {"type": "integer", "minimum": 0},
+        "missing_stages": {"type": "array", "uniqueItems": true, "items": {"type": "string"}}
+      },
+      "additionalProperties": false
+    }
+  },
   "allOf": [
     {
       "if": {
@@ -85,6 +98,179 @@
           }
         }
       }
+    },
+    {
+      "if": {"properties": {"command": {"const": "chapters"}, "status": {"const": "ok"}}},
+      "then": {"properties": {"data": {
+        "required": ["chapters"],
+        "properties": {
+          "chapters": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "required": ["id", "order", "title", "source", "start_line", "end_line"],
+              "properties": {
+                "id": {"type": "string"},
+                "order": {"type": "integer", "minimum": 1},
+                "title": {"type": "string"},
+                "source": {"type": "string"},
+                "start_line": {"type": "integer", "minimum": 1},
+                "end_line": {"type": "integer", "minimum": 1}
+              }
+            }
+          }
+        }
+      }}}
+    },
+    {
+      "if": {"properties": {"command": {"const": "clip"}, "status": {"const": "ok"}}},
+      "then": {"properties": {"data": {
+        "required": ["path", "sha256"],
+        "properties": {
+          "path": {"type": "string"},
+          "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+        }
+      }}}
+    },
+    {
+      "if": {"properties": {"command": {"const": "join"}, "status": {"const": "ok"}}},
+      "then": {"properties": {"data": {
+        "required": ["path", "clips", "sha256"],
+        "properties": {
+          "path": {"type": "string"}, "clips": {"type": "integer", "minimum": 2},
+          "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+        }
+      }}}
+    },
+    {
+      "if": {"properties": {"command": {"const": "init"}, "status": {"const": "ok"}}},
+      "then": {"properties": {"data": {"properties": {
+        "sources": {"type": "array", "minItems": 1, "items": {"type": "string"}}
+      }}}}
+    },
+    {
+      "if": {"properties": {"command": {"const": "batch"}, "status": {"const": "ok"}}},
+      "then": {"properties": {"data": {"properties": {
+        "reused": {"type": "integer", "minimum": 0}
+      }}}}
+    },
+    {
+      "if": {"properties": {"command": {"const": "build"}, "status": {"const": "ok"}}},
+      "then": {"properties": {"data": {
+        "properties": {
+          "release_manifest": {"type": "string"},
+          "builds": {
+            "type": "array", "minItems": 2, "items": {
+              "type": "object",
+              "required": ["schema_version", "target", "status"],
+              "properties": {
+                "schema_version": {"const": 1},
+                "target": {"type": "string"},
+                "status": {"enum": ["complete", "planned", "up_to_date", "failed"]},
+                "release_manifest": {"type": "string"}
+              }
+            }
+          }
+        }
+      }}}
+    },
+    {
+      "if": {"properties": {"command": {"const": "release transcripts"}, "status": {"const": "ok"}}},
+      "then": {"properties": {"data": {
+        "required": ["release_id", "directory", "files", "recognizer_fingerprint"],
+        "properties": {
+          "release_id": {"type": "string"},
+          "directory": {"type": "string"},
+          "files": {"type": "array", "minItems": 1, "items": {"type": "string", "pattern": "[.](vtt|srt)$"}},
+          "recognizer_fingerprint": {"type": "string"}
+        }
+      }}}
+    },
+    {
+      "if": {"properties": {"command": {"enum": ["queue add", "queue list", "queue pause", "queue resume", "queue run"]}, "status": {"const": "ok"}}},
+      "then": {"properties": {"data": {
+        "required": ["$schema", "schema_version", "yakbox_version", "timestamp", "paused", "jobs"],
+        "properties": {
+          "$schema": {"const": "https://yakbox.dev/schemas/audiobook-build-queue-v1.schema.json"},
+          "paused": {"type": "boolean"},
+          "time_estimate": {"$ref": "#/$defs/time_estimate"},
+          "job_time_estimates": {"type": "array", "items": {
+            "type": "object", "required": ["id"],
+            "properties": {
+              "id": {"type": "string"},
+              "estimate": {"$ref": "#/$defs/time_estimate"},
+              "error": {"type": "string"}
+            },
+            "oneOf": [{"required": ["estimate"]}, {"required": ["error"]}],
+            "additionalProperties": false
+          }},
+          "jobs": {"type": "array"}
+        }
+      }}}
+    },
+    {
+      "if": {"properties": {"command": {"const": "release export"}, "status": {"const": "ok"}}},
+      "then": {"properties": {"data": {
+        "required": ["release_id", "target", "format", "files", "checksums"],
+        "oneOf": [{"required": ["directory"]}, {"required": ["archive"]}],
+        "properties": {
+          "release_id": {"type": "string"},
+          "target": {"type": "string"},
+          "format": {"enum": ["mp3", "wav", "flac"]},
+          "directory": {"type": "string"},
+          "archive": {"type": "string"},
+          "files": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+          "checksums": {"type": "string"},
+          "playlist": {"type": "string"},
+          "cover": {"type": "string"}
+        }
+      }}}
+    },
+    {
+      "if": {"properties": {"command": {"const": "pronunciations audit"}}},
+      "then": {"properties": {"data": {"properties": {
+        "rules": {"type": "array", "items": {"type": "object", "properties": {
+          "shadowed_locations": {"type": "array", "items": {
+            "type": "object", "required": ["path", "start_line", "end_line", "blocked_by"],
+            "properties": {
+              "path": {"type": "string"},
+              "start_line": {"type": "integer", "minimum": 1},
+              "end_line": {"type": "integer", "minimum": 1},
+              "blocked_by": {"type": "array", "minItems": 1, "items": {
+                "type": "object", "required": ["written", "spoken", "priority"],
+                "properties": {
+                  "written": {"type": "string"}, "spoken": {"type": "string"},
+                  "priority": {"type": "integer"}
+                }
+              }}
+            }
+          }}
+        }}}
+      }}}}
+    },
+    {
+      "if": {"properties": {"command": {"const": "status"}, "status": {"const": "ok"}}},
+      "then": {"properties": {"data": {"properties": {
+        "timings": {"type": "array", "items": {
+          "type": "object", "required": ["run_id", "wall_seconds", "stage_seconds", "chapter_seconds"],
+          "properties": {
+            "run_id": {"type": "string"}, "wall_seconds": {"type": "number", "minimum": 0},
+            "stage_seconds": {"type": "object", "additionalProperties": {"type": "number", "minimum": 0}},
+            "chapter_seconds": {"type": "object", "additionalProperties": {"type": "number", "minimum": 0}}
+          }
+        }},
+        "failures": {"type": "array", "items": {
+          "type": "object", "required": ["chapter_id", "stage", "retry_argv"],
+          "properties": {
+            "chapter_id": {"type": "string"}, "stage": {"type": "string"},
+            "source_path": {"type": ["string", "null"]},
+            "start_line": {"type": ["integer", "null"], "minimum": 1},
+            "end_line": {"type": ["integer", "null"], "minimum": 1},
+            "retry_argv": {"type": "array", "items": {"type": "string"}}
+          }
+        }}
+      }}}}
     }
   ],
   "additionalProperties": false

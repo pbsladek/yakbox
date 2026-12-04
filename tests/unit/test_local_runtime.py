@@ -23,6 +23,7 @@ from yakbox.local_runtime import (
     PersistentLocalSpeechService,
     PersistentMlxWhisperAligner,
     _artifact_from_runtime,
+    _RuntimeMemoryLimitError,
     _RuntimeServer,
     _send_endpoint,
     _stale_start_lock,
@@ -538,6 +539,38 @@ async def test_runtime_enforces_memory_before_and_after_work(
     assert await server.execute({"operation": "synthesize_many"}) == {"items": []}
     operation.assert_awaited_once()
     assert server.stop_event.is_set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("before_batch", [True, False])
+async def test_memory_limited_request_waits_for_retirement_before_returning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, before_batch: bool
+) -> None:
+    current = {"token": "retiring-runtime"}
+    endpoints = Mock(side_effect=(current, current, None))
+    monkeypatch.setattr("yakbox.local_runtime._read_endpoint", endpoints)
+    response = {"items": [{"sha256": "completed"}], "retiring_for_memory": True}
+    send = AsyncMock(
+        side_effect=_RuntimeMemoryLimitError("memory limit") if before_batch else None,
+        return_value=response,
+    )
+    monkeypatch.setattr("yakbox.local_runtime._send_endpoint", send)
+
+    async def request() -> dict[str, object]:
+        return await runtime_request(
+            tmp_path,
+            {"operation": "synthesize_many"},
+            options=LocalRuntimeOptions(),
+            timeout_seconds=1,
+            ensure=False,
+        )
+
+    if before_batch:
+        with pytest.raises(_RuntimeMemoryLimitError, match="memory limit"):
+            await request()
+    else:
+        assert await request() == response
+    assert endpoints.call_count == 3
 
 
 @pytest.mark.asyncio

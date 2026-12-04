@@ -23,6 +23,8 @@ class BatchRow:
     title: str | None = None
     output: str | None = None
     validation_error: str | None = None
+    profile: str | None = None
+    seed: int | None = None
 
 
 def read_batch_rows(path: Path) -> tuple[BatchRow, ...]:
@@ -55,7 +57,7 @@ def _iter_csv(stream: TextIO) -> Iterator[BatchRow]:
         raise ValidationError("CSV batch input requires a text header")
     if len(reader.fieldnames) != len(set(reader.fieldnames)):
         raise ValidationError("CSV batch input contains duplicate headers")
-    allowed = {"text", "id", "voice_uuid", "title", "output"}
+    allowed = {"text", "id", "voice_uuid", "title", "output", "profile", "seed"}
     unknown = set(reader.fieldnames) - allowed
     if unknown:
         raise ValidationError(f"Unknown CSV columns: {', '.join(sorted(unknown))}")
@@ -63,13 +65,17 @@ def _iter_csv(stream: TextIO) -> Iterator[BatchRow]:
         if None in item:
             yield BatchRow(index=index, text="", validation_error="extra columns")
             continue
+        seed, error = _row_seed(_none((item.get("seed") or "").strip()))
         yield BatchRow(
             index=index,
+            seed=seed,
+            validation_error=error,
             text=(item.get("text") or "").strip(),
             row_id=_none(item.get("id")),
             voice_uuid=_none(item.get("voice_uuid")),
             title=_none(item.get("title")),
             output=_none(item.get("output")),
+            profile=_none(item.get("profile")),
         )
 
 
@@ -90,7 +96,7 @@ def _structured_batch_row(value: object, index: int) -> BatchRow:
             validation_error="record must be a mapping",
         )
     item = cast(dict[object, object], value)
-    allowed = {"text", "id", "voice_uuid", "title", "output"}
+    allowed = {"text", "id", "voice_uuid", "title", "output", "profile", "seed"}
     unknown = set(item) - allowed
     if unknown:
         names = ", ".join(sorted((str(key) for key in unknown), key=str.casefold))
@@ -102,20 +108,39 @@ def _structured_batch_row(value: object, index: int) -> BatchRow:
     text = item.get("text", "")
     if not isinstance(text, str):
         return BatchRow(index=index, text="", validation_error="text must be a string")
-    for key in ("id", "voice_uuid", "title", "output"):
+    for key in ("id", "voice_uuid", "title", "output", "profile"):
         value = item.get(key)
         if value is not None and not isinstance(value, str):
             return BatchRow(
                 index=index, text="", validation_error=f"{key} must be a string"
             )
+    seed, error = _row_seed(item.get("seed"))
     return BatchRow(
         index=index,
+        seed=seed,
+        validation_error=error,
         text=text.strip(),
         row_id=_value(item.get("id")),
         voice_uuid=_value(item.get("voice_uuid")),
         title=_value(item.get("title")),
         output=_value(item.get("output")),
+        profile=_value(item.get("profile")),
     )
+
+
+_MAX_SEED_DIGITS = 10
+
+
+def _row_seed(value: object) -> tuple[int | None, str | None]:
+    if value is None:
+        return None, None
+    if isinstance(value, str):
+        value = value.strip()
+        if value.isascii() and value.isdecimal() and len(value) <= _MAX_SEED_DIGITS:
+            value = int(value)
+    if type(value) is int and 0 <= value <= 2**32 - 1:
+        return value, None
+    return None, "seed must be an integer from 0 to 4294967295"
 
 
 def _none(value: str | None) -> str | None:

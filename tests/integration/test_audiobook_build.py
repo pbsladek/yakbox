@@ -897,6 +897,10 @@ async def test_failed_build_resumes_same_run_and_reuses_verified_nodes(
         destination: Path,
         *,
         sample_rate: int,
+        loudness_lufs: float,
+        true_peak_dbfs: float,
+        bit_depth: int,
+        channels: int,
         overwrite: bool = False,
     ) -> None:
         nonlocal calls
@@ -907,6 +911,10 @@ async def test_failed_build_resumes_same_run_and_reuses_verified_nodes(
             source,
             destination,
             sample_rate=sample_rate,
+            loudness_lufs=loudness_lufs,
+            true_peak_dbfs=true_peak_dbfs,
+            bit_depth=bit_depth,
+            channels=channels,
             overwrite=overwrite,
         )
 
@@ -1576,10 +1584,27 @@ async def test_release_speech_before_master_when_last_chapter_is_cached(
     master = stages_module.master_wav
 
     def traced_master(
-        source: Path, destination: Path, *, sample_rate: int, overwrite: bool
+        source: Path,
+        destination: Path,
+        *,
+        sample_rate: int,
+        loudness_lufs: float,
+        true_peak_dbfs: float,
+        bit_depth: int,
+        channels: int,
+        overwrite: bool,
     ) -> None:
         events.append("master")
-        master(source, destination, sample_rate=sample_rate, overwrite=overwrite)
+        master(
+            source,
+            destination,
+            sample_rate=sample_rate,
+            loudness_lufs=loudness_lufs,
+            true_peak_dbfs=true_peak_dbfs,
+            bit_depth=bit_depth,
+            channels=channels,
+            overwrite=overwrite,
+        )
 
     monkeypatch.setattr(backend_module, "open_speech_backend", traced_backend)
     monkeypatch.setattr(stages_module, "master_wav", traced_master)

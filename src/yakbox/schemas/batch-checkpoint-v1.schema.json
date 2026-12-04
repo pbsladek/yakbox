@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://yakbox.dev/schemas/batch-checkpoint-v1.schema.json",
+  "title": "Yakbox direct batch row checkpoint",
+  "type": "object",
+  "required": ["$schema", "schema_version", "yakbox_version", "timestamp", "output", "request_fingerprint", "sha256", "bytes_written", "duration_seconds", "sample_rate"],
+  "properties": {
+    "$schema": {"const": "https://yakbox.dev/schemas/batch-checkpoint-v1.schema.json"},
+    "schema_version": {"const": 1},
+    "yakbox_version": {"type": "string"},
+    "timestamp": {"type": "string", "format": "date-time"},
+    "output": {"type": "string", "pattern": "^[^./\\\\:\\u0000-\\u001f][^/\\\\:\\u0000-\\u001f]*[.]([wW][aA][vV]|[mM][pP]3)$"},
+    "request_fingerprint": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "sha256": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"},
+    "bytes_written": {"type": ["integer", "null"], "minimum": 1},
+    "duration_seconds": {"type": ["number", "null"], "minimum": 0},
+    "sample_rate": {"type": ["integer", "null"], "minimum": 1}
+  },
+  "additionalProperties": false
+}

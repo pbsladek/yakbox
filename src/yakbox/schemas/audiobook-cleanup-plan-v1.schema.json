@@ -16,6 +16,8 @@
     "current_paths": {"type": "array", "items": {"type": "string"}},
     "bytes_to_quarantine": {"type": "integer", "minimum": 0},
     "bytes_reclaimable_after_purge": {"type": "integer", "minimum": 0},
+    "bytes_by_kind": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}},
+    "bytes_freed_on_apply": {"const": 0},
     "bytes_reclaimable": {"type": "integer", "minimum": 0},
     "candidates": {"type": "array", "items": {"type": "object"}}
   },
