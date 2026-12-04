@@ -2,6 +2,18 @@
 
 Release Please maintains this file from Conventional Commits.
 
+## [0.8.0](https://github.com/pbsladek/yakbox/compare/v0.7.0...v0.8.0) (2026-12-04)
+
+
+### Features
+
+* expand audiobook production and release workflows ([#53](https://github.com/pbsladek/yakbox/issues/53)) ([4bdc1f9](https://github.com/pbsladek/yakbox/commit/4bdc1f9d4c736dc908a9c7d26007038eb79cc1db))
+
+
+### Bug Fixes
+
+* identify WAV inputs before FFmpeg probing ([#55](https://github.com/pbsladek/yakbox/issues/55)) ([cb82144](https://github.com/pbsladek/yakbox/commit/cb821445fe80af22b404f795caab1f71fc8401f8))
+
 ## [0.7.0](https://github.com/pbsladek/yakbox/compare/v0.6.0...v0.7.0) (2026-12-01)
 
 
