@@ -175,6 +175,7 @@ def _write_concat_list(
                         "-nostdin",
                         "-v",
                         "error",
+                        *(["-f", "wav"] if item.format_name == "wav" else []),
                         "-i",
                         str(item.path),
                         "-map",

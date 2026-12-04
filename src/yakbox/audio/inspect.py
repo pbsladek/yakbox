@@ -163,6 +163,15 @@ def _file_signature(path: Path) -> tuple[int, int, int, int]:
     )
 
 
+def _wav_input_options(path: Path) -> tuple[str, ...]:
+    # Some FFmpeg releases mistake periodic PCM samples for MPEG-TS sync bytes.
+    with path.open("rb") as stream:
+        header = stream.read(12)
+    if header[:4] in {b"RIFF", b"RIFX", b"RF64", b"BW64"} and header[8:] == b"WAVE":
+        return ("-f", "wav")
+    return ()
+
+
 def _run_ffprobe(path: Path) -> object:
     try:
         result = run_command(
@@ -177,6 +186,7 @@ def _run_ffprobe(path: Path) -> object:
                 "a:0",
                 "-of",
                 "json",
+                *_wav_input_options(path),
                 str(path),
             ],
             timeout=60,
@@ -258,6 +268,7 @@ def _run_quality_analysis(path: Path, duration: float) -> QualityMeasurements:
                 "-nostdin",
                 "-nostats",
                 "-hide_banner",
+                *_wav_input_options(path),
                 "-i",
                 str(path),
                 "-map",
