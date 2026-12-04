@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import sys
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import cast
@@ -248,3 +250,164 @@ def _apply_events(
     return state, tuple(
         replace(node, state=states.get(node.id, "pending")) for node in nodes
     )
+
+
+@dataclass(frozen=True, slots=True)
+class SavedFailure:
+    """Chapter and stage failure with source coordinates when available."""
+
+    chapter_id: str
+    stage: str
+    source_path: str | None = None
+    start_line: int | None = None
+    end_line: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SavedRetry:
+    profile: str | None = None
+    from_stage: BuildStage | None = None
+    through_stage: BuildStage | None = None
+    refresh: bool = False
+    cache_only: bool = False
+    memory_aware: bool = False
+    media_jobs: int | None = None
+
+
+def _saved_retry(plan: dict[str, object]) -> SavedRetry:
+    profile = plan.get("profile")
+    execution = plan.get("execution")
+    flags = execution if isinstance(execution, dict) else {}
+    stages = {
+        stage.value: stage for stage in BuildStage if stage is not BuildStage.RELEASE
+    }
+    jobs = flags.get("media_jobs")
+    return SavedRetry(
+        profile if isinstance(profile, str) else None,
+        stages.get(str(flags.get("from_stage"))),
+        stages.get(str(flags.get("through_stage"))),
+        flags.get("refresh") is True,
+        flags.get("cache_only") is True,
+        flags.get("memory_aware") is True,
+        jobs if type(jobs) is int and jobs > 0 else None,
+    )
+
+
+def read_saved_failures(
+    workspace: Path, run_id: str
+) -> tuple[tuple[SavedFailure, ...], SavedRetry]:
+    """Read the latest attempt's failures from its saved plan and journal."""
+    directory = _saved_run_directory(workspace, run_id)
+    try:
+        plan = _read_plan(safe_child(directory, directory / "plan.json"))
+    except FileNotFoundError:
+        return (), SavedRetry()
+    events = _read_events(safe_child(directory, directory / "journal.ndjson"), run_id)
+    _, nodes = _apply_events(_plan_nodes(plan), events)
+    failures = {node.id: node for node in nodes if node.state == "failed"}
+    saved_nodes = cast(list[dict[str, object]], plan["nodes"])
+    details = {
+        str(event["node_id"]): event.get("error")
+        for event in events
+        if event["event"] == "node_failed" and event.get("node_id") in failures
+    }
+    result = tuple(
+        _saved_failure(failures[node_id], raw.get("chunks"), details[node_id])
+        for raw in saved_nodes
+        if (node_id := str(raw["id"])) in details
+    )
+    return result, _saved_retry(plan)
+
+
+def _saved_failure(node: NodeStatus, chunks: object, error: object) -> SavedFailure:
+    fallback = SavedFailure(node.chapter, node.stage)
+    if not isinstance(chunks, list) or not isinstance(error, str):
+        return fallback
+    match = re.match(rf"{re.escape(node.chapter)} chunk ([1-9][0-9]{{0,8}}) \(", error)
+    if match is None or (index := int(match[1]) - 1) >= len(chunks):
+        return fallback
+    chunk = chunks[index]
+    source = chunk.get("source") if isinstance(chunk, dict) else None
+    if not isinstance(source, dict):
+        return fallback
+    path, first, last = (
+        source.get("path"),
+        source.get("start_line"),
+        source.get("end_line"),
+    )
+    if (
+        not isinstance(path, str)
+        or type(first) is not int
+        or type(last) is not int
+        or not 1 <= first <= last
+    ):
+        return fallback
+    return SavedFailure(node.chapter, node.stage, path, first, last)
+
+
+@dataclass(frozen=True, slots=True)
+class SavedTimings:
+    """Elapsed build time and accumulated work by stage and chapter."""
+
+    run_id: str
+    wall_seconds: float
+    stage_seconds: dict[str, float]
+    chapter_seconds: dict[str, float]
+
+
+def read_saved_timings(workspace: Path, run_id: str) -> SavedTimings | None:
+    """Read timings from a completed attempt's existing performance report."""
+    directory = _saved_run_directory(workspace, run_id)
+    path = safe_child(directory, directory / "performance.json")
+    try:
+        raw = json.loads(path.read_bytes())
+    except FileNotFoundError:
+        return None
+    except ValueError as error:
+        raise BuildError("Invalid saved performance report") from error
+    if (
+        not isinstance(raw, dict)
+        or raw.get("$schema") != schema_uri("audiobook-performance")
+        or raw.get("schema_version") != 1
+        or raw.get("run_id") != run_id
+    ):
+        raise BuildError("Invalid saved performance report")
+    stages = _timing_values(raw.get("stage_seconds"))
+    chapters = (
+        _timing_values(raw["chapter_seconds"])
+        if "chapter_seconds" in raw
+        else _legacy_chapter_timings(_timing_values(raw.get("node_seconds")))
+    )
+    wall = raw.get("wall_seconds")
+    if not _valid_seconds(wall):
+        raise BuildError("Invalid saved timing duration")
+    return SavedTimings(run_id, float(cast(int | float, wall)), stages, chapters)
+
+
+def _legacy_chapter_timings(nodes: dict[str, float]) -> dict[str, float]:
+    chapters: dict[str, float] = {}
+    for node, seconds in nodes.items():
+        chapter, separator, _ = node.rpartition(":")
+        if separator:
+            chapters[chapter] = chapters.get(chapter, 0.0) + seconds
+    return chapters
+
+
+def _saved_run_directory(workspace: Path, run_id: str) -> Path:
+    runs = safe_child(workspace, workspace / ".yakbox" / "runs")
+    return safe_child(runs, runs / run_id)
+
+
+def _timing_values(raw: object) -> dict[str, float]:
+    if not isinstance(raw, dict) or any(
+        not isinstance(key, str) or not _valid_seconds(value)
+        for key, value in raw.items()
+    ):
+        raise BuildError("Invalid saved timing values")
+    return {key: float(value) for key, value in raw.items()}
+
+
+def _valid_seconds(value: object) -> bool:
+    return (
+        type(value) is int or type(value) is float
+    ) and 0 <= value <= sys.float_info.max

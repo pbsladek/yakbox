@@ -12,6 +12,7 @@ yakbox doctor yakbox.toml --backend chatterbox-local --deep
 yakbox validate
 yakbox plan
 yakbox audition --profile caro-davy --text "A short voice check."
+yakbox preview --chapter 1 --lines 7-15
 yakbox build
 ```
 
@@ -68,3 +69,7 @@ For long-term offline use, record the existing model snapshot and add its
 `model_directory` and `model_fingerprint` to the profile. See
 [Archived models](../../docs/backends-and-speech.md#archived-models) for snapshot
 requirements and the record and verify commands.
+
+
+For a standalone line with an authorized reference recording, run
+`yakbox tts "A short voice check." --reference-audio authorized-voice.wav`.

@@ -4,6 +4,7 @@ import hashlib
 import re
 import tomllib
 import unicodedata
+from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from pathlib import Path
@@ -22,6 +23,7 @@ from yakbox.speech.chunking import (
     chunk_text,
     plan_text_chunks,
 )
+from yakbox.speech.spoken_locale import expand_spoken_text, validate_spoken_locale
 
 __all__ = [
     "CHATTERBOX_CHUNK_CHARACTERS",
@@ -274,6 +276,17 @@ class Pause:
     source: SourceLocation
 
 
+_AUDIO_CUE_PATTERN = re.compile(
+    r"<!--\s*yakbox:audio:cue\s+name=([a-z][a-z0-9_-]{0,79})\s*-->"
+)
+
+
+@dataclass(frozen=True, slots=True)
+class AudioCueMarker:
+    name: str
+    source: SourceLocation
+
+
 @dataclass(frozen=True, slots=True)
 class Chapter:
     """Ordered chapter containing normalized speech and pause events."""
@@ -283,6 +296,8 @@ class Chapter:
     order: int
     source_path: Path
     segments: tuple[SpeechSegment | Pause, ...]
+    explicit_id: bool = False
+    audio_cues: tuple[AudioCueMarker, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -291,6 +306,8 @@ class NormalizedDocument:
 
     chapters: tuple[Chapter, ...]
     sha256: str
+    single_voice: bool = False
+    spoken_locale: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -305,6 +322,12 @@ class Pronunciation:
 
 
 @dataclass(frozen=True, slots=True)
+class _PronunciationShadow:
+    source: SourceLocation
+    blockers: tuple[Pronunciation, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class PronunciationRuleAudit:
     """Match, application, and shadowing evidence for one pronunciation rule."""
 
@@ -315,6 +338,7 @@ class PronunciationRuleAudit:
     applied: int
     shadowed: int
     locations: tuple[SourceLocation, ...]
+    shadowed_locations: tuple[_PronunciationShadow, ...] = ()
 
     @property
     def unused(self) -> bool:
@@ -346,6 +370,20 @@ class PronunciationRuleAudit:
             "shadowed": self.shadowed,
             "unused": self.unused,
             "locations": [location_value(item) for item in self.locations],
+            "shadowed_locations": [
+                {
+                    **location_value(shadow.source),
+                    "blocked_by": [
+                        {
+                            "written": rule.written,
+                            "spoken": rule.spoken,
+                            "priority": rule.priority,
+                        }
+                        for rule in shadow.blockers
+                    ],
+                }
+                for shadow in self.shadowed_locations
+            ],
         }
 
 
@@ -376,8 +414,11 @@ class PronunciationAudit:
         }
 
 
-def normalize_manifest(manifest: AudiobookManifest) -> NormalizedDocument:
+def normalize_manifest(
+    manifest: AudiobookManifest, *, target_name: str | None = None
+) -> NormalizedDocument:
     """Apply the manifest's source, routing, and pronunciation policies."""
+    target = manifest.target(target_name) if target_name is not None else None
     return normalize_sources(
         manifest.sources,
         pronunciations=manifest.pronunciations,
@@ -388,6 +429,8 @@ def normalize_manifest(manifest: AudiobookManifest) -> NormalizedDocument:
         retain_first_attribution_per_scene=(
             manifest.dialogue.retain_first_attribution_per_scene
         ),
+        single_voice=target is not None and target.single_voice,
+        spoken_locale=target.spoken_locale if target is not None else None,
     )
 
 
@@ -400,14 +443,17 @@ def normalize_sources(
     dialogue_routes: Path | None = None,
     expressive_tag_handling: str = "context",
     retain_first_attribution_per_scene: bool = False,
+    single_voice: bool = False,
+    spoken_locale: str | None = None,
 ) -> NormalizedDocument:
     """Parse source files into deterministic chapters, speech, and pause events."""
+    validate_spoken_locale(spoken_locale)
     if expressive_tag_handling not in {"context", "narrate", "strip"}:
         raise ValidationError(
             "expressive_tag_handling must be context, narrate, or strip"
         )
     rules = _load_pronunciations(pronunciations)
-    routes = _load_dialogue_routes(dialogue_routes, paths)
+    routes = {} if single_voice else _load_dialogue_routes(dialogue_routes, paths)
     used_routes: set[tuple[Path, int]] = set()
     chapters: list[Chapter] = []
     for path in paths:
@@ -422,6 +468,8 @@ def normalize_sources(
                 used_dialogue_routes=used_routes,
                 expressive_tag_handling=expressive_tag_handling,
                 retain_first_attribution_per_scene=retain_first_attribution_per_scene,
+                single_voice=single_voice,
+                spoken_locale=spoken_locale,
             )
         )
     unused_routes = set(routes) - used_routes
@@ -432,25 +480,41 @@ def normalize_sources(
         )
     if not chapters:
         raise ValidationError("No speakable content was found")
+    _validate_chapter_ids(chapters)
+    ordered = tuple(chapters)
+    return NormalizedDocument(
+        ordered, _document_digest(ordered), single_voice, spoken_locale
+    )
+
+
+def _validate_chapter_ids(chapters: list[Chapter]) -> None:
+    ids: set[str] = set()
+    for chapter in chapters:
+        if chapter.id in ids:
+            raise ValidationError(f"Duplicate chapter ID {chapter.id!r}")
+        ids.add(chapter.id)
+
+
+def _document_digest(chapters: tuple[Chapter, ...]) -> str:
     payload = "\n".join(
         _identity_line(chapter.id, item)
         for chapter in chapters
         for item in chapter.segments
     )
-    return NormalizedDocument(
-        chapters=tuple(chapters),
-        sha256=hashlib.sha256(payload.encode()).hexdigest(),
-    )
+    return hashlib.sha256(payload.encode()).hexdigest()
 
 
-def apply_pronunciations(text: str, pronunciations: Path | None = None) -> str:
+def apply_pronunciations(
+    text: str, pronunciations: Path | None = None, *, spoken_locale: str | None = None
+) -> str:
     """Apply the approved manifest pronunciation rules to explicit speech text."""
     rules = _load_pronunciations(pronunciations)
-    return (
+    spoken = (
         _apply_pronunciations(unicodedata.normalize("NFC", text), rules)
         if rules
         else text
     )
+    return expand_spoken_text(spoken, spoken_locale)
 
 
 def audit_pronunciations(
@@ -476,23 +540,24 @@ def audit_pronunciations(
     matches = [0] * len(rules)
     applied = [0] * len(rules)
     locations: list[list[SourceLocation]] = [[] for _rule in rules]
+    shadows: list[list[_PronunciationShadow]] = [[] for _rule in rules]
+    patterns = tuple(map(_pronunciation_pattern, rules))
     for chapter in document.chapters:
         for segment in chapter.segments:
             if not isinstance(segment, SpeechSegment):
                 continue
-            occupied = [False] * len(segment.text)
-            for index, rule in enumerate(rules):
-                candidates = tuple(_pronunciation_pattern(rule).finditer(segment.text))
-                matches[index] += len(candidates)
-                for candidate in candidates:
-                    if any(occupied[candidate.start() : candidate.end()]):
-                        continue
-                    occupied[candidate.start() : candidate.end()] = [True] * (
-                        candidate.end() - candidate.start()
+            for index, blockers in _pronunciation_matches(segment.text, patterns):
+                matches[index] += 1
+                if blockers:
+                    shadow = _PronunciationShadow(
+                        segment.source, tuple(rules[owner] for owner in blockers)
                     )
-                    applied[index] += 1
-                    if not locations[index] or locations[index][-1] != segment.source:
-                        locations[index].append(segment.source)
+                    if not shadows[index] or shadows[index][-1] != shadow:
+                        shadows[index].append(shadow)
+                    continue
+                applied[index] += 1
+                if not locations[index] or locations[index][-1] != segment.source:
+                    locations[index].append(segment.source)
     return PronunciationAudit(
         rules=tuple(
             PronunciationRuleAudit(
@@ -503,10 +568,26 @@ def audit_pronunciations(
                 applied=applied[index],
                 shadowed=matches[index] - applied[index],
                 locations=tuple(locations[index]),
+                shadowed_locations=tuple(shadows[index]),
             )
             for index, rule in enumerate(rules)
         )
     )
+
+
+def _pronunciation_matches(
+    text: str, patterns: tuple[re.Pattern[str], ...]
+) -> Iterator[tuple[int, tuple[int, ...]]]:
+    owners: list[int | None] = [None] * len(text)
+    for index, pattern in enumerate(patterns):
+        for match in pattern.finditer(text):
+            start, end = match.span()
+            blockers = tuple(
+                sorted({owner for owner in owners[start:end] if owner is not None})
+            )
+            if not blockers:
+                owners[start:end] = [index] * (end - start)
+            yield index, blockers
 
 
 def _normalize_one(
@@ -520,13 +601,15 @@ def _normalize_one(
     used_dialogue_routes: set[tuple[Path, int]],
     expressive_tag_handling: str,
     retain_first_attribution_per_scene: bool,
+    single_voice: bool,
+    spoken_locale: str | None,
 ) -> list[Chapter]:
     source = _read_source(path)
     prepared = _apply_directives(source, path=path, max_pause_ms=max_pause_ms)
     tokens = MarkdownIt("commonmark", {"html": True}).parse(prepared)
     chapters: list[Chapter] = []
     order = start_order
-    for title, blocks in _chapter_blocks(
+    for heading, blocks in _chapter_blocks(
         tokens,
         _default_chapter_title(path),
         path,
@@ -535,12 +618,35 @@ def _normalize_one(
         used_dialogue_routes=used_dialogue_routes,
         expressive_tag_handling=expressive_tag_handling,
         retain_first_attribution_per_scene=retain_first_attribution_per_scene,
+        single_voice=single_voice,
     ):
-        chapter = _build_chapter(path, title, order, blocks, rules)
+        title, chapter_id = _heading_identity(heading)
+        chapter = _build_chapter(
+            path,
+            title,
+            order,
+            blocks,
+            rules,
+            explicit_id=chapter_id,
+            spoken_locale=spoken_locale,
+        )
         if chapter is not None:
             chapters.append(chapter)
             order += 1
     return chapters
+
+
+def _heading_identity(heading: str) -> tuple[str, str | None]:
+    match = re.fullmatch(r"(.*?)\s*\{#([^{}]*)\}", heading)
+    if match is None:
+        return heading, None
+    title, chapter_id = match.groups()
+    if not title or not re.fullmatch(r"[a-z][a-z0-9_-]{0,79}", chapter_id):
+        raise ValidationError(
+            "A chapter ID must start with a lowercase letter and use up to 80 "
+            "lowercase letters, digits, underscores or hyphens"
+        )
+    return title, chapter_id
 
 
 def _read_source(path: Path) -> str:
@@ -566,6 +672,7 @@ def _chapter_blocks(
     used_dialogue_routes: set[tuple[Path, int]],
     expressive_tag_handling: str,
     retain_first_attribution_per_scene: bool,
+    single_voice: bool,
 ) -> list[tuple[str, tuple[_SourceEvent, ...]]]:
     chapters: list[tuple[str, tuple[_SourceEvent, ...]]] = []
     current_title = default_title
@@ -578,6 +685,7 @@ def _chapter_blocks(
         used_dialogue_routes=used_dialogue_routes,
         expressive_tag_handling=expressive_tag_handling,
         retain_first_attribution_per_scene=retain_first_attribution_per_scene,
+        single_voice=single_voice,
     ):
         if event.kind == "heading":
             if current:
@@ -601,6 +709,7 @@ def _source_events(
     used_dialogue_routes: set[tuple[Path, int]],
     expressive_tag_handling: str,
     retain_first_attribution_per_scene: bool,
+    single_voice: bool,
 ) -> list[_SourceEvent]:
     events: list[_SourceEvent] = []
     pending_speaker: _PendingSpeaker | None = None
@@ -622,7 +731,9 @@ def _source_events(
             index += 1
             continue
         if token.type == "paragraph_open":
-            event = _paragraph_source_event(tokens, index, pending_speaker)
+            event = _paragraph_source_event(
+                tokens, index, None if single_voice else pending_speaker
+            )
             if event is not None:
                 event = _apply_dialogue_route(
                     event,
@@ -948,6 +1059,12 @@ def _html_source_event(
     path: Path,
 ) -> tuple[_SourceEvent | None, _PendingSpeaker | None]:
     value = token.content.strip()
+    if value.startswith("<!--") and value[4:].lstrip().startswith("yakbox:audio:"):
+        start, end = _token_lines(token, token)
+        match = _AUDIO_CUE_PATTERN.fullmatch(value)
+        if match is None:
+            raise ValidationError(f"{path}:{start}: invalid audio cue directive")
+        return _SourceEvent("audio_cue", match[1], start, end), pending_speaker
     speaker = _SPEAKER_PATTERN.fullmatch(value)
     if speaker:
         start, _ = _token_lines(token, token)
@@ -984,12 +1101,21 @@ def _build_chapter(
     order: int,
     blocks: tuple[_SourceEvent, ...],
     rules: tuple[Pronunciation, ...],
+    *,
+    explicit_id: str | None,
+    spoken_locale: str | None,
 ) -> Chapter | None:
-    chapter_id = f"{order:04d}-{_slug(title)}"
+    chapter_id = explicit_id or f"{order:04d}-{_slug(title)}"
     items = tuple(
         item
-        for item_index, block in enumerate(blocks, 1)
-        if (item := _build_chapter_item(path, chapter_id, item_index, block, rules))
+        for item_index, block in enumerate(
+            (block for block in blocks if block.kind != "audio_cue"), 1
+        )
+        if (
+            item := _build_chapter_item(
+                path, chapter_id, item_index, block, rules, spoken_locale=spoken_locale
+            )
+        )
         is not None
     )
     if not items:
@@ -1000,6 +1126,12 @@ def _build_chapter(
         order=order,
         source_path=path,
         segments=items,
+        explicit_id=explicit_id is not None,
+        audio_cues=tuple(
+            AudioCueMarker(block.text, SourceLocation(path, block.start, block.end))
+            for block in blocks
+            if block.kind == "audio_cue"
+        ),
     )
 
 
@@ -1009,6 +1141,8 @@ def _build_chapter_item(
     item_index: int,
     block: _SourceEvent,
     rules: tuple[Pronunciation, ...],
+    *,
+    spoken_locale: str | None,
 ) -> SpeechSegment | Pause | None:
     text = block.text
     location = SourceLocation(path=path, start_line=block.start, end_line=block.end)
@@ -1019,7 +1153,9 @@ def _build_chapter_item(
             milliseconds=int(pause.group(1)),
             source=location,
         )
-    spoken = _apply_pronunciations(text, rules).strip()
+    spoken = expand_spoken_text(
+        _apply_pronunciations(text, rules), spoken_locale
+    ).strip()
     if not spoken:
         return None
     context_identity = [

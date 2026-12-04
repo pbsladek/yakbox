@@ -78,6 +78,11 @@ result = asyncio.run(run_audiobook_build(manifest, request, progress=progress))
 print(result.status.value, result.run_id)
 ```
 
+When normalizing custom sources for a solo target, pass `single_voice=True`
+to retain attribution in the spoken text. If the document mode differs from
+the target, `plan_audiobook` normalizes the manifest's source files for that
+target.
+
 `BuildRequest` is the preferred evolvable call surface. The keyword-oriented
 `build_audiobook` function remains public. Build and speech factories accept
 local runtime options; provider credentials and spending options are removed.
@@ -108,7 +113,11 @@ Manifest and backend models: `AudiobookManifest`, `BookMetadata`,
 
 Normalized source and planning models: `Chapter`, `Pause`, `SpeechSegment`,
 `SourceLocation`, `NormalizedDocument`, `BuildStage`, `PlanNode`, `BuildPlan`,
-`ChunkRoute`, `AttributionFinding`, `BuildChangeSummary`, and `BuildPreflight`.
+`ChunkRoute`, `AttributionFinding`, `BuildChangeSummary`, and `BuildPreflight`. A build
+preflight includes per-chapter stage reuse and synthesis counts in
+`chapter_work`. Free-space checks add `estimated_temporary_bytes` to
+`estimated_output_bytes`. The target storage budget applies to
+`estimated_output_bytes`.
 
 Localized repair models: `RepairMode`, `RepairChunk`, `RepairPlan`, `RepairTake`,
 `RepairSession`, `RepairApproval`, `RepairBatchEntry`, `RepairBatch`, and
@@ -122,7 +131,9 @@ Artifact, cache, cleanup, release, and shard models: `ArtifactKind`,
 `CacheCleanupPlan`, `CleanupCandidate`, `CleanupPlan`, `ReleaseCheck`,
 `ReleaseDiff`, and `ShardManifest`.
 
-Pronunciation models: `PronunciationAudit` and `PronunciationRuleAudit`.
+Pronunciation models: `PronunciationAudit` and `PronunciationRuleAudit`. The
+rule audit records applied locations and identifies the rules that blocked
+shadowed matches. `CleanupPlan.bytes_by_kind` groups eligible payload sizes.
 
 Application functions: `load_manifest`, `normalize_sources`,
 `plan_audiobook`, `preflight_audiobook_build`, `run_audiobook_build`,

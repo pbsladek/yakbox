@@ -31,9 +31,11 @@ def write_performance_report(
     """Summarize wall time, node stages, and planned cache reuse for one run."""
     events = journal.events()
     node_stages = {node.id: node.stage.value for node in plan.nodes}
+    node_chapters = {node.id: node.chapter_id for node in plan.nodes}
     starts: dict[str, datetime] = {}
     stage_seconds: defaultdict[str, float] = defaultdict(float)
     node_seconds: dict[str, float] = {}
+    chapter_seconds: defaultdict[str, float] = defaultdict(float)
     for event in events:
         node_id = event.get("node_id")
         timestamp = event.get("timestamp")
@@ -48,6 +50,8 @@ def write_performance_report(
                 duration = max(0.0, (instant - started).total_seconds())
                 node_seconds[node_id] = duration
                 stage_seconds[node_stages.get(node_id, "unknown")] += duration
+                if chapter := node_chapters.get(node_id):
+                    chapter_seconds[chapter] += duration
     timestamps = tuple(
         datetime.fromisoformat(value)
         for event in events
@@ -74,6 +78,7 @@ def write_performance_report(
             ),
             "node_seconds": node_seconds,
             "stage_seconds": dict(sorted(stage_seconds.items())),
+            "chapter_seconds": dict(sorted(chapter_seconds.items())),
             "nodes": {
                 "executed": len(node_seconds),
                 "reused": reused_nodes,

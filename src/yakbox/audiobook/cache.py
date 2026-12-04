@@ -15,12 +15,18 @@ from yakbox._files import atomic_write_json, safe_child, sha256_file
 from yakbox.audio.crop import wav_duration_seconds
 from yakbox.audio.master import copy_audio
 from yakbox.audiobook.journal import synthesis_cache_lock
-from yakbox.errors import ArtifactError
+from yakbox.errors import ArtifactError, BuildError
 from yakbox.fingerprints import backend_runtime_fingerprint
 from yakbox.speech.models import SpeechSynthesisRequest
 
 _CACHE_PATH = Path(".yakbox/cache/synthesis")
 _WORKSPACE_PARENT_INDEX = len(_CACHE_PATH.parts) - 1
+
+
+class SpeechCacheUnavailableError(BuildError):
+    """A cache-only build cannot access the required rendered speech."""
+
+    code = "speech_cache_unavailable"
 
 
 @dataclass(frozen=True, slots=True)

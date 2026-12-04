@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://yakbox.dev/schemas/audiobook-release-list-v1.schema.json",
+  "title": "Yakbox audiobook release listing",
+  "type": "object",
+  "required": ["$schema", "schema_version", "yakbox_version", "timestamp", "target", "releases"],
+  "properties": {
+    "$schema": {"const": "https://yakbox.dev/schemas/audiobook-release-list-v1.schema.json"},
+    "schema_version": {"const": 1},
+    "yakbox_version": {"type": "string"},
+    "timestamp": {"type": "string", "format": "date-time"},
+    "target": {"type": "string"},
+    "releases": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["release_id", "published_at", "target", "formats", "manifest"],
+        "properties": {
+          "release_id": {"type": "string"},
+          "statistics": {
+            "type": "object",
+            "required": ["chapter_count", "duration_seconds", "wav_bytes", "mp3_bytes"],
+            "properties": {
+              "chapter_count": {"type": "integer", "minimum": 0},
+              "duration_seconds": {"type": ["number", "null"], "minimum": 0},
+              "wav_bytes": {"type": ["integer", "null"], "minimum": 0},
+              "mp3_bytes": {"type": ["integer", "null"], "minimum": 0}
+            },
+            "additionalProperties": false
+          },
+          "label": {"type": "string", "minLength": 1, "maxLength": 120},
+          "published_at": {"type": "string", "format": "date-time"},
+          "target": {"type": "string"},
+          "formats": {"type": "array", "items": {"enum": ["wav", "mp3"]}, "uniqueItems": true},
+          "manifest": {"type": "string"}
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  "additionalProperties": false
+}

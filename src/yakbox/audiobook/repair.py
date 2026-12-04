@@ -343,7 +343,7 @@ def plan_repair(
         raise ValidationError(
             "Repair requires exactly one of chunk_id, source_line, or text_match"
         )
-    document = normalize_manifest(manifest)
+    document = normalize_manifest(manifest, target_name=target_name)
     plan = plan_audiobook(
         manifest,
         document,

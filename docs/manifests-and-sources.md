@@ -43,6 +43,8 @@ profile = "local"
 output_root = "build/yakbox"
 chunk_chars = 500
 mastering = true
+mastering_lufs = -18.0
+mastering_true_peak_dbfs = -3.0
 wav_sample_rate = 44100
 mp3_bitrate = "192k"
 m4b = false
@@ -77,7 +79,114 @@ Chatterbox requests are capped at 500 characters even when a target declares a
 larger generic `chunk_chars` value. The base seed defaults to `0`; each request
 derives a stable chunk-specific seed from it.
 
+The `sources` array can mix explicit paths with globs such as
+`"source/chapter-*.md"`. Each glob adds matching Markdown and text files in
+filename order at its position in the array. Use zero-padded filenames to
+keep numbered chapters in order. A glob that matches no source files is an
+error.
+
+Set `mp3_quality` from 0 to 9 for variable-bitrate chapter delivery. Smaller
+numbers favor quality and larger sizes. Omit it to use `mp3_bitrate`.
+
+With mastering enabled, `mastering_lufs` sets the integrated loudness
+target from −70 to −5 LUFS. `mastering_true_peak_dbfs` sets the true-peak
+ceiling from −9 to 0 dBFS. Changing either setting remasters and re-encodes
+affected chapters using their existing narration. Set `wav_bit_depth = 16`
+for smaller masters or `24` for 24-bit PCM. Mastering defaults to 24 bits.
+With mastering disabled, a bit-depth setting preserves the source channel
+layout and sample rate. Omitting it keeps the original WAV.
+
+Set `sentence_pause_ms` or `paragraph_pause_ms` on a target to change the
+silence inserted at those joins. Each takes an integer from 0 to 30,000.
+The defaults are 100 ms for sentence joins and 250 ms for paragraph joins.
+Explicit manuscript pauses take precedence. Set `chapter_lead_ms` and
+`chapter_tail_ms` to add silence at the chapter edges. Both default to 0
+and accept up to 30,000 ms. Yakbox reassembles and remasters the chapters
+from cached speech when you change these settings.
+
+Set `title`, `subtitle`, or `narrator` on a target to override the shared
+book credits for that edition. The overrides are recorded in published
+snapshots and embedded in MP3 and M4B delivery metadata. M4B stores the
+subtitle in the description field. Credit edits reuse existing speech and
+WAV masters.
+
+## Spoken locale
+
+Set `spoken_locale = "en-GB"` on a target to expand written numbers for
+synthesis. Supported values are `en-US`, `en-GB`, `fr-FR`, and `es-ES`.
+Yakbox uses the locale's decimal and grouping separators, reads ISO and
+slash-form dates, and expands common currencies, units, and abbreviations.
+It speaks explicit positive and negative signs.
+For example, `£1.20` becomes “one pound and twenty pence” in an English
+edition. Explicit pronunciation rules run first. Source Markdown stays
+editable in its original written form.
+
+Standalone speech and batches that use the manifest inherit the default
+target's locale. Build targets can choose their own locale independently.
+
+## Music and sound cues
+
+Put audio files inside the workspace and name them in the manifest.
+
+```toml
+[audio_cues.intro]
+path = "audio/opening.wav"
+mode = "insert"
+gain_db = -9
+fade_in_ms = 50
+fade_out_ms = 250
+
+[audio_cues.room]
+path = "audio/room-tone.wav"
+mode = "overlay"
+gain_db = -22
+```
+
+Place each cue on its own line inside a chapter, between spoken blocks.
+
+```markdown
+# Chapter One
+
+<!-- yakbox:audio:cue name=intro -->
+
+The station clock read midnight.
+
+<!-- yakbox:audio:cue name=room -->
+
+A door opened at the end of the platform.
+```
+
+Use `insert` to add to chapter duration or `overlay` to mix under the
+narration. An overlay ends with the chapter. Yakbox mixes cues during
+mastering, even when loudness normalization is disabled. Changing a cue,
+its placement, or its audio file reuses the existing narration. The output
+storage estimate includes explicit pauses and inserted cues. Free-space
+checks also reserve room for temporary cue audio and chapter mixes.
+
 ## Character voices and performance
+
+Use a character's `mix` table to balance the finished audio.
+
+```toml
+[characters.mara.mix]
+gain_db = -3
+bass_db = 2
+treble_db = -1
+pan = 0.25
+```
+
+Gain accepts -24 to +24 dB. Bass and treble are gentle shelving filters
+that accept -12 to +12 dB. Yakbox lowers the whole mix if a boost would clip,
+preserving the relative levels between characters. Pan runs from -1 on the
+left to 1 on the right.
+A cast target with panning writes stereo masters for every chapter so the
+chapters assemble together. Mix edits rebuild the affected delivery audio
+from the existing narration.
+
+Set `single_voice = true` on a target for a solo edition of a cast manuscript.
+Yakbox renders the full prose and spoken attribution with the target's
+profile and ignores speaker routing for that edition. A separate cast target
+can use the same source files.
 
 Map the narrator and each speaking character to a declared profile. Character
 names are lowercase identifiers because the same names appear in source
@@ -228,6 +337,20 @@ the `phoneme` extra, the pinned model, and the external eSpeak NG executable.
 Level-one and level-two headings start chapters. Speakable paragraphs, lists,
 quotes, and link text are normalized through CommonMark. Code and non-speech
 markup are not treated as narration.
+
+Add a stable ID to a chapter heading to keep its synthesis identity when
+renaming or moving it.
+
+```markdown
+# The Night Train {#night-train}
+```
+
+The suffix is omitted from the chapter title and spoken text. IDs must be
+unique across the book, start with a lowercase ASCII letter, and contain up
+to 80 lowercase ASCII letters, digits, hyphens, or underscores. Use the ID
+with `--chapter`. Run `yakbox chapters` to see IDs and source line ranges.
+If you add one to an existing chapter, the first build uses
+the new identity.
 
 Speech chunks prefer paragraph, sentence, clause, and word boundaries in that
 order and never split a Unicode grapheme. Plans record the chosen boundary;
@@ -422,10 +545,13 @@ Audit the lexicon before a paid or long local render:
 ```console
 yakbox pronunciations audit
 yakbox pronunciations audit --fail-unused
+yakbox pronunciations audit --term Weyland
 ```
 
 The report identifies applied rules, unused approved rules, priority-shadowed
-matches, and manuscript line locations.
+matches, and manuscript line locations. `--term` selects rules by their
+written form and shows where each rule applied and which rules blocked it.
+Combine it with `--fail-unused` to check only the selected rules.
 
 Use UTF-8 `.md` or `.txt` sources. Keep manuscript files, the pronunciation
 sidecar, and licensed reference audio under normal project backup/versioning;

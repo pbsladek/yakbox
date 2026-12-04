@@ -57,7 +57,8 @@ modules:
           ''str | None'' = None, genre: ''str | None'' = None, publisher: ''str |
           None'' = None, copyright: ''str | None'' = None, language: ''str | None''
           = None, date: ''str | None'' = None, cover: ''Path | None'' = None, track:
-          ''int | None'' = None, overwrite: ''bool'' = False) -> ''None'''
+          ''int | None'' = None, overwrite: ''bool'' = False, track_total: ''int | None'' = None,
+          quality: ''int | None'' = None, subtitle: ''str | None'' = None) -> ''None'''
       inspect_audio:
         kind: function
         signature: '(path: ''Path'', *, quality: ''AudioQualityPolicy | None'' = None)
@@ -65,7 +66,9 @@ modules:
       master_wav:
         kind: function
         signature: '(source: ''Path'', destination: ''Path'', *, sample_rate: ''int''
-          = 44100, normalize: ''bool'' = True, overwrite: ''bool'' = False) -> ''None'''
+          = 44100, normalize: ''bool'' = True, overwrite: ''bool'' = False,
+          loudness_lufs: ''float'' = -18.0, true_peak_dbfs: ''float'' = -3.0,
+          bit_depth: ''int'' = 24, channels: ''int'' = 1) -> ''None'''
   yakbox.audiobook:
     exports:
       ArtifactKind:
@@ -103,7 +106,8 @@ modules:
           ''RepairPolicy'' = RepairPolicy(mode=''context'', takes=4, whisper_qa=True,
           rebuild_on_approval=True, minimum_passing_takes=2), runtime: ''RuntimePolicy''
           = RuntimePolicy(enabled=False, idle_timeout_seconds=900.0, conditioning_cache_size=8,
-          maximum_memory_bytes=None), max_pause_ms: ''int'' = 30000) -> None'
+          maximum_memory_bytes=None), max_pause_ms: ''int'' = 30000,
+          audio_cues: ''tuple[AudioCue, ...]'' = ()) -> None'
       BackendOptions:
         kind: type_alias
       BackendProfile:
@@ -142,7 +146,9 @@ modules:
           maximum_short_utterance_generations: ''int'' = 0, synthesis_chunks: ''int''
           = 0, reusable_synthesis_chunks: ''int'' = 0, pending_synthesis_chunks: ''int''
           = 0, affected_join_count: ''int'' = 0, estimated_synthesis_characters: ''int''
-          = 0, estimated_model_loads: ''int'' = 0) -> None'
+          = 0, estimated_model_loads: ''int'' = 0, chapter_work: ''tuple[_ChapterBuildWork, ...]''
+          = (), time_estimate: ''BuildTimeEstimate | None'' = None, estimated_temporary_bytes:
+          ''int'' = 0) -> None'
       BuildProgress:
         kind: class
         signature: '(event: ''BuildProgressEvent'', node_id: ''str'', stage: ''BuildStage'',
@@ -204,7 +210,12 @@ modules:
           ''str | None'' = None, pricing_source: ''str | None'' = None, price_per_character:
           ''Decimal | None'' = None, confirm_above_characters: ''int | None'' = None,
           confirm_above_requests: ''int | None'' = None, storage_budget_bytes: ''int
-          | None'' = None) -> None'
+          | None'' = None, mastering_lufs: ''float'' = -18.0, mastering_true_peak_dbfs:
+          ''float'' = -3.0, mp3_quality: ''int | None'' = None, single_voice: ''bool'' = False,
+          sentence_pause_ms: ''int | None'' = None, paragraph_pause_ms: ''int | None'' = None,
+          memory_aware: ''bool'' = False, spoken_locale: ''str | None'' = None, chapter_lead_ms: ''int'' = 0, chapter_tail_ms: ''int'' = 0, wav_bit_depth: ''int | None''
+          = None, title: ''str | None'' = None, subtitle: ''str | None'' = None,
+          narrator: ''str | None'' = None) -> None'
       CacheCleanupPlan:
         kind: class
         signature: '(cache_root: ''Path'', candidates: ''tuple[CacheEntry, ...]'',
@@ -222,12 +233,14 @@ modules:
       Chapter:
         kind: class
         signature: '(id: ''str'', title: ''str'', order: ''int'', source_path: ''Path'',
-          segments: ''tuple[SpeechSegment | Pause, ...]'') -> None'
+          segments: ''tuple[SpeechSegment | Pause, ...]'', explicit_id: ''bool'' = False,
+          audio_cues: ''tuple[AudioCueMarker, ...]'' = ()) -> None'
       CharacterRole:
         kind: class
         signature: '(name: ''str'', display_name: ''str'', profile: ''str'', cfg_weight:
           ''float | None'' = None, exaggeration: ''float | None'' = None, seed: ''int
-          | None'' = None, gender: ''str'' = ''unspecified'') -> None'
+          | None'' = None, gender: ''str'' = ''unspecified'', mix: ''VoiceMix'' = VoiceMix(gain_db=0.0, bass_db=0.0,
+          treble_db=0.0, pan=0.0)) -> None'
       ChatterboxOptions:
         kind: class
         signature: '(device: ''str'' = ''cpu'', cfg_weight: ''float | None'' = None,
@@ -245,7 +258,8 @@ modules:
       CleanupCandidate:
         kind: class
         signature: '(id: ''str'', path: ''Path'', metadata_path: ''Path'', size: ''int'',
-          sha256: ''str'', metadata_sha256: ''str'', reason: ''str'') -> None'
+          sha256: ''str'', metadata_sha256: ''str'', reason: ''str'', kind: ''ArtifactKind
+          | None'' = None) -> None'
       CleanupPlan:
         kind: class
         signature: '(schema_version: ''int'', cleanup_id: ''str'', workspace: ''Path'',
@@ -270,7 +284,7 @@ modules:
           ''not_applicable'', reference_audio: ''Path | None'' = None) -> None'
       NormalizedDocument:
         kind: class
-        signature: '(chapters: ''tuple[Chapter, ...]'', sha256: ''str'') -> None'
+        signature: '(chapters: ''tuple[Chapter, ...]'', sha256: ''str'', single_voice: ''bool'' = False, spoken_locale: ''str | None'' = None) -> None'
       Pause:
         kind: class
         signature: '(chapter_id: ''str'', milliseconds: ''int'', source: ''SourceLocation'')
@@ -292,7 +306,8 @@ modules:
         kind: class
         signature: '(written: ''str'', spoken: ''str'', priority: ''int'', matches:
           ''int'', applied: ''int'', shadowed: ''int'', locations: ''tuple[SourceLocation,
-          ...]'') -> None'
+          ...]'', shadowed_locations: ''tuple[_PronunciationShadow, ...]'' = ())
+          -> None'
       ReleaseCheck:
         kind: class
         signature: '(complete: ''bool'', issues: ''tuple[str, ...]'', master_wavs:
@@ -395,7 +410,8 @@ modules:
           ''int'') -> ''RepairApproval'''
       assemble_release:
         kind: function
-        signature: '(manifest: ''AudiobookManifest'', *, target_name: ''str'' = ''default'')
+        signature: '(manifest: ''AudiobookManifest'', *, target_name: ''str'' = ''default'',
+          chapter_selector: ''str | None'' = None)
           -> ''Path'''
       audit_pronunciations:
         kind: function
@@ -423,7 +439,7 @@ modules:
       check_release:
         kind: function
         signature: '(manifest: ''AudiobookManifest'', *, target_name: ''str'' = ''default'',
-          write_manifest: ''bool'' = False) -> ''ReleaseCheck'''
+          write_manifest: ''bool'' = False, label: ''str | None'' = None) -> ''ReleaseCheck'''
       diff_releases:
         kind: function
         signature: '(left: ''Path'', right: ''Path'') -> ''ReleaseDiff'''
@@ -465,7 +481,8 @@ modules:
         signature: '(paths: ''tuple[Path, ...]'', *, pronunciations: ''Path | None''
           = None, max_pause_ms: ''int'' = 30000, strip_attribution_tags: ''bool''
           = False, dialogue_routes: ''Path | None'' = None, expressive_tag_handling:
-          ''str'' = ''context'', retain_first_attribution_per_scene: ''bool'' = False)
+          ''str'' = ''context'', retain_first_attribution_per_scene: ''bool'' = False,
+          single_voice: ''bool'' = False, spoken_locale: ''str | None'' = None)
           -> ''NormalizedDocument'''
       plan_audiobook:
         kind: function

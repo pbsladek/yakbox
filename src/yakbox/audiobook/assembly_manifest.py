@@ -4,16 +4,21 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import wave
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
-from yakbox._files import atomic_write_json, sha256_file
+from yakbox._files import atomic_write_json, safe_child, sha256_file
+from yakbox.audio.cues import AudioInsertion
 from yakbox.contracts import runtime_metadata, schema_uri
 from yakbox.errors import ArtifactError, ValidationError
 from yakbox.speech.waves import WavJoinPart, wav_part_timings
+
+if TYPE_CHECKING:
+    from yakbox.audiobook.sources import SourceLocation
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,9 +98,13 @@ def assembly_manifest_path(
     chapter_id: str,
 ) -> Path:
     """Return the managed internal timeline path for one chapter."""
-    return (
-        workspace.resolve() / ".yakbox" / "assemblies" / target / f"{chapter_id}.json"
-    )
+    if any(
+        part in {"", ".", ".."} or any(char in part for char in "/\\\0")
+        for part in (target, chapter_id)
+    ):
+        raise ValidationError("Invalid assembly timeline target or chapter ID")
+    root = safe_child(workspace, workspace / ".yakbox" / "assemblies")
+    return safe_child(root, root / target / f"{chapter_id}.json")
 
 
 def create_assembly_manifest(
@@ -114,6 +123,7 @@ def create_assembly_manifest(
     boundaries: tuple[str, ...],
     cache_fingerprints: tuple[str | None, ...],
     parts: tuple[WavJoinPart, ...],
+    lead_ms: int = 0,
 ) -> AssemblyManifest:
     """Create an exact timeline from normalized PCM part frame counts."""
     values = (
@@ -141,7 +151,7 @@ def create_assembly_manifest(
             boundaries,
             cache_fingerprints,
             parts,
-            wav_part_timings(parts),
+            wav_part_timings(parts, lead_ms=lead_ms),
             strict=True,
         ),
         start=1,
@@ -205,8 +215,7 @@ def write_assembly_manifest(manifest: AssemblyManifest, *, workspace: Path) -> P
     return destination
 
 
-def load_assembly_manifest(path: Path, *, workspace: Path) -> dict[str, object]:
-    """Load and minimally validate an assembly timeline for diagnostics."""
+def _read_assembly_manifest(path: Path) -> dict[str, object]:
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as error:
@@ -217,6 +226,12 @@ def load_assembly_manifest(path: Path, *, workspace: Path) -> dict[str, object]:
         "audiobook-assembly"
     ):
         raise ValidationError(f"Unsupported assembly manifest: {path}")
+    return cast(dict[str, object], raw)
+
+
+def load_assembly_manifest(path: Path, *, workspace: Path) -> dict[str, object]:
+    """Load and minimally validate an assembly timeline for diagnostics."""
+    raw = _read_assembly_manifest(path)
     raw_audio = Path(str(raw.get("raw_audio", "")))
     root = workspace.resolve()
     resolved = (
@@ -233,24 +248,133 @@ def load_assembly_manifest(path: Path, *, workspace: Path) -> dict[str, object]:
     return raw
 
 
+def _assembly_with_sources(
+    timeline: dict[str, object],
+    sources: tuple[SourceLocation, ...],
+    *,
+    workspace: Path,
+) -> dict[str, object]:
+    chunks = timeline.get("chunks")
+    if not isinstance(chunks, list) or len(chunks) != len(sources):
+        raise ArtifactError(
+            "Assembly timeline does not match the planned source chunks"
+        )
+    updated = []
+    for chunk, source in zip(chunks, sources, strict=True):
+        if not isinstance(chunk, dict):
+            raise ArtifactError("Assembly timeline contains an invalid chunk")
+        updated.append(
+            {
+                **chunk,
+                "source": {
+                    "path": _relative_path(source.path, workspace),
+                    "start_line": source.start_line,
+                    "end_line": source.end_line,
+                },
+            }
+        )
+    return {**timeline, "chunks": updated}
+
+
+def refresh_reused_sources(
+    path: Path,
+    *,
+    workspace: Path,
+    raw_digest: str,
+    fingerprint: str,
+    sources: tuple[SourceLocation, ...],
+) -> None:
+    """Update manuscript coordinates for verified cached narration."""
+    if not path.is_file():
+        return
+    try:
+        timeline = _read_assembly_manifest(path)
+    except ValidationError:
+        return  # Cached narration remains usable when diagnostics are unavailable.
+    if (
+        timeline.get("raw_sha256") != raw_digest
+        or timeline.get("synthesis_fingerprint") != fingerprint
+    ):
+        return
+    updated = _assembly_with_sources(timeline, sources, workspace=workspace)
+    if updated != timeline:
+        atomic_write_json(path, updated)
+
+
+def record_master_timing(
+    path: Path,
+    timeline: dict[str, object],
+    master_digest: str,
+    insertions: tuple[AudioInsertion, ...],
+    *,
+    workspace: Path,
+    sources: tuple[SourceLocation, ...],
+) -> None:
+    """Bind the master and its cue offsets to the raw timeline used to render it."""
+    updated = _assembly_with_sources(timeline, sources, workspace=workspace)
+    updated["master_timing"] = {
+        "sha256": master_digest,
+        "insertions": [asdict(insertion) for insertion in insertions],
+    }
+    atomic_write_json(path, updated)
+
+
+def _raw_frame_for_master(
+    frame: int, total: int, timeline: dict[str, object], master: Path
+) -> int:
+    timing = timeline.get("master_timing")
+    digest = sha256_file(master)
+    if not isinstance(timing, dict) or timing.get("sha256") != digest:
+        if timeline.get("raw_sha256") == digest:
+            return frame
+        raise ValidationError(
+            "Master timing is missing or stale. "
+            "Use build --refresh-from master or locate --raw"
+        )
+    insertions = timing.get("insertions")
+    if not isinstance(insertions, list):
+        raise ValidationError("Invalid master insertion timeline")
+    previous = 0
+    for item in insertions:
+        if not isinstance(item, dict):
+            raise ValidationError("Invalid master insertion timeline")
+        start = _frame_value(item, "raw_frame")
+        frames = _frame_value(item, "frames")
+        if not previous <= start <= total or frames <= 0:
+            raise ValidationError("Invalid master insertion timeline")
+        if frame < start:
+            break
+        if frame < start + frames:
+            raise ValidationError("Timestamp falls inside an inserted audio cue")
+        frame -= frames
+        previous = start
+    return frame
+
+
 def locate_assembly_time(
     workspace: Path,
     *,
     target: str,
     chapter_id: str,
     at_seconds: float,
+    master: Path | None = None,
 ) -> dict[str, object]:
     """Map a heard timestamp to source, chunk, and adjacent join indices."""
-    if at_seconds < 0:
-        raise ValidationError("Audio timestamp cannot be negative")
+    if not math.isfinite(at_seconds) or at_seconds < 0:
+        raise ValidationError("Audio timestamp must be finite and nonnegative")
     path = assembly_manifest_path(
         workspace,
         target=target,
         chapter_id=chapter_id,
     )
-    raw = load_assembly_manifest(path, workspace=workspace)
-    sample_rate = raw.get("sample_rate")
-    chunk_values = raw.get("chunks")
+    working_master = master if master is not None and master.is_file() else None
+    timeline = (
+        _read_assembly_manifest(path)
+        if working_master is not None
+        else load_assembly_manifest(path, workspace=workspace)
+    )
+    sample_rate = timeline.get("sample_rate")
+    chunk_values = timeline.get("chunks")
     if not isinstance(sample_rate, int) or not isinstance(chunk_values, list):
         raise ValidationError(f"Assembly timeline is invalid: {path}")
     chunks = [
@@ -258,7 +382,10 @@ def locate_assembly_time(
         for chunk in cast(list[object], chunk_values)
         if isinstance(chunk, dict)
     ]
-    frame = round(at_seconds * sample_rate)
+    frame_offset = at_seconds * sample_rate
+    if not math.isfinite(frame_offset):
+        raise ValidationError("Audio timestamp is too large")
+    frame = _locate_raw_frame(round(frame_offset), timeline, working_master)
     selected = next(
         (
             chunk
@@ -285,6 +412,19 @@ def locate_assembly_time(
             value for value in (index - 1, index) if 0 <= value < len(chunks) - 1
         ],
     }
+
+
+def _locate_raw_frame(
+    frame: int,
+    timeline: dict[str, object],
+    master: Path | None,
+) -> int:
+    total = _frame_value(timeline, "total_frames")
+    if master is not None:
+        frame = _raw_frame_for_master(frame, total, timeline, master)
+    if frame >= total:
+        raise ValidationError("Timestamp is outside the chapter's audio duration")
+    return frame
 
 
 def _relative_path(path: Path, workspace: Path) -> str:

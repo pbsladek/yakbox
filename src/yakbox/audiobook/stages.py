@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
-from yakbox._files import atomic_write_json
+from yakbox._files import atomic_write_json, sha256_file
 from yakbox.audio import (
     AudioInspection,
     AudioQualityPolicy,
@@ -13,9 +15,15 @@ from yakbox.audio import (
     inspect_audio,
     master_wav,
 )
-from yakbox.audio.master import copy_audio
+from yakbox.audio.master import DEFAULT_WAV_BIT_DEPTH, convert_wav_bit_depth, copy_audio
 from yakbox.audio.processes import run_media
 from yakbox.audiobook.alignment import build_aligner
+from yakbox.audiobook.assembly_manifest import (
+    assembly_manifest_path,
+    load_assembly_manifest,
+    record_master_timing,
+)
+from yakbox.audiobook.chapter_cues import chapter_voice_mix, mix_planned_chapter
 from yakbox.audiobook.manifest import (
     AudiobookManifest,
     BuildTarget,
@@ -34,6 +42,7 @@ from yakbox.contracts import runtime_metadata
 from yakbox.errors import (
     ArtifactError,
     BuildError,
+    ValidationError,
 )
 from yakbox.whisper_qa import verify_manuscript
 
@@ -43,24 +52,103 @@ async def master_chapter(
     plan: BuildPlan,
     target: BuildTarget,
     media_semaphore: asyncio.Semaphore,
-) -> None:
-    source = _dependency_output(plan, node, BuildStage.SYNTHESIZE)
+    *,
+    manifest: AudiobookManifest,
+    document: NormalizedDocument,
+) -> str | None:
+    chapter = _chapter(document, node.chapter_id)
+    synthesis = next(
+        plan_node for plan_node in plan.nodes if plan_node.id == node.dependencies[0]
+    )
+    voice_mix = chapter_voice_mix(
+        manifest, target, tuple(route.speaker for route in synthesis.chunk_routes)
+    )
+    timeline_path = assembly_manifest_path(
+        manifest.root, target=target.name, chapter_id=chapter.id
+    )
+    needs_mix = bool(chapter.audio_cues or voice_mix.active)
     async with media_semaphore:
-        if target.mastering:
-            await run_media(
-                master_wav,
-                source,
-                node.output,
-                sample_rate=target.wav_sample_rate,
-                overwrite=True,
-            )
+        timeline = await _master_source_timeline(
+            timeline_path, manifest.root, required=needs_mix
+        )
+        if not needs_mix:
+            await _master_audio(synthesis.output, node.output, target)
+            insertions = ()
         else:
+            if timeline is None:
+                raise ArtifactError("Audio mixing requires a chapter assembly timeline")
+            node.output.parent.mkdir(parents=True, exist_ok=True)
+            with TemporaryDirectory(dir=node.output.parent) as staging:
+                mix = await run_media(
+                    mix_planned_chapter,
+                    manifest,
+                    chapter,
+                    synthesis.output,
+                    Path(staging),
+                    timeline=timeline,
+                    fingerprint=synthesis.fingerprint,
+                    sources=synthesis.chunk_sources,
+                    voice_mix=voice_mix,
+                )
+                await _master_audio(
+                    mix.path, node.output, target, channels=2 if voice_mix.stereo else 1
+                )
+                insertions = mix.insertions
+        if (
+            timeline is not None
+            and timeline.get("synthesis_fingerprint") == synthesis.fingerprint
+        ):
+            digest = await run_media(sha256_file, node.output)
             await run_media(
-                copy_audio,
-                source,
-                node.output,
-                overwrite=True,
+                record_master_timing,
+                timeline_path,
+                timeline,
+                digest,
+                insertions,
+                workspace=manifest.root,
+                sources=synthesis.chunk_sources,
             )
+            return digest
+    return None
+
+
+async def _master_source_timeline(
+    path: Path, workspace: Path, *, required: bool
+) -> dict[str, object] | None:
+    if required:
+        return await run_media(load_assembly_manifest, path, workspace=workspace)
+    if path.is_file():
+        with suppress(ValidationError):
+            return await run_media(load_assembly_manifest, path, workspace=workspace)
+    return None
+
+
+async def _master_audio(
+    source: Path, destination: Path, target: BuildTarget, *, channels: int = 1
+) -> None:
+    if target.mastering:
+        await run_media(
+            master_wav,
+            source,
+            destination,
+            sample_rate=target.wav_sample_rate,
+            loudness_lufs=target.mastering_lufs,
+            true_peak_dbfs=target.mastering_true_peak_dbfs,
+            overwrite=True,
+            bit_depth=target.wav_bit_depth or DEFAULT_WAV_BIT_DEPTH,
+            channels=channels,
+        )
+    elif target.wav_bit_depth is not None:
+        await run_media(
+            convert_wav_bit_depth, source, destination, target.wav_bit_depth
+        )
+    else:
+        await run_media(
+            copy_audio,
+            source,
+            destination,
+            overwrite=True,
+        )
 
 
 async def verify_chapter(
@@ -115,17 +203,20 @@ async def encode_chapter(
 ) -> None:
     source = _dependency_output(plan, node, BuildStage.MASTER)
     chapter = _chapter(document, node.chapter_id)
+    book = target.book_metadata(manifest.book)
     async with media_semaphore:
         await run_media(
             encode_mp3,
             source,
             node.output,
             bitrate=target.mp3_bitrate,
+            quality=target.mp3_quality,
             title=chapter.title,
-            album=manifest.book.title,
-            artist=manifest.book.author or manifest.book.narrator,
-            album_artist=manifest.book.author,
-            composer=manifest.book.narrator,
+            album=book.title,
+            artist=book.author or book.narrator,
+            album_artist=book.author,
+            composer=book.narrator,
+            subtitle=book.subtitle,
             genre=manifest.book.genre,
             publisher=manifest.book.publisher,
             copyright=manifest.book.copyright,
@@ -133,6 +224,7 @@ async def encode_chapter(
             date=manifest.book.publication_date,
             cover=manifest.book.cover,
             track=chapter.order,
+            track_total=len(document.chapters),
             overwrite=True,
         )
 

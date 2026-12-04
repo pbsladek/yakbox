@@ -33,6 +33,7 @@ from yakbox.speech.alignment import (
 from yakbox.speech.artifact_codec import decode_artifact as _artifact_from_runtime
 from yakbox.speech.artifact_codec import encode_artifact as _artifact_to_runtime
 from yakbox.speech.capabilities import BackendCapabilities
+from yakbox.speech.memory import SynthesisMemoryError, SynthesisWorkerInterruptedError
 from yakbox.speech.models import (
     AudioFormat,
     ChatterboxSynthesisOptions,
@@ -47,6 +48,13 @@ _START_TIMEOUT_SECONDS = 15.0
 _CONNECT_TIMEOUT_SECONDS = 5.0
 _MAXIMUM_MESSAGE_BYTES = 16 * 1024 * 1024
 _MAXIMUM_TCP_PORT = 65_535
+_RETIRE_TIMEOUT_SECONDS = 10.0
+
+
+class _RuntimeMemoryLimitError(SynthesisMemoryError):
+    """The managed runtime must exit before a smaller request can retry."""
+
+    code = "runtime_memory_limit"
 
 
 @dataclass(frozen=True, slots=True)
@@ -428,7 +436,30 @@ async def runtime_request(
     endpoint = _read_endpoint(root)
     if endpoint is None:
         raise BuildError("Persistent local runtime has no endpoint")
-    return await _send_endpoint(endpoint, request, timeout_seconds=timeout_seconds)
+    try:
+        response = await _send_endpoint(
+            endpoint, request, timeout_seconds=timeout_seconds
+        )
+    except _RuntimeMemoryLimitError:
+        await _wait_for_retired_endpoint(root, endpoint)
+        raise
+    if response.get("retiring_for_memory") is True:
+        await _wait_for_retired_endpoint(root, endpoint)
+    return response
+
+
+async def _wait_for_retired_endpoint(root: Path, endpoint: dict[str, object]) -> None:
+    try:
+        async with asyncio.timeout(_RETIRE_TIMEOUT_SECONDS):
+            while True:
+                current = await asyncio.to_thread(_read_endpoint, root)
+                if not current or current.get("token") != endpoint.get("token"):
+                    return
+                await asyncio.sleep(0.05)
+    except TimeoutError as error:
+        raise BuildError(
+            "Persistent runtime did not release memory before retry"
+        ) from error
 
 
 async def _wait_for_runtime(
@@ -529,7 +560,7 @@ async def _send_endpoint(
             if response.get("protocol_version") != RUNTIME_PROTOCOL_VERSION:
                 raise BuildError("Unsupported persistent runtime protocol")
             if response.get("ok") is not True:
-                raise BuildError(str(response.get("error", "runtime request failed")))
+                raise _runtime_error(response)
             return response
         finally:
             writer.close()
@@ -541,6 +572,17 @@ async def _send_endpoint(
         raise BuildError(f"Persistent local runtime request failed: {error}") from error
 
 
+def _runtime_error(response: dict[str, object]) -> BuildError:
+    code = response.get("error_code")
+    if code == _RuntimeMemoryLimitError.code:
+        return _RuntimeMemoryLimitError("Persistent runtime exceeded its memory limit")
+    if code == SynthesisMemoryError.code:
+        return SynthesisMemoryError("Persistent runtime ran out of memory")
+    if code == SynthesisWorkerInterruptedError.code:
+        return SynthesisWorkerInterruptedError("Persistent runtime worker was killed")
+    return BuildError(str(response.get("error", "runtime request failed")))
+
+
 class _RuntimeServer:
     def __init__(self, workspace: Path, options: LocalRuntimeOptions) -> None:
         self.workspace = workspace.resolve()
@@ -549,6 +591,7 @@ class _RuntimeServer:
         self.started = time.monotonic()
         self.last_activity = self.started
         self.stop_event = asyncio.Event()
+        self.retiring_for_memory = False
         self.operation_lock = asyncio.Lock()
         self.tts_services: dict[str, TextToSpeechService] = {}
         self.aligners: dict[str, WindowSpeechAligner] = {}
@@ -631,6 +674,10 @@ class _RuntimeServer:
             else:
                 async with self.operation_lock:
                     if self.stop_event.is_set():
+                        if self.retiring_for_memory:
+                            raise _RuntimeMemoryLimitError(
+                                "Persistent runtime is releasing memory"
+                            )
                         raise BuildError("Persistent runtime is stopping")
                     operation_task = asyncio.create_task(self.execute(request))
                     self.operations.add(operation_task)
@@ -639,6 +686,8 @@ class _RuntimeServer:
                     finally:
                         self.operations.discard(operation_task)
                         self.last_activity = time.monotonic()
+            if self.retiring_for_memory and operation in {"synthesize_many", "align"}:
+                response = {**response, "retiring_for_memory": True}
             await self._write(writer, {"ok": True, **response})
         except ConnectionError:
             pass
@@ -646,7 +695,18 @@ class _RuntimeServer:
             with contextlib.suppress(OSError):
                 await self._write(
                     writer,
-                    {"ok": False, "error": f"{type(error).__name__}: runtime failed"},
+                    {
+                        "ok": False,
+                        "error": f"{type(error).__name__}: runtime failed",
+                        **(
+                            {"error_code": error.code}
+                            if isinstance(
+                                error,
+                                SynthesisMemoryError | SynthesisWorkerInterruptedError,
+                            )
+                            else {}
+                        ),
+                    },
                 )
         finally:
             writer.close()
@@ -684,7 +744,7 @@ class _RuntimeServer:
         else:
             raise ValidationError("Unsupported runtime operation")
         if self._memory_limit_exceeded():
-            self.stop_event.set()
+            self._retire_to_release_memory()
         return response
 
     async def _synthesize(self, request: dict[str, object]) -> dict[str, object]:
@@ -781,8 +841,14 @@ class _RuntimeServer:
 
     def _enforce_memory_limit(self) -> None:
         if self._memory_limit_exceeded():
-            self.stop_event.set()
-            raise BuildError("Persistent runtime exceeded its memory limit")
+            self._retire_to_release_memory()
+            raise _RuntimeMemoryLimitError(
+                "Persistent runtime exceeded its memory limit"
+            )
+
+    def _retire_to_release_memory(self) -> None:
+        self.retiring_for_memory = True
+        self.stop_event.set()
 
     def _memory_limit_exceeded(self) -> bool:
         maximum = self.options.maximum_memory_bytes

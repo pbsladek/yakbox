@@ -67,6 +67,11 @@ yakbox artifacts trash purge CLEANUP_ID --yes
 yakbox artifacts trash purge --all --yes
 ```
 
+The preview groups eligible payload bytes by artifact kind. Applying the plan
+moves those bytes to quarantine and frees zero payload bytes. The reported
+size estimates how much a purge can reclaim. Shared storage can reduce the
+actual savings.
+
 Apply moves eligible artifacts and sidecars into quarantine atomically under a
 target lock. Restore verifies digests and refuses collisions. Purge is the only
 irreversible step. Omitting `CLEANUP_ID` requires an explicit `--all`; `--yes`
@@ -124,9 +129,45 @@ m4b_bitrate = "192k"
 yakbox inspect
 yakbox assemble
 yakbox release check
-yakbox release check --write-manifest
+yakbox release check --write-manifest --label "Library edition"
+yakbox release list
 yakbox release diff RELEASE_ID_1 RELEASE_ID_2
 ```
+
+Use `yakbox build --publish` to build and publish a full local snapshot in one
+command. It uses the configured target profile and runs release checks after
+the build. Chapter filters, dry runs, and partial stage ranges are rejected.
+Add `--label "Library edition"` to either publication command to identify
+the snapshot in `release list`.
+
+Use `yakbox assemble --chapter 2-4` on an M4B-enabled target to package an
+excerpt. Yakbox validates the selected mastered WAVs and uses their manuscript
+titles. A partial assembly can run before the rest of the book is built.
+
+Choose a published snapshot from `release list` and export its delivery files
+to a new directory outside managed build output.
+
+```console
+yakbox release export RELEASE_ID --format mp3 --to ./delivery
+yakbox release export RELEASE_ID --format flac --chapter 2-4 --zip \
+  --playlist --include-cover --to ./delivery.zip
+```
+
+Yakbox verifies source files against the snapshot and writes a `SHA256SUMS`
+file. Use `--format wav` for the original masters or `--format flac` for
+lossless copies encoded with FFmpeg. Select chapters by saved number, range,
+ID, or title. Each selector must match, and ranges must fit within the release.
+The optional M3U8 playlist contains the selected chapters in release order. `--include-cover` adds the verified original artwork to the
+export and checksum file. It requires a snapshot that archived the artwork.
+Use `--filename-style title` for filenames such as
+`03 - The Night Train.mp3`. The leading number comes from the full release,
+and the playlist and checksums use the exported names.
+
+`release list` shows immutable snapshots for the selected target, newest first.
+It shows the chapter count, total playback time, and archived WAV and MP3
+sizes. Duration and sizes come from the saved snapshot or its surviving
+files. Separately assembled M4Bs are listed
+by `yakbox artifacts list --kind release`.
 
 Release check re-inspects media and verifies graph completeness, ordering,
 metadata, paths, sizes, and digests. It refuses missing or incomplete stage
@@ -135,13 +176,44 @@ and leading/trailing silence. Optional target thresholds turn those metrics
 into release gates.
 
 Writing release evidence copies the verified WAV and MP3 sets into a new,
-release-ID-scoped immutable directory. Its manifest records book and chapter
+release-ID-scoped immutable directory. On filesystems with copy-on-write
+cloning, releases share audio extents with matching verified files. Each
+snapshot has its own file so a later edit or deletion affects only that
+file. Yakbox falls back to verified copies when cloning is unavailable.
+The release manifest records shared and copied audio bytes. Output storage
+budgets still count logical file sizes.
+
+Its manifest records book and chapter
 metadata, cover digest, artifact digests, node fingerprints, logical-voice
 provenance, and backend/FFmpeg versions. MP3 and M4B outputs receive available
-book metadata and cover art; M4B chapters use manuscript titles. The M4B
-assembly fingerprint includes those titles in chapter order. A later source
+book metadata and cover art; M4B chapters use manuscript titles. MP3 track tags include the chapter number and the full book's chapter count.
+The M4B assembly fingerprint includes those titles in chapter order. A later source
 rebuild replaces only mutable working artifacts, so older release snapshots
 remain byte-for-byte verifiable and are never silently replaced.
+
+To assemble an M4B from the archived masters and book metadata, use
+`yakbox assemble --release RELEASE_ID`. Only the manifest's target settings and
+the snapshot are needed, even if the original source and working audio were
+removed. New snapshots archive the original cover and
+verify it before assembly. Older releases can use a workspace cover whose
+digest matches the release. When masters have different sample rates,
+assembly normalizes them to the highest source rate before AAC encoding.
+Yakbox publishes the archived M4B and its artifact record together.
+
+## Timed transcripts
+
+Export WebVTT and SRT captions from the archived chapter masters.
+
+```console
+yakbox whisper models install
+yakbox release transcripts RELEASE_ID --chapter 1-3 --format both --to ./captions
+```
+
+Transcript export uses local MLX Whisper on Apple Silicon. It verifies each
+selected WAV against the snapshot, uses the release language, and writes one
+caption file per chapter and format. The captions follow the finished audio
+timeline, including inserted sound cues. Use `--model` and `--revision`
+to select another locally available model.
 
 For distributed local work, `yakbox shards export` creates stable shard
 manifests and `yakbox shards verify` proves complete, non-overlapping

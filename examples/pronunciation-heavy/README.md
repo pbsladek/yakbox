@@ -6,6 +6,7 @@ speech-only markup where printed and spoken text differ.
 ```console
 yakbox validate
 yakbox plan
+yakbox pronunciations audit --term "Weyland"
 yakbox audition --profile default --chapter 0001
 yakbox build
 ```

@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://yakbox.dev/schemas/audiobook-build-queue-v1.schema.json",
+  "title": "Yakbox persistent audiobook build queue",
+  "type": "object",
+  "required": ["$schema", "schema_version", "yakbox_version", "timestamp", "paused", "jobs"],
+  "properties": {
+    "$schema": {"const": "https://yakbox.dev/schemas/audiobook-build-queue-v1.schema.json"},
+    "schema_version": {"const": 1},
+    "yakbox_version": {"type": "string"},
+    "timestamp": {"type": "string", "format": "date-time"},
+    "paused": {"type": "boolean"},
+    "jobs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "manifest", "target", "chapter", "status", "plan_fingerprint", "completed_chapters", "error"],
+        "properties": {
+          "id": {"type": "string", "minLength": 1},
+          "manifest": {"type": "string", "minLength": 1},
+          "target": {"type": "string", "minLength": 1},
+          "chapter": {"type": ["string", "null"]},
+          "status": {"enum": ["queued", "running", "failed", "complete"]},
+          "plan_fingerprint": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"},
+          "completed_chapters": {"type": "array", "uniqueItems": true, "items": {"type": "string"}},
+          "error": {"type": ["string", "null"]}
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  "additionalProperties": false
+}

@@ -29,6 +29,7 @@ class WavJoinPart:
     path: Path
     boundary: str = "end"
     explicit_pause: bool = False
+    pause_after_ms: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,7 +52,9 @@ class WavPartTiming:
     pause_after_frames: int
 
 
-def wav_part_timings(parts: tuple[WavJoinPart, ...]) -> Generator[WavPartTiming]:
+def wav_part_timings(
+    parts: tuple[WavJoinPart, ...], *, lead_ms: int = 0
+) -> Generator[WavPartTiming]:
     """Read each compatible part once and count frames exactly as the writer does."""
     if not parts:
         raise ArtifactError("Synthesis produced no chunks")
@@ -60,6 +63,8 @@ def wav_part_timings(parts: tuple[WavJoinPart, ...]) -> Generator[WavPartTiming]
     for index, part in enumerate(parts):
         with _open_part(part.path, params) as (source, params):
             rate = params[2]
+            if index == 0:
+                start = _pause_frames(rate, lead_ms)
             frames = source.getnframes()
             final_frames = min(1, frames)
             source.setpos(frames - final_frames)
@@ -70,7 +75,9 @@ def wav_part_timings(parts: tuple[WavJoinPart, ...]) -> Generator[WavPartTiming]
         start = end + pause
 
 
-def wav_join_boundaries(parts: tuple[WavJoinPart, ...]) -> tuple[WavJoinBoundary, ...]:
+def wav_join_boundaries(
+    parts: tuple[WavJoinPart, ...], *, lead_ms: int = 0
+) -> tuple[WavJoinBoundary, ...]:
     """Calculate every physical part transition using source frame counts."""
     return tuple(
         WavJoinBoundary(
@@ -83,7 +90,7 @@ def wav_join_boundaries(parts: tuple[WavJoinPart, ...]) -> tuple[WavJoinBoundary
             adjacent_to_explicit_pause=parts[index].explicit_pause
             or parts[index + 1].explicit_pause,
         )
-        for index, timing in enumerate(wav_part_timings(parts))
+        for index, timing in enumerate(wav_part_timings(parts, lead_ms=lead_ms))
         if index + 1 < len(parts)
     )
 
@@ -93,6 +100,8 @@ def concatenate_wavs(
     destination: Path,
     *,
     overwrite: bool = False,
+    lead_ms: int = 0,
+    tail_ms: int = 0,
 ) -> None:
     """Join compatible PCM WAVs with stable semantic pauses and edge fades."""
 
@@ -106,10 +115,12 @@ def concatenate_wavs(
         writer.setnchannels(params[0])
         writer.setsampwidth(params[1])
         writer.setframerate(params[2])
+        _write_pause(writer, lead_ms)
         _append_part(writer, source, 0, parts)
         for index, part in enumerate(parts[1:], 1):
             with _open_part(part.path, params) as (following, _):
                 _append_part(writer, following, index, parts)
+        _write_pause(writer, tail_ms)
 
 
 def write_silence(
@@ -191,15 +202,21 @@ def _append_part(
         fade_in=not explicit_pause and index > 0,
         fade_out=not explicit_pause and index < len(parts) - 1,
     )
-    pause_ms = _boundary_pause(index, parts)
-    if pause_ms:
+    _write_pause(writer, _boundary_pause(index, parts))
+
+
+def _write_pause(writer: wave.Wave_write, milliseconds: int) -> None:
+    remaining = _pause_frames(writer.getframerate(), milliseconds)
+    while remaining > 0:
+        count = min(remaining, _COPY_FRAMES)
         writer.writeframesraw(
             _silence_bytes(
-                _pause_frames(source.getframerate(), pause_ms),
-                channels=source.getnchannels(),
-                sample_width=source.getsampwidth(),
+                count,
+                channels=writer.getnchannels(),
+                sample_width=writer.getsampwidth(),
             )
         )
+        remaining -= count
 
 
 def _boundary_pause(index: int, parts: tuple[WavJoinPart, ...]) -> int:
@@ -207,7 +224,10 @@ def _boundary_pause(index: int, parts: tuple[WavJoinPart, ...]) -> int:
         return 0
     if parts[index].explicit_pause or parts[index + 1].explicit_pause:
         return 0
-    return boundary_pause_milliseconds(parts[index].boundary)
+    part = parts[index]
+    if part.pause_after_ms is not None:
+        return part.pause_after_ms
+    return boundary_pause_milliseconds(part.boundary)
 
 
 def boundary_pause_milliseconds(boundary: str) -> int:

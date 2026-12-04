@@ -6,6 +6,7 @@ import asyncio
 import json
 import math
 import os
+import signal
 import sys
 import time
 from contextlib import redirect_stdout, suppress
@@ -20,6 +21,11 @@ from yakbox.speech.accelerator import AcceleratorLease, accelerator_operation
 from yakbox.speech.artifact_codec import decode_artifact as _artifact_from_result
 from yakbox.speech.artifact_codec import encode_artifact as _artifact_result
 from yakbox.speech.capabilities import BackendCapabilities
+from yakbox.speech.memory import (
+    SynthesisMemoryError,
+    SynthesisWorkerInterruptedError,
+    is_memory_failure,
+)
 from yakbox.speech.models import (
     AudioFormat,
     ChatterboxSynthesisOptions,
@@ -268,6 +274,10 @@ class IsolatedLocalSpeechService:
                 started = False
                 continue
             if event == "error":
+                if response.get("error_code") == SynthesisMemoryError.code:
+                    raise SynthesisMemoryError(
+                        "Local Chatterbox worker ran out of memory"
+                    )
                 detail = str(response.get("error", "worker request failed"))[:512]
                 self._log(f"worker_request_failed pid={process.pid} detail={detail}")
                 raise _WorkerSynthesisError(f"Local Chatterbox worker failed: {detail}")
@@ -351,6 +361,10 @@ class IsolatedLocalSpeechService:
                 response.exception()
         if not line:
             await self._discard_worker(process)
+            if process.returncode == -signal.SIGKILL:
+                raise SynthesisWorkerInterruptedError(
+                    "Local Chatterbox worker was killed"
+                )
             raise BuildError(
                 "Local Chatterbox worker stopped unexpectedly "
                 f"(exit {process.returncode})"
@@ -505,6 +519,11 @@ async def _worker_server(device: str) -> None:
                 {
                     "event": "error",
                     "error": f"{type(error).__name__}: local synthesis failed",
+                    **(
+                        {"error_code": SynthesisMemoryError.code}
+                        if is_memory_failure(error)
+                        else {}
+                    ),
                 },
             )
 

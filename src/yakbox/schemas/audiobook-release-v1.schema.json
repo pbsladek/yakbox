@@ -10,13 +10,37 @@
     "yakbox_version": {"type": "string"},
     "timestamp": {"type": "string", "format": "date-time"},
     "release_id": {"type": "string"},
+    "storage": {
+      "type": "object",
+      "required": ["shared_audio_bytes", "copied_audio_bytes"],
+      "properties": {
+        "shared_audio_bytes": {"type": "integer", "minimum": 0},
+        "copied_audio_bytes": {"type": "integer", "minimum": 0}
+      },
+      "additionalProperties": false
+    },
+    "statistics": {
+      "type": "object",
+      "required": ["chapter_count", "duration_seconds", "wav_bytes", "mp3_bytes"],
+      "properties": {
+        "chapter_count": {"type": "integer", "minimum": 0},
+        "duration_seconds": {"type": ["number", "null"], "minimum": 0},
+        "wav_bytes": {"type": ["integer", "null"], "minimum": 0},
+        "mp3_bytes": {"type": ["integer", "null"], "minimum": 0}
+      },
+      "additionalProperties": false
+    },
+    "label": {"type": "string", "minLength": 1, "maxLength": 120},
     "target": {"type": "string"},
     "profile": {"type": "string"},
     "plan_fingerprint": {"type": "string"},
     "document_sha256": {"type": "string"},
     "runtime_fingerprints": {"type": "object", "required": ["backend", "media_tools"]},
     "runtime_versions": {"type": "object", "required": ["backend", "media_tools"]},
-    "book": {"type": "object", "required": ["title"]},
+    "book": {"type": "object", "required": ["title"], "properties": {
+      "cover_path": {"type": "string", "minLength": 1},
+      "cover_sha256": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"}
+    }, "dependentRequired": {"cover_path": ["cover_sha256"]}},
     "chapters": {"type": "array", "items": {"type": "object", "required": ["id", "title", "order"]}},
     "nodes": {"type": "array", "items": {"type": "object", "required": ["id", "stage", "chapter_id", "fingerprint"]}},
     "voices": {"type": "array", "items": {"type": "object", "required": ["name", "rights_basis", "reference_audio_sha256"]}},

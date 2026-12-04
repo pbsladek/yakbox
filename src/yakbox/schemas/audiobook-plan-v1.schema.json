@@ -127,12 +127,42 @@
       "properties": {
         "from_stage": {"enum": ["synthesize", "master", "verify_manuscript", "encode_mp3", "inspect"]},
         "through_stage": {"enum": ["synthesize", "master", "verify_manuscript", "encode_mp3", "inspect"]},
-        "node_ids": {"type": "array", "items": {"type": "string"}}
+        "node_ids": {"type": "array", "items": {"type": "string"}},
+        "keep_going": {"type": "boolean"},
+        "refresh": {"type": "boolean"},
+        "cache_only": {"type": "boolean"},
+        "memory_aware": {"type": "boolean"},
+        "media_jobs": {"type": "integer", "minimum": 1}
       },
       "additionalProperties": false
     },
     "change_summary": {"type": "object"},
-    "preflight": {"type": "object"}
+    "timing_fingerprint": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "preflight": {"type": "object", "properties": {
+      "estimated_temporary_bytes": {"type": "integer", "minimum": 0},
+      "time_estimate": {
+        "type": "object",
+        "required": ["lower_seconds", "upper_seconds", "sample_runs", "missing_stages"],
+        "properties": {
+          "lower_seconds": {"type": ["number", "null"], "minimum": 0},
+          "upper_seconds": {"type": ["number", "null"], "minimum": 0},
+          "sample_runs": {"type": "integer", "minimum": 0},
+          "missing_stages": {"type": "array", "uniqueItems": true, "items": {"type": "string"}}
+        },
+        "additionalProperties": false
+      },
+      "chapter_work": {"type": "array", "items": {"type": "object",
+        "required": ["chapter_id", "pending_stages", "reusable_stages", "chunks_to_generate", "cached_chunks", "approved_repairs"],
+        "properties": {
+          "chapter_id": {"type": "string"},
+          "pending_stages": {"type": "array", "items": {"type": "string"}},
+          "reusable_stages": {"type": "array", "items": {"type": "string"}},
+          "chunks_to_generate": {"type": "integer", "minimum": 0},
+          "cached_chunks": {"type": "integer", "minimum": 0},
+          "approved_repairs": {"type": "integer", "minimum": 0}
+        }
+      }}
+    }}
   },
   "$defs": {
     "sourceLocation": {

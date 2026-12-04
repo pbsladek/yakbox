@@ -9,6 +9,7 @@ from typing import NoReturn, Protocol, cast
 
 import click
 
+from yakbox._files import safe_child
 from yakbox.audiobook import build_audiobook, load_manifest
 from yakbox.audiobook.assembly_manifest import locate_assembly_time
 from yakbox.audiobook.repair import (
@@ -22,6 +23,7 @@ from yakbox.audiobook.repair import (
     stage_repair_batch_entry,
 )
 from yakbox.audiobook.repair_cache import load_cache_events
+from yakbox.cli_options import timestamp_seconds
 from yakbox.errors import YakboxError
 from yakbox.yaml_config import load_yaml
 
@@ -440,29 +442,50 @@ def repair_batch_finalize_command(
 
 @repair_group.command("locate")
 @click.argument("chapter_id")
-@click.argument("at_seconds", type=click.FloatRange(min=0))
+@click.argument("timestamp")
 @click.argument("manifest", type=click.Path(path_type=Path), default="yakbox.toml")
 @click.option("--target", default="default", show_default=True)
+@click.option("--raw", is_flag=True, help="Read timestamps from the raw narration WAV.")
 def repair_locate_command(
     chapter_id: str,
-    at_seconds: float,
+    timestamp: str,
     manifest: Path,
     target: str,
+    raw: bool,
 ) -> None:
-    """Map a heard timestamp to a source location and stable chunk ID."""
+    """Map seconds, MM:SS, or HH:MM:SS to the source and speech chunk."""
+    seconds = timestamp_seconds(timestamp, parameter="TIMESTAMP")
     try:
         loaded = load_manifest(manifest)
+        output = loaded.target(target).output_root
+        master = (
+            None
+            if raw
+            else safe_child(output, output / "mastered" / f"{chapter_id}.wav")
+        )
         location = locate_assembly_time(
             loaded.root,
             target=target,
             chapter_id=chapter_id,
-            at_seconds=at_seconds,
+            at_seconds=seconds,
+            master=master,
         )
     except (YakboxError, OSError, ValueError) as error:
         _fail(error)
-    chunk = location["chunk"]
-    chunk_id = chunk.get("id") if isinstance(chunk, dict) else "unknown"
-    _emit(location, f"{chapter_id} at {at_seconds:g}s -> chunk {chunk_id}")
+    _emit(location, _location_message(location, chapter_id, seconds))
+
+
+def _location_message(
+    location: dict[str, object], chapter_id: str, seconds: float
+) -> str:
+    chunk = cast(dict[str, object], location["chunk"])
+    message = f"{chapter_id} at {seconds:g}s → chunk {chunk['id']}"
+    source = chunk.get("source")
+    if isinstance(source, dict):
+        message += f" · {source['path']}:{source['start_line']}-{source['end_line']}"
+    if speaker := chunk.get("speaker"):
+        message += f" · {speaker}"
+    return message
 
 
 @repair_group.group("cache")

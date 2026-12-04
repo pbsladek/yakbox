@@ -13,6 +13,7 @@
     "wall_seconds": {"type": "number", "minimum": 0},
     "node_seconds": {"type": "object", "additionalProperties": {"type": "number", "minimum": 0}},
     "stage_seconds": {"type": "object", "additionalProperties": {"type": "number", "minimum": 0}},
+    "chapter_seconds": {"type": "object", "additionalProperties": {"type": "number", "minimum": 0}},
     "nodes": {
       "type": "object",
       "required": ["executed", "reused", "failed"],

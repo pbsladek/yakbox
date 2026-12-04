@@ -1,13 +1,12 @@
 from __future__ import annotations
 
-import os
 import shutil
 import subprocess
 import tempfile
 from pathlib import Path
 
-from yakbox._files import commit_temporary_file
-from yakbox.audio.inspect import inspect_audio
+from yakbox._files import atomic_output_path
+from yakbox.audio.inspect import AudioInspection, inspect_audio
 from yakbox.audio.processes import run_command
 from yakbox.errors import ArtifactError, BackendUnavailableError
 
@@ -35,31 +34,26 @@ def assemble_m4b(
     """Assemble ordered chapter audio into an atomic, metadata-rich M4B file."""
     _validate_assembly_inputs(chapters, destination, overwrite=overwrite)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, list_name = tempfile.mkstemp(
-        prefix=".yakbox-concat-", suffix=".txt", dir=destination.parent
-    )
-    list_path = Path(list_name)
-    metadata_path = list_path.with_suffix(".ffmetadata")
-    output_descriptor, output_name = tempfile.mkstemp(
-        prefix=f".{destination.stem}.", suffix=".m4b", dir=destination.parent
-    )
-    os.close(output_descriptor)
-    output = Path(output_name)
-    output.unlink()
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            for chapter in chapters:
-                escaped = str(chapter.resolve()).replace("'", "'\\''")
-                stream.write(f"file '{escaped}'\n")
+    with (
+        tempfile.TemporaryDirectory(
+            prefix=".yakbox-m4b-", dir=destination.parent
+        ) as directory,
+        atomic_output_path(destination, overwrite=overwrite) as output,
+    ):
+        staging = Path(directory)
+        list_path = staging / "chapters.txt"
+        metadata_path = staging / "chapters.ffmetadata"
+        inspections = tuple(inspect_audio(chapter) for chapter in chapters)
         if chapter_titles is not None and len(chapter_titles) != len(chapters):
             raise ArtifactError("M4B chapter_titles must match the chapter count")
         _write_chapter_metadata(
             metadata_path,
-            chapters,
+            inspections,
             title=title,
             author=author,
             chapter_titles=chapter_titles,
         )
+        _write_concat_list(list_path, inspections)
         command = [
             "ffmpeg",
             "-nostdin",
@@ -107,7 +101,7 @@ def assemble_m4b(
             "title": title,
             "artist": author,
             "composer": narrator,
-            "subtitle": subtitle,
+            "description": subtitle,
             "genre": genre,
             "publisher": publisher,
             "copyright": copyright,
@@ -119,18 +113,13 @@ def assemble_m4b(
         for key, value in metadata.items():
             if value:
                 command.extend(["-metadata", f"{key}={value}"])
-        command.append(str(output))
+        command.extend(["-f", "ipod", "-y", str(output)])
         _run_ffmpeg_assembly(command)
         inspection = inspect_audio(output)
         if not inspection.valid:
             raise ArtifactError(
                 "Assembled M4B is invalid: " + "; ".join(inspection.issues)
             )
-        commit_temporary_file(output, destination, overwrite=overwrite)
-    finally:
-        list_path.unlink(missing_ok=True)
-        metadata_path.unlink(missing_ok=True)
-        output.unlink(missing_ok=True)
 
 
 def _validate_assembly_inputs(
@@ -163,9 +152,52 @@ def _run_ffmpeg_assembly(command: list[str]) -> None:
         raise ArtifactError(f"FFmpeg assembly failed: {result.stderr[-2048:]}")
 
 
+def _write_concat_list(
+    destination: Path, chapters: tuple[AudioInspection, ...]
+) -> None:
+    formats = {(item.codec, item.sample_rate, item.channels) for item in chapters}
+    codec, rate, channels = (
+        (
+            "pcm_s24le",
+            max(item.sample_rate for item in chapters),
+            max(item.channels for item in chapters),
+        )
+        if len(formats) > 1
+        else next(iter(formats))
+    )
+    with destination.open("w", encoding="utf-8") as stream:
+        for index, item in enumerate(chapters):
+            if (item.codec, item.sample_rate, item.channels) != (codec, rate, channels):
+                chapter = destination.with_name(f"chapter-{index}.wav")
+                _run_ffmpeg_assembly(
+                    [
+                        "ffmpeg",
+                        "-nostdin",
+                        "-v",
+                        "error",
+                        "-i",
+                        str(item.path),
+                        "-map",
+                        "0:a:0",
+                        "-ar",
+                        str(rate),
+                        "-ac",
+                        str(channels),
+                        "-c:a",
+                        codec,
+                        str(chapter),
+                    ]
+                )
+            else:
+                # FFconcat reads one file per line, so stage inputs under safe names.
+                chapter = destination.with_name(f"chapter-{index}.audio")
+                chapter.symlink_to(item.path)
+            stream.write(f"file '{chapter.name}'\n")
+
+
 def _write_chapter_metadata(
     destination: Path,
-    chapters: tuple[Path, ...],
+    chapters: tuple[AudioInspection, ...],
     *,
     title: str,
     author: str | None,
@@ -175,16 +207,17 @@ def _write_chapter_metadata(
     if author:
         lines.append(f"artist={_escape_metadata(author)}")
     start = 0
-    for index, chapter in enumerate(chapters):
-        inspection = inspect_audio(chapter)
+    for index, inspection in enumerate(chapters):
         if not inspection.valid:
             raise ArtifactError(
-                f"Cannot assemble invalid chapter {chapter}: "
+                f"Cannot assemble invalid chapter {inspection.path}: "
                 + "; ".join(inspection.issues)
             )
         duration = max(1, round(inspection.duration_seconds * 1_000))
         end = start + duration
-        chapter_title = chapter_titles[index] if chapter_titles else chapter.stem
+        chapter_title = (
+            chapter_titles[index] if chapter_titles else inspection.path.stem
+        )
         lines.extend(
             [
                 "[CHAPTER]",
