@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import wave
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -9,11 +10,13 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 from tests.support.alignment import make_whisper_alignment
+from tests.support.short_speech import WindowAligner
 
 import yakbox.local_runtime as runtime
 from yakbox.contracts import schema_uri
 from yakbox.errors import BuildError
 from yakbox.speech.alignment import DecodePassEvidence
+from yakbox.whisper_cache import CachedWhisperAligner
 
 
 def test_alignment_roundtrip_preserves_segments_and_independent_decodes() -> None:
@@ -47,6 +50,10 @@ def test_alignment_roundtrip_preserves_segments_and_independent_decodes() -> Non
         ("decode_passes", [False]),
         ("decode_passes", [{}]),
         ("consensus_score", True),
+        ("issues", "invalid"),
+        ("backend", 2),
+        ("language", []),
+        ("consensus_reason_codes", [False]),
     ],
 )
 def test_persistent_alignment_rejects_malformed_evidence(
@@ -177,3 +184,36 @@ def test_start_lock_pid_probe_distinguishes_exited_and_inaccessible_processes(
     monkeypatch.setattr(runtime.os, "kill", probe)
     assert runtime._stale_start_lock(lock) is stale
     probe.assert_called_once_with(123456, 0)
+
+
+@pytest.mark.asyncio
+async def test_malformed_whisper_cache_is_recomputed_and_legacy_fields_are_optional(
+    tmp_path: Path,
+) -> None:
+    audio = tmp_path / "spoken.wav"
+    with wave.open(str(audio), "wb") as writer:
+        writer.setparams((1, 2, 16000, 0, "NONE", ""))
+        writer.writeframes(bytes(32000))
+    root = tmp_path / "cache"
+    backend = WindowAligner()
+    cache = CachedWhisperAligner(backend, root)
+    original = await cache.align(audio, "hello", language="en")
+    (path,) = root.glob("*/*.json")
+    saved = json.loads(path.read_bytes())
+    saved["alignment"]["issues"] = "invalid"
+    path.write_text(json.dumps(saved))
+    assert await cache.align(audio, "hello", language="en") == original
+    assert backend.calls == 2
+    repaired = json.loads(path.read_bytes())
+    for field in (
+        "segments",
+        "issues",
+        "decode_passes",
+        "prompt_sensitivity",
+        "timing_source",
+        "consensus_reason_codes",
+    ):
+        del repaired["alignment"][field]
+    path.write_text(json.dumps(repaired))
+    assert await cache.align(audio, "hello", language="en") == original
+    assert cache.hits == 1 and backend.calls == 2

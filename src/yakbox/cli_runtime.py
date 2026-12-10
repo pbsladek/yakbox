@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from pathlib import Path
-from typing import NoReturn, Protocol
+from typing import NoReturn
 
 import click
 
 from yakbox.audiobook import load_manifest
+from yakbox.cli_callbacks import CommandCallbacks, Emit, callbacks
+from yakbox.cli_options import manifest_option
 from yakbox.errors import YakboxError
 from yakbox.local_runtime import (
     LocalRuntimeOptions,
@@ -23,53 +25,17 @@ from yakbox.speech.analysis_runtime_install import (
 )
 
 
-class _Emit(Protocol):
-    def __call__(
-        self,
-        value: dict[str, object],
-        message: str,
-        *,
-        status: str = "ok",
-        exit_code: int = 0,
-    ) -> None: ...
-
-
-_emit_callback: _Emit | None = None
-_fail_callback: Callable[[Exception], NoReturn] | None = None
-
-
 def register_runtime_commands(
     main: click.Group,
     *,
-    emit: _Emit,
+    emit: Emit,
     fail: Callable[[Exception], NoReturn],
 ) -> None:
     """Attach persistent-runtime lifecycle commands to the main CLI."""
-    global _emit_callback, _fail_callback  # noqa: PLW0603 - CLI composition root
-    _emit_callback = emit
-    _fail_callback = fail
-    main.add_command(runtimes_group)
+    CommandCallbacks(emit, fail).register(main, runtimes_group)
 
 
-def _emit(
-    value: dict[str, object],
-    message: str,
-    *,
-    status: str = "ok",
-    exit_code: int = 0,
-) -> None:
-    if _emit_callback is None:
-        raise RuntimeError("Runtime CLI commands were not registered")
-    _emit_callback(value, message, status=status, exit_code=exit_code)
-
-
-def _fail(error: Exception) -> NoReturn:
-    if _fail_callback is None:
-        raise RuntimeError("Runtime CLI commands were not registered")
-    _fail_callback(error)
-
-
-@click.group("runtimes")
+@click.group("runtime")
 def runtimes_group() -> None:
     """Install analysis runtimes and manage the local warm process."""
 
@@ -93,8 +59,8 @@ def runtimes_install_command(families: tuple[str, ...], root: Path) -> None:
     try:
         report = AnalysisRuntimeInstaller(root).install(families)
     except (YakboxError, OSError, ValueError) as error:
-        _fail(error)
-    _emit(
+        callbacks().fail(error)
+    callbacks().emit(
         report.to_dict(),
         f"Installed and verified {len(report.runtimes)} analysis runtime(s)",
     )
@@ -119,21 +85,23 @@ def runtimes_verify_command(families: tuple[str, ...], root: Path) -> None:
         requested = families or ("whisper", "parakeet", "qwen")
         report = AnalysisRuntimeInstaller(root).verify(requested)
     except (YakboxError, OSError, ValueError) as error:
-        _fail(error)
-    _emit(
+        callbacks().fail(error)
+    callbacks().emit(
         report.to_dict(),
         (
             "All requested analysis runtimes are verified"
             if report.verified
             else "One or more analysis runtimes require installation"
         ),
-        status="ok" if report.verified else "failed",
+        status="ok" if report.verified else "partial_failure",
         exit_code=0 if report.verified else 1,
     )
+    if not report.verified:
+        raise click.exceptions.Exit(1)
 
 
 @runtimes_group.command("start")
-@click.argument("manifest", type=click.Path(path_type=Path), default="yakbox.toml")
+@manifest_option
 def runtime_start_command(manifest: Path) -> None:
     """Start or inspect the configured workspace runtime."""
     try:
@@ -150,20 +118,22 @@ def runtime_start_command(manifest: Path) -> None:
             )
         )
     except (YakboxError, OSError, ValueError) as error:
-        _fail(error)
-    _emit(status.to_dict(), f"Local runtime is running as process {status.pid}")
+        callbacks().fail(error)
+    callbacks().emit(
+        status.to_dict(), f"Local runtime is running as process {status.pid}"
+    )
 
 
 @runtimes_group.command("status")
-@click.argument("manifest", type=click.Path(path_type=Path), default="yakbox.toml")
+@manifest_option
 def runtime_status_command(manifest: Path) -> None:
     """Report active model and bounded-cache health without starting a process."""
     try:
         loaded = load_manifest(manifest)
         status = asyncio.run(local_runtime_status(loaded.root))
     except (YakboxError, OSError, ValueError) as error:
-        _fail(error)
-    _emit(
+        callbacks().fail(error)
+    callbacks().emit(
         status.to_dict(),
         (
             f"Local runtime is running as process {status.pid}"
@@ -174,15 +144,17 @@ def runtime_status_command(manifest: Path) -> None:
 
 
 @runtimes_group.command("stop")
-@click.argument("manifest", type=click.Path(path_type=Path), default="yakbox.toml")
+@manifest_option
 def runtime_stop_command(manifest: Path) -> None:
     """Gracefully stop the workspace runtime and release resident models."""
     try:
         loaded = load_manifest(manifest)
         stopped = asyncio.run(stop_local_runtime(loaded.root))
     except (YakboxError, OSError, ValueError) as error:
-        _fail(error)
-    _emit({"stopped": stopped}, "Local runtime stopped" if stopped else "No runtime")
+        callbacks().fail(error)
+    callbacks().emit(
+        {"stopped": stopped}, "Local runtime stopped" if stopped else "No runtime"
+    )
 
 
 __all__ = ["register_runtime_commands"]

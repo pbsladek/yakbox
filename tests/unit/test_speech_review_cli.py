@@ -22,7 +22,7 @@ SHA_B = "b" * 64
 SHA_C = "c" * 64
 
 
-def _cli() -> click.Group:
+def _cli(label: str = "") -> click.Group:
     @click.group()
     def root() -> None:
         pass
@@ -34,6 +34,8 @@ def _cli() -> click.Group:
         status: str = "ok",
         exit_code: int = 0,
     ) -> None:
+        if label:
+            click.echo(label)
         del message
         click.echo(json.dumps({"status": status, "data": value}, sort_keys=True))
         if exit_code:
@@ -191,3 +193,15 @@ def test_resolve_rejects_notes_over_byte_limit_before_write(tmp_path: Path) -> N
 
     assert result.exit_code != 0
     assert "4096 UTF-8 bytes" in result.output
+
+
+def test_registering_another_root_preserves_the_first_roots_handlers(
+    tmp_path: Path,
+) -> None:
+    manifest, _ = _workspace(tmp_path)
+    first, second = _cli("first"), _cli("second")
+    arguments = ["speech", "reviews", "list", str(manifest)]
+    for root, label in ((first, "first"), (second, "second")):
+        result = CliRunner().invoke(root, arguments)
+        assert result.exit_code == 0, result.output
+        assert result.stdout.splitlines()[0] == label

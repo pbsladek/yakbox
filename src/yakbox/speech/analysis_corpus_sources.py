@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import cast
 
 from yakbox._files import atomic_write_json, safe_child, sha256_file
-from yakbox.contracts import runtime_metadata
+from yakbox.contracts import is_schema_version, is_timestamp, runtime_metadata
 from yakbox.errors import ValidationError
 from yakbox.speech.analysis_fingerprints import semantic_fingerprint
 from yakbox.speech.analysis_models import AudioSpan
@@ -268,9 +268,9 @@ def load_corpus_source_inventory(
         raise ValidationError("Corpus source inventory fields are invalid")
     if (
         raw.get("$schema") != _INVENTORY_SCHEMA
-        or raw.get("schema_version") != 1
+        or not is_schema_version(raw.get("schema_version"))
         or not isinstance(raw.get("yakbox_version"), str)
-        or not isinstance(raw.get("timestamp"), str)
+        or not is_timestamp(raw.get("timestamp"))
     ):
         raise ValidationError("Corpus source inventory metadata is invalid")
     windows_raw = raw.get("windows")
@@ -390,7 +390,9 @@ def load_licensed_voice_sources(
         "voices",
     }:
         raise ValidationError("Qualification voice registry fields are invalid")
-    if raw.get("schema_version") != 1 or not isinstance(raw.get("rights_policy"), str):
+    if not is_schema_version(raw.get("schema_version")) or not isinstance(
+        raw.get("rights_policy"), str
+    ):
         raise ValidationError("Qualification voice registry metadata is invalid")
     voices = raw.get("voices")
     if not isinstance(voices, dict) or not voices:

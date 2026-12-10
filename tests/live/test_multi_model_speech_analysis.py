@@ -941,7 +941,7 @@ print(json.dumps({
         isinstance(key, str) and isinstance(item, str) for key, item in value.items()
     ):
         raise AssertionError("worker environment package inventory is malformed")
-    return value
+    return {str(key): str(version) for key, version in value.items()}
 
 
 async def _status(worker: IsolatedAnalysisWorker, suffix: str) -> WorkerStatus:

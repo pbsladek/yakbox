@@ -6,13 +6,17 @@ import json
 import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass
-from datetime import datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
 from typing import cast
 
 from yakbox._files import atomic_write_json
-from yakbox.contracts import runtime_metadata, schema_uri
+from yakbox.contracts import (
+    is_schema_version,
+    is_timestamp,
+    runtime_metadata,
+    schema_uri,
+)
 from yakbox.errors import ValidationError
 from yakbox.speech.analysis_corpus_sources import CorpusSourceInventory
 from yakbox.speech.analysis_corpus_truth import ApprovedCorpusTranscripts
@@ -243,9 +247,9 @@ def load_frozen_corpus_partition(
         raise ValidationError("Frozen corpus partition fields are invalid")
     if (
         raw.get("$schema") != schema_uri("speech-corpus-partition")
-        or raw.get("schema_version") != 1
+        or not is_schema_version(raw.get("schema_version"))
         or not isinstance(raw.get("yakbox_version"), str)
-        or not _utc_timestamp(raw.get("timestamp"))
+        or not is_timestamp(raw.get("timestamp"))
         or raw.get("source_inventory_fingerprint") != inventory.fingerprint
         or raw.get("transcript_truth_fingerprint") != transcripts.fingerprint
     ):
@@ -314,16 +318,6 @@ def _integer(raw: dict[str, object], key: str) -> int:
     if not isinstance(value, int) or isinstance(value, bool):
         raise ValidationError(f"Frozen corpus partition {key} must be an integer")
     return value
-
-
-def _utc_timestamp(value: object) -> bool:
-    if not isinstance(value, str):
-        return False
-    try:
-        parsed = datetime.fromisoformat(value)
-    except ValueError:
-        return False
-    return parsed.utcoffset() == timedelta(0)
 
 
 def _require_sha256(value: str, label: str) -> None:

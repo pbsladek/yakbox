@@ -6,17 +6,15 @@ import hashlib
 import json
 from dataclasses import asdict
 from pathlib import Path
-from typing import cast
 
+from yakbox import _json_fields as fields
 from yakbox._files import atomic_write_json, safe_child, sha256_file
-from yakbox.audio.crop import SpeechRegion
+from yakbox.contracts import is_schema_version
 from yakbox.speech.alignment import (
     AlignmentResult,
-    AlignmentSegment,
-    AlignmentToken,
-    DecodePassEvidence,
     WindowSpeechAligner,
 )
+from yakbox.speech.alignment_document import read_alignment
 
 _CACHE_VERSION = 1
 
@@ -162,98 +160,24 @@ def _cache_document(key: str, result: AlignmentResult) -> dict[str, object]:
 
 def _read_cache(path: Path, *, expected_key: str) -> AlignmentResult | None:
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw = fields.mapping(json.loads(path.read_text(encoding="utf-8")))
         if (
-            not isinstance(raw, dict)
-            or raw.get("cache_version") != _CACHE_VERSION
+            not is_schema_version(raw.get("cache_version"), _CACHE_VERSION)
             or raw.get("key") != expected_key
-            or not isinstance(raw.get("alignment"), dict)
         ):
             return None
-        value = cast(dict[str, object], raw["alignment"])
-        return AlignmentResult(
-            tokens=tuple(
-                _alignment_token(cast(dict[str, object], item))
-                for item in cast(list[object], value["tokens"])
-            ),
-            speech_regions=tuple(
-                _speech_region(cast(dict[str, object], item))
-                for item in cast(list[object], value["speech_regions"])
-            ),
-            backend=cast(str, value["backend"]),
-            model=cast(str, value["model"]),
-            fingerprint=cast(str, value["fingerprint"]),
-            segments=tuple(
-                _alignment_segment(cast(dict[str, object], item))
-                for item in cast(list[object], value.get("segments", []))
-            ),
-            issues=tuple(cast(list[str], value.get("issues", []))),
-            language=cast(str | None, value.get("language")),
-            timing_source=cast(str, value.get("timing_source", "unprompted")),
-            transcript=cast(str, value.get("transcript", "")),
-            decode_passes=tuple(
-                DecodePassEvidence(
-                    name=cast(str, item["name"]),
-                    transcript=cast(str, item["transcript"]),
-                    tokens=tuple(cast(list[str], item["tokens"])),
-                    issues=tuple(cast(list[str], item["issues"])),
-                    minimum_confidence=cast(float | None, item["minimum_confidence"]),
-                    matches_expected=cast(bool | None, item["matches_expected"]),
-                )
-                for item in cast(
-                    list[dict[str, object]], value.get("decode_passes", [])
-                )
-            ),
-            consensus_score=cast(float | None, value.get("consensus_score")),
-            maximum_timing_delta_ms=cast(
-                float | None, value.get("maximum_timing_delta_ms")
-            ),
-            consensus_reason_codes=tuple(
-                cast(list[str], value.get("consensus_reason_codes", []))
-            ),
-            prompt_sensitivity=cast(str, value.get("prompt_sensitivity", "not_tested")),
-            clip_start_seconds=cast(float | None, value.get("clip_start_seconds")),
-            clip_end_seconds=cast(float | None, value.get("clip_end_seconds")),
+        saved = fields.mapping(raw["alignment"])
+        # Earlier cache entries predate multi-pass consensus.
+        return read_alignment(
+            {
+                "segments": [],
+                "issues": [],
+                "timing_source": "unprompted",
+                "decode_passes": [],
+                "consensus_reason_codes": [],
+                "prompt_sensitivity": "not_tested",
+                **saved,
+            }
         )
-    except KeyError, OSError, TypeError, ValueError, json.JSONDecodeError:
+    except KeyError, OSError, TypeError, ValueError, OverflowError:
         return None
-
-
-def _alignment_token(value: dict[str, object]) -> AlignmentToken:
-    text = value["text"]
-    if not isinstance(text, str):
-        raise TypeError
-    return AlignmentToken(
-        text=text,
-        start_seconds=_number(value["start_seconds"]),
-        end_seconds=_number(value["end_seconds"]),
-        confidence=_optional_number(value.get("confidence")),
-    )
-
-
-def _speech_region(value: dict[str, object]) -> SpeechRegion:
-    return SpeechRegion(
-        start_seconds=_number(value["start_seconds"]),
-        end_seconds=_number(value["end_seconds"]),
-    )
-
-
-def _alignment_segment(value: dict[str, object]) -> AlignmentSegment:
-    return AlignmentSegment(
-        start_seconds=_number(value["start_seconds"]),
-        end_seconds=_number(value["end_seconds"]),
-        average_log_probability=_optional_number(value.get("average_log_probability")),
-        compression_ratio=_optional_number(value.get("compression_ratio")),
-        no_speech_probability=_optional_number(value.get("no_speech_probability")),
-        temperature=_optional_number(value.get("temperature")),
-    )
-
-
-def _number(value: object) -> float:
-    if not isinstance(value, (int, float)) or isinstance(value, bool):
-        raise TypeError
-    return float(value)
-
-
-def _optional_number(value: object) -> float | None:
-    return None if value is None else _number(value)

@@ -43,7 +43,7 @@ assert "torch" not in attempts and "torch" not in sys.modules
 
 
 def test_whisper_calibration_cli_emits_versioned_metrics() -> None:
-    result = CliRunner().invoke(main, ["--json", "whisper", "calibrate"])
+    result = CliRunner().invoke(main, ["--json", "audio", "analysis", "calibrate"])
 
     assert result.exit_code == 0, result.output
     payload = json.loads(result.output)
@@ -56,16 +56,15 @@ def test_whisper_calibration_cli_emits_versioned_metrics() -> None:
 def test_whisper_and_short_review_commands_are_discoverable() -> None:
     runner = CliRunner()
 
-    whisper = runner.invoke(main, ["whisper", "--help"])
-    review = runner.invoke(main, ["short-review", "--help"])
+    whisper = runner.invoke(main, ["audio", "analysis", "--help"])
+    review = runner.invoke(main, ["audio", "short-review", "--help"])
 
     assert whisper.exit_code == 0
     assert {
-        "inspect",
+        "transcribe",
         "reinspect",
         "verify-manuscript",
         "inspect-joins",
-        "models",
         "calibrate",
     }.issubset(set(whisper.output.split()))
     assert review.exit_code == 0
@@ -81,7 +80,15 @@ def test_manifest_migration_cli_checks_then_writes_explicitly(
 
     checked = runner.invoke(
         main,
-        ["--json", "migrate", "manifest", str(manifest), "--check"],
+        [
+            "--json",
+            "project",
+            "migrate",
+            "manifest",
+            "--manifest",
+            str(manifest),
+            "--check",
+        ],
     )
     assert checked.exit_code == 0, checked.output
     report = json.loads(checked.output)
@@ -96,11 +103,13 @@ def test_manifest_migration_cli_checks_then_writes_explicitly(
     destination = book_workspace / "migrated" / "yakbox.toml"
     arguments = [
         "--json",
+        "project",
         "migrate",
         "manifest",
+        "--manifest",
         str(manifest),
         "--write",
-        "--destination",
+        "--out",
         str(destination),
     ]
     for finding in preview.findings:
@@ -121,7 +130,14 @@ def test_manifest_migration_cli_requires_one_explicit_mode(
 ) -> None:
     result = CliRunner().invoke(
         main,
-        ["--json", "migrate", "manifest", str(book_workspace / "yakbox.toml")],
+        [
+            "--json",
+            "project",
+            "migrate",
+            "manifest",
+            "--manifest",
+            str(book_workspace / "yakbox.toml"),
+        ],
     )
 
     assert result.exit_code == 2
@@ -172,7 +188,8 @@ def test_analysis_runtime_cli_installs_explicitly_and_verifies_without_installin
         main,
         [
             "--json",
-            "runtimes",
+            "setup",
+            "runtime",
             "install",
             "whisper",
             "parakeet",
@@ -183,7 +200,7 @@ def test_analysis_runtime_cli_installs_explicitly_and_verifies_without_installin
     )
     verified = runner.invoke(
         main,
-        ["--json", "runtimes", "verify", "--root", str(root)],
+        ["--json", "setup", "runtime", "verify", "--root", str(root)],
     )
 
     assert installed.exit_code == 0, installed.output
@@ -217,7 +234,9 @@ def test_analysis_runtime_cli_reports_the_supported_uv_minimum(
         "yakbox.cli_runtime.AnalysisRuntimeInstaller", lambda _root: installer
     )
 
-    result = CliRunner().invoke(main, ["--json", "runtimes", "install", "parakeet"])
+    result = CliRunner().invoke(
+        main, ["--json", "setup", "runtime", "install", "parakeet"]
+    )
 
     assert result.exit_code == 1, result.output
     payload = json.loads(result.output)
@@ -244,6 +263,7 @@ def test_cache_cleanup_cli_rejects_an_external_root_without_deleting_files(
             "artifacts",
             "cache",
             "clean",
+            "--manifest",
             str(book_workspace / "yakbox.toml"),
             "--max-bytes",
             "0",
@@ -265,10 +285,10 @@ def test_localized_repair_cli_generates_approves_and_explains(
     manifest = book_workspace / "yakbox.toml"
     built = runner.invoke(
         main,
-        ["--json", "build", str(manifest), "--through", "synthesize"],
+        ["--json", "build", "--manifest", str(manifest), "--through", "synthesize"],
     )
     assert built.exit_code == 0, built.output
-    planned = runner.invoke(main, ["--json", "plan", str(manifest)])
+    planned = runner.invoke(main, ["--json", "plan", "--manifest", str(manifest)])
     plan_data = json.loads(planned.output)["data"]
     synthesis = next(
         node for node in plan_data["nodes"] if node["stage"] == "synthesize"
@@ -281,6 +301,7 @@ def test_localized_repair_cli_generates_approves_and_explains(
             "--json",
             "repair",
             "generate",
+            "--manifest",
             str(manifest),
             "--chunk-id",
             chunk_id,
@@ -303,6 +324,7 @@ def test_localized_repair_cli_generates_approves_and_explains(
             "repair",
             "approve",
             session["repair_id"],
+            "--manifest",
             str(manifest),
             "--take",
             "1",
@@ -318,6 +340,7 @@ def test_localized_repair_cli_generates_approves_and_explains(
             "cache",
             "why-miss",
             chunk_id,
+            "--manifest",
             str(manifest),
         ],
     )
@@ -332,6 +355,7 @@ def test_localized_repair_cli_generates_approves_and_explains(
             "locate",
             synthesis["chapter_id"],
             "0",
+            "--manifest",
             str(manifest),
         ],
     )
@@ -344,7 +368,7 @@ def test_repair_batch_cli_stages_and_finalizes_without_rebuilding(
 ) -> None:
     runner = CliRunner()
     manifest = book_workspace / "yakbox.toml"
-    planned = runner.invoke(main, ["--json", "plan", str(manifest)])
+    planned = runner.invoke(main, ["--json", "plan", "--manifest", str(manifest)])
     synthesis = next(
         node
         for node in json.loads(planned.output)["data"]["nodes"]
@@ -356,6 +380,7 @@ def test_repair_batch_cli_stages_and_finalizes_without_rebuilding(
             "--json",
             "repair",
             "generate",
+            "--manifest",
             str(manifest),
             "--chunk-id",
             synthesis["chunks"][0]["id"],
@@ -370,7 +395,7 @@ def test_repair_batch_cli_stages_and_finalizes_without_rebuilding(
     repair_id = json.loads(generated.output)["data"]["repair_id"]
     begun = runner.invoke(
         main,
-        ["--json", "repair", "batch", "begin", str(manifest)],
+        ["--json", "repair", "batch", "begin", "--manifest", str(manifest)],
     )
     assert begun.exit_code == 0, begun.output
     batch = json.loads(begun.output)["data"]
@@ -385,6 +410,7 @@ def test_repair_batch_cli_stages_and_finalizes_without_rebuilding(
             "approve",
             batch["batch_id"],
             repair_id,
+            "--manifest",
             str(manifest),
             "--take",
             "1",
@@ -400,6 +426,7 @@ def test_repair_batch_cli_stages_and_finalizes_without_rebuilding(
             "batch",
             "finalize",
             batch["batch_id"],
+            "--manifest",
             str(manifest),
             "--no-rebuild",
         ],
@@ -457,7 +484,8 @@ def test_new_whisper_qa_commands_emit_observable_json_contracts(
         main,
         [
             "--json",
-            "whisper",
+            "audio",
+            "analysis",
             "reinspect",
             str(audio),
             "--expected",
@@ -472,7 +500,8 @@ def test_new_whisper_qa_commands_emit_observable_json_contracts(
         main,
         [
             "--json",
-            "whisper",
+            "audio",
+            "analysis",
             "verify-manuscript",
             str(audio),
             str(manuscript),
@@ -482,7 +511,8 @@ def test_new_whisper_qa_commands_emit_observable_json_contracts(
         main,
         [
             "--json",
-            "whisper",
+            "audio",
+            "analysis",
             "inspect-joins",
             str(audio),
             "--spec",
@@ -511,7 +541,8 @@ def test_whisper_join_spec_rejects_json_configuration(tmp_path: Path) -> None:
         main,
         [
             "--json",
-            "whisper",
+            "audio",
+            "analysis",
             "inspect-joins",
             str(audio),
             "--spec",
@@ -541,13 +572,17 @@ def test_json_usage_errors_use_stable_envelope_and_exit_two() -> None:
 def test_init_validate_plan_and_doctor_json(tmp_path: Path) -> None:
     runner = CliRunner()
     workspace = tmp_path / "book"
-    initialized = runner.invoke(main, ["init", str(workspace)])
+    initialized = runner.invoke(main, ["init", "--demo", str(workspace)])
     assert initialized.exit_code == 0, initialized.output
 
-    validated = runner.invoke(main, ["validate", str(workspace / "yakbox.toml")])
+    validated = runner.invoke(
+        main, ["check", "--manifest", str(workspace / "yakbox.toml")]
+    )
     assert validated.exit_code == 0, validated.output
 
-    planned = runner.invoke(main, ["--json", "plan", str(workspace / "yakbox.toml")])
+    planned = runner.invoke(
+        main, ["--json", "plan", "--manifest", str(workspace / "yakbox.toml")]
+    )
     assert planned.exit_code == 0, planned.output
     payload = json.loads(planned.output)
     assert payload["schema_version"] == 1
@@ -555,7 +590,9 @@ def test_init_validate_plan_and_doctor_json(tmp_path: Path) -> None:
     validate_contract("cli-output", payload)
     validate_contract("audiobook-plan", payload["data"])
 
-    doctor = runner.invoke(main, ["--json", "doctor", str(workspace / "yakbox.toml")])
+    doctor = runner.invoke(
+        main, ["--json", "doctor", "--manifest", str(workspace / "yakbox.toml")]
+    )
     assert doctor.exit_code == 0, doctor.output
     report = json.loads(doctor.output)
     assert report["data"]["healthy"] is True
@@ -590,13 +627,13 @@ def test_validate_and_plan_report_character_routes_and_attribution(
     )
     runner = CliRunner()
 
-    validated = runner.invoke(main, ["--json", "validate", str(manifest)])
+    validated = runner.invoke(main, ["--json", "check", "--manifest", str(manifest)])
     assert validated.exit_code == 0, validated.output
     validate_data = json.loads(validated.output)["data"]
     assert validate_data["attribution_finding_count"] == 1
     assert validate_data["attribution_findings"][0]["code"] == "unrouted-dialogue"
 
-    planned = runner.invoke(main, ["--json", "plan", str(manifest)])
+    planned = runner.invoke(main, ["--json", "plan", "--manifest", str(manifest)])
     assert planned.exit_code == 0, planned.output
     plan_data = json.loads(planned.output)["data"]
     chunks = plan_data["nodes"][0]["chunks"]
@@ -633,7 +670,7 @@ def test_plan_strips_middle_attribution_tag_when_configured(tmp_path: Path) -> N
         encoding="utf-8",
     )
 
-    planned = CliRunner().invoke(main, ["--json", "plan", str(manifest)])
+    planned = CliRunner().invoke(main, ["--json", "plan", "--manifest", str(manifest)])
 
     assert planned.exit_code == 0, planned.output
     chunks = json.loads(planned.output)["data"]["nodes"][0]["chunks"]
@@ -670,7 +707,15 @@ def test_dialogue_route_suggestions_require_review_before_use(tmp_path: Path) ->
 
     suggested = runner.invoke(
         main,
-        ["--json", "dialogue", "routes", "suggest", str(manifest)],
+        [
+            "--json",
+            "project",
+            "dialogue",
+            "routes",
+            "suggest",
+            "--manifest",
+            str(manifest),
+        ],
     )
 
     assert suggested.exit_code == 0, suggested.output
@@ -691,7 +736,15 @@ def test_dialogue_route_suggestions_require_review_before_use(tmp_path: Path) ->
     )
     pending = runner.invoke(
         main,
-        ["--json", "dialogue", "routes", "check", str(manifest)],
+        [
+            "--json",
+            "project",
+            "dialogue",
+            "routes",
+            "check",
+            "--manifest",
+            str(manifest),
+        ],
     )
     assert pending.exit_code == 1
     assert "require review" in json.loads(pending.output)["error"]["message"]
@@ -705,14 +758,22 @@ def test_dialogue_route_suggestions_require_review_before_use(tmp_path: Path) ->
     )
     checked = runner.invoke(
         main,
-        ["--json", "dialogue", "routes", "check", str(manifest)],
+        [
+            "--json",
+            "project",
+            "dialogue",
+            "routes",
+            "check",
+            "--manifest",
+            str(manifest),
+        ],
     )
     assert checked.exit_code == 0, checked.output
     assert json.loads(checked.output)["data"]["ready"] is True
 
     previewed = runner.invoke(
         main,
-        ["--json", "dialogue", "preview", str(manifest)],
+        ["--json", "project", "dialogue", "preview", "--manifest", str(manifest)],
     )
     assert previewed.exit_code == 0, previewed.output
     preview = json.loads((tmp_path / "dialogue-preview.json").read_text())
@@ -728,37 +789,45 @@ def test_dialogue_route_suggestions_require_review_before_use(tmp_path: Path) ->
     ]
     refused = runner.invoke(
         main,
-        ["--json", "dialogue", "preview", str(manifest)],
+        ["--json", "project", "dialogue", "preview", "--manifest", str(manifest)],
     )
     assert refused.exit_code == 1
     forced = runner.invoke(
         main,
-        ["--json", "dialogue", "preview", str(manifest), "--force"],
+        [
+            "--json",
+            "project",
+            "dialogue",
+            "preview",
+            "--manifest",
+            str(manifest),
+            "--force",
+        ],
     )
     assert forced.exit_code == 0, forced.output
 
 
-def test_build_dry_run_and_preview_are_audiobook_first(tmp_path: Path) -> None:
+def test_plan_and_preview_are_audiobook_first(tmp_path: Path) -> None:
     runner = CliRunner()
     workspace = tmp_path / "book"
-    assert runner.invoke(main, ["init", str(workspace)]).exit_code == 0
+    assert runner.invoke(main, ["init", "--demo", str(workspace)]).exit_code == 0
     manifest = workspace / "yakbox.toml"
 
     planned = runner.invoke(
         main,
-        ["--json", "build", str(manifest), "--dry-run"],
+        ["--json", "plan", "--manifest", str(manifest)],
     )
     assert planned.exit_code == 0, planned.output
     build_payload = json.loads(planned.output)
     assert build_payload["exit_code"] == 0
-    assert build_payload["data"]["status"] == "planned"
+    assert build_payload["command"] == "plan"
     assert build_payload["data"]["preflight"]["pending_nodes"] == 4
     assert not (workspace / ".yakbox").exists()
     validate_contract("cli-output", build_payload)
 
     draft = runner.invoke(
         main,
-        ["--json", "build", str(manifest), "--mode", "draft", "--dry-run"],
+        ["--json", "plan", "--manifest", str(manifest), "--target", "draft"],
     )
     assert draft.exit_code == 0, draft.output
     draft_payload = json.loads(draft.output)
@@ -767,7 +836,7 @@ def test_build_dry_run_and_preview_are_audiobook_first(tmp_path: Path) -> None:
 
     preview = runner.invoke(
         main,
-        ["--json", "preview", str(manifest), "--text", "A tiny preview."],
+        ["--json", "preview", "--manifest", str(manifest), "--text", "A tiny preview."],
     )
     assert preview.exit_code == 0, preview.output
     preview_payload = json.loads(preview.output)
@@ -784,7 +853,7 @@ def test_local_batch_rejects_hosted_backends_before_execution(tmp_path: Path) ->
 
     result = CliRunner().invoke(
         main,
-        ["--json", "batch", str(script), "--backend", "cloud"],
+        ["--json", "audio", "batch", str(script), "--backend", "cloud"],
     )
 
     assert result.exit_code == 2
@@ -793,12 +862,15 @@ def test_local_batch_rejects_hosted_backends_before_execution(tmp_path: Path) ->
     assert "local-only" in payload["error"]["message"]
 
 
-def test_conflicting_output_modes_and_empty_verify_are_usage_errors() -> None:
-    modes = CliRunner().invoke(main, ["--json", "--quiet", "--verbose", "models"])
-    verify = CliRunner().invoke(main, ["--json", "verify"])
+def test_retired_verbose_and_empty_verify_are_usage_errors() -> None:
+    modes = CliRunner().invoke(
+        main,
+        ["--json", "--quiet", "--verbose", "setup", "models", "chatterbox", "status"],
+    )
+    verify = CliRunner().invoke(main, ["--json", "audio", "verify"])
 
     assert modes.exit_code == 2
-    assert json.loads(modes.output)["error"]["code"] == "usage_error"
+    assert json.loads(modes.output)["error"]["code"] == "unknown_option"
     assert verify.exit_code == 2
     assert json.loads(verify.output)["error"]["code"] == "missing_parameter"
 
@@ -841,7 +913,15 @@ def test_inspect_uses_the_selected_target(monkeypatch: pytest.MonkeyPatch) -> No
 
     result = CliRunner().invoke(
         main,
-        ["--json", "inspect", "book.toml", "--target", "release"],
+        [
+            "--json",
+            "artifacts",
+            "inspect",
+            "--manifest",
+            "book.toml",
+            "--target",
+            "release",
+        ],
     )
 
     assert result.exit_code == 0, result.output
@@ -855,7 +935,9 @@ def test_unexpected_json_failures_do_not_expose_exception_details(
         raise RuntimeError("sensitive implementation detail")
 
     monkeypatch.setattr("yakbox.cli.importlib.util.find_spec", fail)
-    result = CliRunner().invoke(main, ["--json", "models"])
+    result = CliRunner().invoke(
+        main, ["--json", "setup", "models", "chatterbox", "status"]
+    )
 
     assert result.exit_code == 1
     payload = json.loads(result.output)
@@ -911,7 +993,7 @@ def test_report_failures_publish_the_effective_exit_code(
     )
     pronunciations = CliRunner().invoke(
         main,
-        ["--json", "pronunciations", "audit", "--fail-unused"],
+        ["--json", "project", "pronunciations", "audit", "--fail-unused"],
     )
 
     record = SimpleNamespace(path=tmp_path / "artifact.wav")
@@ -941,7 +1023,7 @@ def test_bounded_plan_shares_build_fingerprint_and_prepares_once(
     monkeypatch.setattr(build_module, "normalize_manifest", normalize)
     monkeypatch.setattr(build_module, "plan_audiobook", plan)
     runner = CliRunner()
-    planned = runner.invoke(main, ["--json", "plan", str(path)])
+    planned = runner.invoke(main, ["--json", "plan", "--manifest", str(path)])
     assert planned.exit_code == 0, planned.output
     graph = json.loads(planned.output)["data"]
     normalize.assert_called_once()
@@ -949,15 +1031,13 @@ def test_bounded_plan_shares_build_fingerprint_and_prepares_once(
     validate_contract("audiobook-plan", graph)
     assert graph["execution"]["node_ids"] == ["0001-chapter-one:synthesize"]
     assert graph["full_plan_fingerprint"] != graph["fingerprint"]
-    for options in ([], ["--missing"]):
+    for options in ([], ["--select", "missing"]):
         normalize.reset_mock()
         plan.reset_mock()
         built = runner.invoke(
-            main, ["--json", "build", str(path), "--dry-run", *options]
+            main, ["--json", "plan", "--manifest", str(path), *options]
         )
         assert built.exit_code == 0, built.output
-        assert (
-            json.loads(built.output)["data"]["plan_fingerprint"] == graph["fingerprint"]
-        )
+        assert json.loads(built.output)["data"]["fingerprint"] == graph["fingerprint"]
         normalize.assert_called_once()
         plan.assert_called_once()

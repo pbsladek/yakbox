@@ -651,3 +651,187 @@ def test_versioned_corpus_loader_verifies_rights_audio_and_redacts_text() -> Non
     assert case.gender == "female"
     assert case.boundary_review_required is True
     assert "expected_text" not in {item.name for item in fields(case)}
+
+
+@pytest.mark.parametrize(
+    "field,value,message",
+    [
+        ("voice", "", "identity"),
+        ("risk_class", "bad risk!", "risk class"),
+        ("expected_token_count", 0, "lexical"),
+        ("expected_tokens", ("WREN", "asked"), "identity"),
+        ("expected_tokens_hash", SHA_C, "identity"),
+        ("sample_rate", 0, "audio shape"),
+        ("gender", "invalid", "gender"),
+        ("relative_audio_path", "../audio.wav", "relative"),
+        ("audio_digest", "not-a-digest", "SHA-256"),
+    ],
+)
+def test_corpus_case_rejects_inconsistent_identity(
+    field: str, value: object, message: str
+) -> None:
+    record = _evaluation_inputs()[0].cases[0]
+    with pytest.raises(ValidationError, match=message):
+        replace(record, **{field: value})
+
+
+@pytest.mark.parametrize(
+    "field,value,message",
+    [
+        ("batch_size", 0, "measurements"),
+        ("deletion_count", -1, "measurements"),
+        ("proposed_boundary_errors_ms", (float("nan"),), "Boundary"),
+        ("warm_runtime_seconds", -1.0, "runtime"),
+        ("peak_memory_bytes", -1, "memory"),
+    ],
+)
+def test_observation_rejects_impossible_measurements(
+    field: str, value: object, message: str
+) -> None:
+    record = _evaluation_inputs()[1][0]
+    with pytest.raises(ValidationError, match=message):
+        replace(record, **{field: value})
+
+
+@pytest.mark.parametrize(
+    "field,value,message",
+    [
+        ("confidence_level", 1.0, "confidence"),
+        ("maximum_false_accept_cluster_rate", 1.1, "margin"),
+        ("maximum_clipped_word_increase", -1, "margins"),
+        ("minimum_defect_clusters_by_risk", (("lexical", 0),), "sample"),
+        ("minimum_defect_clusters_by_risk", (("bad key!", 1),), "name"),
+        ("mandatory_rejection_risks", ("absent",), "registered"),
+        ("maximum_false_accept_cluster_rate", 0.001, "cannot prove"),
+    ],
+)
+def test_qualification_protocol_rejects_unprovable_thresholds(
+    field: str, value: object, message: str
+) -> None:
+    record = _evaluation_inputs()[2]
+    with pytest.raises(ValidationError, match=message):
+        replace(record, **{field: value})
+
+
+def test_evaluation_rejects_duplicate_cases_and_unpaired_observations() -> None:
+    corpus, observations, protocol = _evaluation_inputs()
+    with pytest.raises(ValidationError, match="unique"):
+        replace(corpus, cases=(*corpus.cases, corpus.cases[0]))
+    with pytest.raises(ValidationError, match="versioned"):
+        replace(corpus, language="fr")
+    with pytest.raises(ValidationError, match="partition"):
+        evaluate_shadow_corpus(corpus, observations[:-1], protocol=protocol)
+    changed = replace(
+        observations[0],
+        consensus=replace(observations[0].consensus, policy_fingerprint=SHA_B),
+    )
+    with pytest.raises(ValidationError, match="policies"):
+        evaluate_shadow_corpus(corpus, (changed, *observations[1:]), protocol=protocol)
+
+
+@pytest.mark.parametrize(
+    "old,new",
+    [
+        ("version = 1", "version = true"),
+        ('partition = "held_out"', 'partition = "unknown"'),
+        ('partition = "held_out"', "partition = false"),
+        ("confidence_level = 0.95", 'confidence_level = "high"'),
+        (
+            "require_forced_boundary_improvement = true",
+            "require_forced_boundary_improvement = 1",
+        ),
+        (
+            'name_number_risks = ["number_code", "proper_name"]',
+            "name_number_risks = [3]",
+        ),
+        ("carrier = 52", "carrier = false"),
+        ("[minimum_defect_clusters_by_risk]", "[unexpected]"),
+    ],
+)
+def test_evaluation_protocol_requires_typed_registered_values(
+    tmp_path: Path, old: str, new: str
+) -> None:
+    original = (ROOT / "src/yakbox/data/speech-evaluation-protocol-v1.toml").read_text()
+    assert old in original
+    path = tmp_path / "protocol.toml"
+    path.write_text(original.replace(old, new))
+    with pytest.raises(ValidationError):
+        load_evaluation_protocol(path)
+
+
+@pytest.mark.parametrize(
+    "old,new",
+    [
+        ("version = 1", "version = true"),
+        ('language = "en"', "language = false"),
+        ('truth = "clean"', 'truth = "incorrect"'),
+        ("boundary_review_required = true", "boundary_review_required = 0"),
+        ("examples/local-chatterbox/voices/karen-savage.wav", "../outside.wav"),
+        ("examples/local-chatterbox/voices/karen-savage.wav", "missing.wav"),
+        ("53a28e3a51b02caced838587de154209ac19904f53ccd351da1eeceb7eea0c30", "a" * 64),
+    ],
+)
+def test_corpus_loader_binds_truth_to_real_audio(
+    tmp_path: Path, old: str, new: str
+) -> None:
+    original = (ROOT / "tests/fixtures/speech-analysis-corpus-v1.toml").read_text()
+    assert old in original
+    path = tmp_path / "corpus.toml"
+    path.write_text(original.replace(old, new))
+    with pytest.raises(ValidationError):
+        load_evaluation_corpus(path, repository_root=ROOT)
+
+
+@pytest.mark.parametrize(
+    ("original", "replacement", "message"),
+    [
+        ('status = "pending"', 'status = "unregistered"', "status is invalid"),
+        ('status = "pending"', 'status = "approved"', "incomplete"),
+        ("schema_version = 1", "schema_version = true", "integer"),
+        ("schema_version = 1", "schema_version = 2", "versioned"),
+        (
+            'timestamp = "2026-08-14T00:00:00+00:00"',
+            'timestamp = "yesterday"',
+            "timestamp",
+        ),
+        ('case_id = "', 'case_id = "other-', "required cases"),
+        ('kind = "', 'kind = "unregistered-', "kind is invalid"),
+        ("pass_index = 1", "pass_index = 0", "entry identity"),
+        ('decision = "pending"', 'decision = "unknown"', "decision is invalid"),
+        ('decision = "pending"', 'decision = "approved"', "completed together"),
+        ('reviewer_fingerprint = ""', "reviewer_fingerprint = 15", "text"),
+        ('order_seed_fingerprint = "', 'order_seed_fingerprint = "bad', "SHA-256"),
+        ('"$schema" = "', '"$schema" = "other', "schema URI"),
+        ("schema_version = 1", "new_field = 1", "fields are invalid"),
+    ],
+)
+def test_qualification_review_rejects_invalid_or_unbound_human_edits(
+    tmp_path: Path, original: str, replacement: str, message: str
+) -> None:
+    corpus, observations, protocol = _evaluation_inputs()
+    evaluation = evaluate_shadow_corpus(corpus, observations, protocol=protocol)
+    template = qualification_review_template(
+        evaluation, randomization_seed="seed", timestamp="2026-08-14T00:00:00+00:00"
+    )
+    path = tmp_path / "review.toml"
+    assert original in template
+    path.write_text(template.replace(original, replacement, 1))
+    with pytest.raises(ValidationError, match=message):
+        load_qualification_review(path, evaluation=evaluation)
+
+
+def test_qualification_review_requires_evidence_seed_and_identifiable_reviewer(
+    tmp_path: Path,
+) -> None:
+    corpus, observations, protocol = _evaluation_inputs()
+    evaluation = evaluate_shadow_corpus(corpus, observations, protocol=protocol)
+    with pytest.raises(ValidationError, match="seed"):
+        qualification_review_template(evaluation, randomization_seed="  ")
+    with pytest.raises(ValidationError, match="Reviewer"):
+        reviewer_fingerprint(" ")
+    with pytest.raises(ValidationError, match="Cannot read"):
+        load_qualification_review(tmp_path / "absent.toml", evaluation=evaluation)
+    with pytest.raises(ValidationError, match="required qualification reviews"):
+        qualification_review_template(
+            replace(evaluation, cases=()), randomization_seed="seed"
+        )

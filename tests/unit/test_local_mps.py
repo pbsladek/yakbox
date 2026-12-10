@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import os
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import Mock
 
 import pytest
 
-from yakbox import local_mps
+from yakbox import local_mps, local_mps_cache
 from yakbox._process_memory import process_memory_bytes
 from yakbox.local_mps import prepare_turbo_reference
 
@@ -67,3 +68,54 @@ def test_turbo_preserves_normalized_audio_and_restores_encoder(fail: bool) -> No
     samples.astype.assert_called_once_with("float32", copy=False)
     assert received == [samples.astype.return_value]
     assert "norm_loudness" not in vars(encoder)
+
+
+class _CacheTensor:
+    def __init__(self, values: memoryview) -> None:
+        self.values = values
+        self.shape = (1, len(values), 1)
+
+    def new_empty(self, shape: tuple[int, ...]) -> _CacheTensor:
+        return _CacheTensor(memoryview(bytearray(shape[-2])))
+
+    def narrow(self, dim: int, start: int, length: int) -> _CacheTensor:
+        assert dim == -2
+        return _CacheTensor(self.values[start : start + length])
+
+    def copy_(self, source: _CacheTensor) -> _CacheTensor:
+        self.values[:] = source.values
+        return self
+
+
+def test_decoder_cache_preserves_prefix_across_block_growth_and_isolates_layers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class Layer:
+        keys: _CacheTensor | None = None
+
+        def get_seq_length(self) -> int:
+            return 0 if self.keys is None else self.keys.shape[-2]
+
+    cache_utils = SimpleNamespace(DynamicLayer=Layer, Cache=SimpleNamespace)
+    monkeypatch.setattr(
+        local_mps_cache,
+        "importlib",
+        SimpleNamespace(import_module=lambda _: cache_utils),
+    )
+    create = local_mps_cache.decoder_cache_factory()
+    cache = cast(SimpleNamespace, create(2))
+    layer, other = cache.layers
+
+    def tensor(values: bytes) -> _CacheTensor:
+        return _CacheTensor(memoryview(values))
+
+    keys, values = layer.update(tensor(b"a" * 63), tensor(b"x" * 63))
+    initial = keys.values.obj
+    keys, values = layer.update(tensor(b"b"), tensor(b"y"))
+    assert keys.values.obj is initial
+    keys, values = layer.update(tensor(b"cc"), tensor(b"zz"))
+    assert keys.values.obj is not initial
+    assert bytes(keys.values) == b"a" * 63 + b"bcc"
+    assert bytes(values.values) == b"x" * 63 + b"yzz"
+    assert other.get_seq_length() == 0
+    assert cast(SimpleNamespace, create(1)).layers[0].get_seq_length() == 0

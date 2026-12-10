@@ -2,16 +2,21 @@ from __future__ import annotations
 
 import hashlib
 import json
+import wave
 from pathlib import Path
 
 import httpx
 import pytest
 from jsonschema import Draft202012Validator
 from tests.support.corpus import write_voice, write_voice_registry
+from tests.support.documents import change_json_field
 
 from yakbox.errors import ValidationError
 from yakbox.schemas import load_schema
+from yakbox.speech import analysis_corpus_passages as passages
 from yakbox.speech.analysis_corpus_archives import (
+    CorpusSourceArchive,
+    CorpusSourceArchiveInventory,
     download_corpus_source_archives,
     load_corpus_source_archive_inventory,
     write_corpus_source_archive_inventory,
@@ -21,6 +26,7 @@ from yakbox.speech.analysis_corpus_passages import (
 )
 from yakbox.speech.analysis_corpus_sources import (
     load_corpus_source_inventory,
+    load_licensed_voice_sources,
     prepare_corpus_source_inventory,
     write_corpus_source_inventory,
 )
@@ -302,3 +308,174 @@ def test_expanded_passages_are_independent_quiet_bounded_clusters(
     }
     assert all(item.frame_count >= 5 * 16_000 for item in inventory.windows)
     assert load_corpus_source_inventory(report, audio_root=output) == inventory
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("schema_version", False),
+        ("windows", {}),
+        ("windows", []),
+        ("windows.0", {}),
+        ("windows.0.relative_audio_path", "../voice.wav"),
+        ("windows.0.relative_audio_path", "missing.wav"),
+        ("windows.0.audio_digest", "bad"),
+        ("windows.0.voice", False),
+        ("windows.0.frame_count", True),
+        ("windows.0.rights_id", "unknown"),
+        (
+            "windows.0.fingerprint",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ),
+        ("source_cluster_count", 0),
+        (
+            "fingerprint",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        ),
+    ],
+)
+def test_source_inventory_rejects_corrupt_window_metadata(
+    tmp_path: Path, field: str, value: object
+) -> None:
+    audio = tmp_path / "voice.wav"
+    registry = tmp_path / "voices.toml"
+    write_voice(audio)
+    write_voice_registry(registry, audio)
+    root = tmp_path / "corpus"
+    inventory = prepare_corpus_source_inventory(
+        registry, repository_root=tmp_path, output_root=root
+    )
+    path = tmp_path / "inventory.json"
+    write_corpus_source_inventory(path, inventory)
+    change_json_field(path, field, value)
+    with pytest.raises(ValidationError):
+        load_corpus_source_inventory(path, audio_root=root)
+
+
+@pytest.mark.parametrize(
+    "old,new",
+    [
+        ("schema_version = 1", "schema_version = true"),
+        ("rights_policy", "alien"),
+        ("reader-one", "Invalid Name"),
+        ('file = "voice.wav"', "file = false"),
+        ('file = "voice.wav"', 'file = "../voice.wav"'),
+        ('file = "voice.wav"', 'file = "gone.wav"'),
+        (
+            'license_id = "LicenseRef-LibriVox-Public-Domain-US"',
+            'license_id = "unknown"',
+        ),
+        ("source_start_seconds = 0", "source_start_seconds = -1"),
+        ("duration_seconds = 20", "duration_seconds = true"),
+        ("https://example.invalid/source.wav", "http://example.invalid/source.wav"),
+        ("pcm_bits = 16", "other_key = 16"),
+    ],
+)
+def test_voice_source_registry_rejects_unusable_or_unlicensed_sources(
+    tmp_path: Path, old: str, new: str
+) -> None:
+    audio = tmp_path / "voice.wav"
+    registry = tmp_path / "voices.toml"
+    write_voice(audio)
+    write_voice_registry(registry, audio)
+    original = registry.read_text()
+    assert old in original
+    registry.write_text(original.replace(old, new))
+    with pytest.raises(ValidationError):
+        load_licensed_voice_sources(registry, repository_root=tmp_path)
+
+
+@pytest.fixture
+def registered_archive(tmp_path: Path) -> tuple[Path, Path, Path]:
+    prompt = tmp_path / "voice.wav"
+    write_voice(prompt)
+    registry = tmp_path / "voices.toml"
+    root = tmp_path / "archives"
+    root.mkdir()
+    archive = root / "source.wav"
+    with wave.open(str(archive), "wb") as writer:
+        writer.setparams((1, 2, 1000, 0, "NONE", ""))
+        for second in range(391):
+            writer.writeframesraw(second.to_bytes(2, "little") * 1000)
+    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    url = "https://example.invalid/source.wav"
+    write_voice_registry(registry, prompt, source_url=url, source_digest=digest)
+    source = CorpusSourceArchive(
+        "reader-one",
+        "Reader One",
+        archive.name,
+        url,
+        digest,
+        archive.stat().st_size,
+        "LicenseRef-LibriVox-Public-Domain-US",
+        "https://librivox.org/pages/public-domain/",
+    )
+    inventory = CorpusSourceArchiveInventory(
+        hashlib.sha256(registry.read_bytes()).hexdigest(), (source,)
+    )
+    path = root / "inventory.json"
+    write_corpus_source_archive_inventory(path, inventory)
+    return registry, root, path
+
+
+def test_passage_cli_publishes_reproducible_verified_windows(
+    registered_archive: tuple[Path, Path, Path],
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    registry, archive_root, path = registered_archive
+    output = tmp_path / "passages"
+    report = output / "inventory.json"
+    args = [
+        "--voice-registry",
+        str(registry),
+        "--repository-root",
+        str(tmp_path),
+        "--archive-root",
+        str(archive_root),
+        "--archive-inventory",
+        str(path),
+        "--output-root",
+        str(output),
+        "--report-output",
+        str(report),
+    ]
+    assert passages.main(args) == 0
+    first = json.loads(capsys.readouterr().out)
+    inventory = load_corpus_source_inventory(report, audio_root=output)
+    assert first == {
+        "source_cluster_count": 3,
+        "window_count": 3,
+        "fingerprint": inventory.fingerprint,
+    }
+    assert tuple(item.archive_start_milliseconds for item in inventory.windows) == (
+        120000,
+        240000,
+        360000,
+    )
+    assert passages.main(args) == 0
+    assert json.loads(capsys.readouterr().out) == first
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("archives", {}),
+        ("archives", []),
+        ("archives.0", {}),
+        ("archives.0.relative_path", "../other"),
+        ("archives.0.voice", False),
+        ("archives.0.source_digest", "bad"),
+        ("archives.0.size_bytes", True),
+        ("archives.0.size_bytes", 100),
+        ("archives.0.fingerprint", "a" * 64),
+        ("archive_count", 0),
+    ],
+)
+def test_archive_loader_rejects_unbound_sources(
+    registered_archive: tuple[Path, Path, Path], field: str, value: object
+) -> None:
+    _, root, path = registered_archive
+    change_json_field(path, field, value)
+    with pytest.raises(ValidationError):
+        load_corpus_source_archive_inventory(path, archive_root=root)

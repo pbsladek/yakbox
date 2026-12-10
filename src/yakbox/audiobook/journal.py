@@ -18,7 +18,7 @@ from uuid import uuid4
 
 from yakbox import __version__
 from yakbox._files import atomic_write_bytes, safe_child
-from yakbox.contracts import schema_uri
+from yakbox.contracts import is_schema_version, schema_uri
 from yakbox.errors import ArtifactError, BuildError
 
 
@@ -160,19 +160,26 @@ def _legacy_owner_active(marker: Path) -> bool:
     return True
 
 
-def target_locked(state_root: Path, target: str) -> bool:
-    """Read kernel lock ownership and recognize active pre-flock builds."""
-    locks = safe_child(state_root, state_root / "locks")
-    marker = safe_child(locks, locks / f"{target}.lock")
+def file_locked(path: Path) -> bool:
+    """Probe an exclusive lock without creating the file."""
     try:
-        with safe_child(locks, marker.with_suffix(".flock")).open("rb") as stream:
+        with path.open("rb") as stream:
             try:
                 fcntl.flock(stream, fcntl.LOCK_SH | fcntl.LOCK_NB)
             except BlockingIOError:
                 return True
-            return _legacy_owner_active(marker)
+            return False
     except FileNotFoundError:
-        return _legacy_owner_active(marker)
+        return False
+
+
+def target_locked(state_root: Path, target: str) -> bool:
+    """Read kernel lock ownership and recognize active pre-flock builds."""
+    locks = safe_child(state_root, state_root / "locks")
+    marker = safe_child(locks, locks / f"{target}.lock")
+    return file_locked(
+        safe_child(locks, marker.with_suffix(".flock"))
+    ) or _legacy_owner_active(marker)
 
 
 OUTPUT_LOCK_NAME = ".yakbox-output.lock"
@@ -217,7 +224,7 @@ def target_lock(
             if _legacy_owner_active(marker):
                 raise BuildError(f"Target is already locked: {marker}")
             marker.unlink(missing_ok=True)
-        # Older clients use exclusive creation of this marker. Publish it whole.
+        # Older clients claim the lock by creating this marker exclusively.
         try:
             atomic_write_bytes(marker, f"pid={os.getpid()}\nflock-v1\n".encode())
         except ArtifactError:
@@ -241,10 +248,8 @@ def _event_dict(record: JournalEvent) -> dict[str, object]:
 def _validate_event(value: object, run_id: str, index: int) -> None:
     if not isinstance(value, dict):
         raise BuildError(f"Invalid journal record {index}")
-    if (
-        value.get("$schema") != schema_uri("audiobook-journal")
-        or type(value.get("schema_version")) is not int
-        or value["schema_version"] != 1
+    if value.get("$schema") != schema_uri("audiobook-journal") or not is_schema_version(
+        value.get("schema_version")
     ):
         raise BuildError(f"Unsupported journal record {index}")
     if value.get("run_id") != run_id:

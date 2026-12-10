@@ -136,12 +136,19 @@ def test_build_rejects_dirty_sources_before_stamping(
 def test_real_wheel_and_source_archive_keep_the_embedded_commit(tmp_path: Path) -> None:
     metadata = _metadata(tmp_path)
     (metadata.parent / "__init__.py").write_text('"""Release fixture."""\n')
-    (tmp_path / "pyproject.toml").write_text(
-        '[build-system]\nrequires = ["uv_build>=0.13.0,<0.14"]\n'
-        'build-backend = "uv_build"\n'
-        '[project]\nname = "yakbox"\nversion = "0.2.0"\n'
-        'requires-python = ">=3.14,<3.15"\n'
-    )
+    root = Path(__file__).parents[2]
+    for name in ("pyproject.toml", "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md"):
+        shutil.copyfile(root / name, tmp_path / name)
+    for name in (
+        "examples/book/source",
+        "examples/book/build",
+        "examples/book/.yakbox",
+        "tests/fixtures/book/build",
+        "tests/fixtures/book/.yakbox",
+    ):
+        directory = tmp_path / name
+        directory.mkdir(parents=True)
+        (directory / "fixture.txt").touch()
     uv = shutil.which("uv")
     assert uv is not None
     with embedded_commit(tmp_path, COMMIT):
@@ -156,6 +163,12 @@ def test_real_wheel_and_source_archive_keep_the_embedded_commit(tmp_path: Path) 
     with zipfile.ZipFile(next((tmp_path / "dist").glob("*.whl"))) as wheel:
         assert COMMIT.encode() in wheel.read("yakbox/_build_commit.py")
     with tarfile.open(next((tmp_path / "dist").glob("*.tar.gz"))) as source:
-        file = source.extractfile("yakbox-0.2.0/src/yakbox/_build_commit.py")
+        prefix = f"yakbox-{__version__}"
+        assert f"{prefix}/examples/book/source/fixture.txt" in source.getnames()
+        assert all(
+            not {"build", ".yakbox"}.intersection(Path(name).parts)
+            for name in source.getnames()
+        )
+        file = source.extractfile(f"{prefix}/src/yakbox/_build_commit.py")
         assert file is not None
         assert COMMIT.encode() in file.read()

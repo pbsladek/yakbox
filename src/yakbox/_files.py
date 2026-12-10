@@ -6,10 +6,12 @@ import hashlib
 import json
 import os
 import tempfile
+import tomllib
 from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
+from typing import cast
 
 from yakbox.errors import ArtifactError
 
@@ -84,8 +86,7 @@ def atomic_output_path(path: Path, *, overwrite: bool = False) -> Generator[Path
     """Yield a sibling temporary path and atomically commit it on success."""
     path = path.resolve()
     path.parent.mkdir(parents=True, exist_ok=True)
-    # Media encoders infer their container from the final suffix. Preserve it
-    # on the temporary file while keeping the partial-file marker visible.
+    # Encoders infer the container from the temporary file's extension.
     temporary_suffix = f".part{path.suffix}" if path.suffix else ".part"
     descriptor, temporary_name = tempfile.mkstemp(
         prefix=f".{path.name}.{os.getpid()}.", suffix=temporary_suffix, dir=path.parent
@@ -115,9 +116,7 @@ def commit_temporary_file(
         raise ArtifactError("Atomic commit requires a sibling temporary file")
     if not temporary.is_file() or temporary.stat().st_size == 0:
         raise ArtifactError(f"Output writer produced no data: {temporary}")
-    # Windows requires a writable file descriptor for fsync().  Reopening the
-    # completed artifact read-only works on POSIX but fails with EBADF on
-    # Windows before the atomic replace can happen.
+    # Windows requires a writable file descriptor for fsync().
     with temporary.open("rb+") as stream:
         os.fsync(stream.fileno())
     _publish_temporary_file(temporary, destination, overwrite=overwrite)
@@ -157,3 +156,8 @@ def _sync_directory(path: Path) -> None:
         os.fsync(descriptor)
     finally:
         os.close(descriptor)
+
+
+def read_toml(path: Path) -> dict[str, object]:
+    with path.open("rb") as stream:
+        return cast(dict[str, object], tomllib.load(stream))

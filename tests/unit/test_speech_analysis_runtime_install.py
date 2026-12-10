@@ -9,7 +9,7 @@ from typing import cast
 import pytest
 from jsonschema import Draft202012Validator
 
-from yakbox.errors import BackendUnavailableError
+from yakbox.errors import BackendUnavailableError, ValidationError
 from yakbox.schemas import load_schema
 from yakbox.speech.analysis_protocol import encode_worker_handshake
 from yakbox.speech.analysis_runtime import BUILT_IN_WORKERS
@@ -270,3 +270,81 @@ def test_runtime_install_reports_minimum_version_when_uv_is_missing(
 
     with pytest.raises(BackendUnavailableError, match=r"uv 0\.13\.10 or newer"):
         AnalysisRuntimeInstaller(tmp_path / "runtimes")
+
+
+@pytest.mark.parametrize(
+    ("exit_code", "message"), [(1, "Could not install"), (0, "interpreter")]
+)
+def test_failed_runtime_sync_cleans_staging_and_leaves_runtime_unavailable(
+    tmp_path: Path, exit_code: int, message: str
+) -> None:
+    base = _FakeRunner()
+
+    def run(
+        arguments: list[str], **options: object
+    ) -> subprocess.CompletedProcess[bytes]:
+        if "sync" in arguments:
+            return subprocess.CompletedProcess(arguments, exit_code, b"", b"")
+        return base(arguments, **options)
+
+    installer = AnalysisRuntimeInstaller(
+        tmp_path, runner=run, host_validator=lambda: None
+    )
+    with pytest.raises(BackendUnavailableError, match=message):
+        installer.install(("whisper",))
+    assert not list(tmp_path.rglob("runtime.toml"))
+    with pytest.raises(BackendUnavailableError):
+        installer.create_worker(
+            "whisper",
+            audio_root=tmp_path,
+            model_root=tmp_path,
+            calibration_fingerprint="a" * 64,
+        )
+
+
+@pytest.mark.parametrize(
+    ("probe_exit", "probe_output", "issue"),
+    [
+        (1, b"", "worker_probe_failed"),
+        (0, b"", "worker_handshake_invalid"),
+        (0, b"{}\n", "worker_handshake_invalid"),
+    ],
+)
+def test_runtime_probe_distinguishes_child_failure_from_missing_or_invalid_handshake(
+    tmp_path: Path, probe_exit: int, probe_output: bytes, issue: str
+) -> None:
+    installed = AnalysisRuntimeInstaller(
+        tmp_path, runner=_FakeRunner(), host_validator=lambda: None
+    ).install(("whisper",))
+    assert installed.verified
+    base = _FakeRunner()
+
+    def run(
+        arguments: list[str], **options: object
+    ) -> subprocess.CompletedProcess[bytes]:
+        if "--family" in arguments:
+            return subprocess.CompletedProcess(arguments, probe_exit, probe_output, b"")
+        return base(arguments, **options)
+
+    installer = AnalysisRuntimeInstaller(
+        tmp_path, runner=run, host_validator=lambda: None
+    )
+    assert installer.verify(("whisper",)).runtimes[0].issues == (issue,)
+    (installed.runtimes[0].path / "installation.json").write_text("{}")
+    assert (
+        "installation_identity_mismatch"
+        in installer.verify(("whisper",)).runtimes[0].issues
+    )
+
+
+@pytest.mark.parametrize("families", [(), ("unregistered",)])
+def test_runtime_selection_requires_known_families_before_installation(
+    tmp_path: Path, families: tuple[str, ...]
+) -> None:
+    installer = AnalysisRuntimeInstaller(
+        tmp_path, runner=_FakeRunner(), host_validator=lambda: None
+    )
+    with pytest.raises(ValidationError, match="runtime"):
+        installer.install(families)
+    with pytest.raises(ValidationError, match="Unknown"):
+        load_runtime_project("unregistered")

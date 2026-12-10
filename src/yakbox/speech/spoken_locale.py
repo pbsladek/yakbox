@@ -216,7 +216,8 @@ def expand_spoken_text(text: str, locale: str | None) -> str:
 
 
 def _spoken_token(match: re.Match[str], locale: str) -> str:
-    if written_date := match["date"]:
+    written_date = match.group("date")
+    if isinstance(written_date, str) and written_date:
         spoken = _spoken_date(written_date, locale)
         article = _DATE_ARTICLES.get(locale)
         if spoken is not None and article is not None:

@@ -39,7 +39,7 @@ separately for mastering, encoding, inspection, and assembly.
 
 On Apple Silicon, the `alignment` extra enables local Whisper inspection,
 chapter verification, and short-utterance extraction. Install its pinned model
-before use with `yakbox whisper models install`.
+before use with `yakbox setup models whisper install`.
 
 ## Verify release checksums
 

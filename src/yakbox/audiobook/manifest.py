@@ -11,7 +11,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import cast
 
-from yakbox._files import sha256_file
+from yakbox._files import read_toml, sha256_file
 from yakbox.audio.cues import AudioCue
 from yakbox.audio.master import (
     DEFAULT_MASTERING_LUFS,
@@ -21,7 +21,7 @@ from yakbox.audio.master import (
     validate_mastering_levels,
 )
 from yakbox.audio.voice_mix import NEUTRAL_VOICE_MIX, VoiceMix
-from yakbox.contracts import schema_uri
+from yakbox.contracts import is_schema_version, schema_uri
 from yakbox.errors import ValidationError
 from yakbox.speech.alignment import lexical_tokens
 from yakbox.speech.models import ChatterboxSynthesisOptions
@@ -534,7 +534,7 @@ def load_release_cover(path: Path) -> Path | None:
 
 def _read_manifest(path: Path) -> dict[str, object]:
     try:
-        return tomllib.loads(path.read_text(encoding="utf-8"))
+        return read_toml(path)
     except FileNotFoundError as error:
         raise ValidationError(f"Manifest does not exist: {path}") from error
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
@@ -547,7 +547,7 @@ def _validate_manifest_header(raw: dict[str, object]) -> None:
         raise ValidationError(
             f'yakbox.toml requires "$schema" = "{schema_uri("audiobook-manifest")}"'
         )
-    if raw.get("schema_version") != 1:
+    if not is_schema_version(raw.get("schema_version")):
         raise ValidationError("yakbox.toml requires schema_version = 1")
 
 
@@ -1695,12 +1695,12 @@ def _parse_targets(value: object, root: Path) -> tuple[BuildTarget, ...]:
                 mp3_quality=_nonnegative_int_or_none(
                     item.get("mp3_quality"), f"targets.{name}.mp3_quality"
                 ),
-                mp3_bitrate=_mp3_bitrate(
+                mp3_bitrate=parse_audio_bitrate(
                     item.get("mp3_bitrate", "192k"),
                     f"targets.{name}.mp3_bitrate",
                 ),
                 m4b=_boolean(item.get("m4b", False), f"targets.{name}.m4b"),
-                m4b_bitrate=_mp3_bitrate(
+                m4b_bitrate=parse_audio_bitrate(
                     item.get("m4b_bitrate", "192k"),
                     f"targets.{name}.m4b_bitrate",
                 ),
@@ -2069,7 +2069,7 @@ def _character_gender(value: object, name: str) -> str:
     return result
 
 
-def _mp3_bitrate(value: object, name: str) -> str:
+def parse_audio_bitrate(value: object, name: str) -> str:
     if not isinstance(value, str) or re.fullmatch(r"[1-9]\d*k", value) is None:
         raise ValidationError(f"{name} must look like 192k")
     return value

@@ -224,3 +224,30 @@ def test_orphan_cleanup_unlinks_metadata_symlink_only(tmp_path: Path) -> None:
     assert apply_cache_cleanup(plan_cache_cleanup(tmp_path)) == 1
     assert original.is_file()
     assert not metadata.is_symlink()
+
+
+def test_cache_retention_preserves_recent_entries_and_handles_empty_cache(
+    tmp_path: Path,
+) -> None:
+    assert apply_cache_cleanup(plan_cache_cleanup(tmp_path, max_age_days=1)) == 0
+    with pytest.raises(ArtifactError, match="non-negative"):
+        plan_cache_cleanup(tmp_path, max_age_days=-1)
+    with pytest.raises(ArtifactError, match="non-negative"):
+        plan_cache_cleanup(tmp_path, max_bytes=-1)
+    staged = tmp_path / "staged.wav"
+    with wave.open(str(staged), "wb") as writer:
+        writer.setparams((1, 2, 24000, 0, "NONE", ""))
+        writer.writeframes(bytes(480))
+    payload = staged.read_bytes()
+    old = _cache_entry(tmp_path, "a" * 64, payload)
+    recent = _cache_entry(tmp_path, "b" * 64, payload)
+    os.utime(old, (1, 1))
+    assert (
+        apply_cache_cleanup(
+            plan_cache_cleanup(
+                tmp_path, max_age_days=1, max_bytes=recent.stat().st_size
+            )
+        )
+        == 1
+    )
+    assert recent.read_bytes() == payload and not old.exists()

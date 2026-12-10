@@ -371,8 +371,7 @@ class LocalChatterboxService:
         if self._tts_model is None:
             raise BackendUnavailableError("Local Chatterbox model is not loaded")
         if request.reference_audio is not None:
-            # Original Chatterbox adjusts emotion in generate(), after loading
-            # the speaker embedding and reference tokens. Both are voice-specific.
+            # Original Chatterbox applies exaggeration after it loads the voice.
             variant = request.chatterbox.variant if request.chatterbox else "original"
             reference_key = (
                 sha256_file(request.reference_audio),
@@ -484,9 +483,8 @@ def _generation_controls(
         return {}, 0.5
     kwargs: dict[str, object] = {}
     if options.cfg_weight is not None:
-        # Original 0.1.7 builds a two-row decoder even for zero guidance, but
-        # creates the second input only for positive weights. This value selects
-        # that input path and rounds to exactly zero in the float32 logits.
+        # Original 0.1.7 needs a positive weight to build both decoder inputs.
+        # The smallest positive float rounds to zero in the float32 logits.
         kwargs["cfg_weight"] = (
             math.ulp(0.0)
             if options.variant == "original" and options.cfg_weight == 0

@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import json
 from dataclasses import fields, replace
+from pathlib import Path
 from typing import cast
 
 import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 from jsonschema import Draft202012Validator
+from tests.support.documents import change_json_field
 from tests.support.speech_analysis import (
     SHA_A,
     SHA_B,
@@ -61,9 +63,13 @@ from yakbox.speech.analysis_scheduler import (
     build_worker_handshake,
 )
 from yakbox.speech.analysis_serialization import (
+    consensus_from_report,
     consensus_report,
+    forced_alignment_from_report,
     forced_alignment_report,
+    recognition_from_report,
     recognition_report,
+    verification_from_report,
     verification_report,
 )
 from yakbox.speech.consensus import evaluate_consensus
@@ -632,6 +638,7 @@ def test_consensus_records_bounded_directional_equivalences() -> None:
     assert result.outcome is ConsensusOutcome.ACCEPTED
     assert result.equivalence_set_fingerprint == equivalences.fingerprint
     assert len(result.applied_equivalences) == 1
+    assert consensus_from_report(consensus_report(result)) == result
     application = result.applied_equivalences[0]
     assert application.engine == "whisper"
     assert (application.expected_start, application.expected_end) == (1, 2)
@@ -708,3 +715,77 @@ def test_shadow_classifies_known_defects_without_changing_baseline() -> None:
     Draft202012Validator(load_schema("speech-analysis-shadow")).validate(
         caught.to_dict()
     )
+
+
+@pytest.mark.parametrize(
+    ("report_kind", "field", "value", "message"),
+    [
+        ("recognition", "evidence.kind", "other", "evidence kind"),
+        ("recognition", "tokens", {}, "array"),
+        ("recognition", "tokens.0.score_kind", "other", "score kind"),
+        ("recognition", "engine", 5, "text"),
+        ("recognition", "span.start_frame", False, "integer"),
+        ("recognition", "detected_language", False, "text or null"),
+        ("recognition", "issues", [None], "entries must be text"),
+        ("recognition", "fingerprint", SHA_B, "fingerprint"),
+        ("alignment", "purpose", "unregistered", "purpose"),
+        ("alignment", "coverage_ratio", "0.5", "numeric"),
+        ("alignment", "fingerprint", SHA_B, "fingerprint"),
+        ("verification", "scope", "invalid", "scope"),
+        ("verification", "accepted", 1, "boolean"),
+        ("verification", "fingerprint", SHA_B, "fingerprint"),
+    ],
+)
+def test_evidence_report_readers_reject_corrupted_fields(
+    report_kind: str, field: str, value: object, message: str, tmp_path: Path
+) -> None:
+    report, reader = {
+        "recognition": (
+            recognition_report(make_recognition("whisper", ("hello",))),
+            recognition_from_report,
+        ),
+        "alignment": (
+            forced_alignment_report(make_forced_alignment()),
+            forced_alignment_from_report,
+        ),
+        "verification": (
+            verification_report(
+                SpeechVerification(
+                    SHA_A,
+                    SHA_B,
+                    None,
+                    None,
+                    SHA_C,
+                    VerificationScope.CANDIDATE,
+                    True,
+                    (),
+                )
+            ),
+            verification_from_report,
+        ),
+    }[report_kind]
+    path = tmp_path / "result.json"
+    path.write_text(json.dumps(report))
+    change_json_field(path, field, value)
+    with pytest.raises(WorkerProtocolError, match=message):
+        reader(json.loads(path.read_bytes()))
+
+
+def test_calibration_requires_unique_cases_and_both_outcomes_for_each_key() -> None:
+    observation = CalibrationObservation(
+        "original", ClipClass.SENTENCE, make_recognition("whisper", ("hello",)), True
+    )
+    key = ("whisper", ClipClass.SENTENCE)
+    with pytest.raises(ValidationError, match="case ID"):
+        replace(observation, case_id="")
+    for observations, keys, message in (
+        ((), (key,), "observations and keys"),
+        ((observation,), (key, key), "keys must be unique"),
+        ((observation, observation), (key,), "case IDs must be unique"),
+        ((observation,), (("parakeet", ClipClass.SENTENCE),), "do not match"),
+        ((observation,), (key,), "usable and unusable"),
+    ):
+        with pytest.raises(ValidationError, match=message):
+            fit_calibration_table(
+                observations, corpus_fingerprint=SHA_A, required_keys=keys
+            )

@@ -1,14 +1,25 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import sys
 import wave
+from dataclasses import replace
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
+from typing import cast, override
+from unittest.mock import Mock
 
 import pytest
+from tests.support.documents import change_json_field
 
 from yakbox._files import sha256_file
-from yakbox.errors import ArtifactError, ValidationError, WorkerProtocolError
+from yakbox.errors import (
+    ArtifactError,
+    BackendUnavailableError,
+    ValidationError,
+    WorkerProtocolError,
+)
 from yakbox.speech.analysis_adapters import (
     MlxAudioQwenForcedAligner,
     MlxAudioQwenRecognizer,
@@ -41,7 +52,11 @@ from yakbox.speech.analysis_runtime import (
     WorkerBackedSpeechRecognizer,
 )
 from yakbox.speech.analysis_services import ForcedAligner, SpeechRecognizer
-from yakbox.speech.analysis_worker import AnalysisWorkerApplication, EngineFactory
+from yakbox.speech.analysis_worker import (
+    AnalysisWorkerApplication,
+    BuiltInEngineFactory,
+    EngineFactory,
+)
 from yakbox.speech.model_registry import (
     ModelFileRecord,
     ModelRecord,
@@ -517,10 +532,12 @@ class _Factory(EngineFactory):
     def __init__(self, recognizer: SpeechRecognizer) -> None:
         self.recognizer_adapter = recognizer
 
+    @override
     def recognizer(self, engine: str) -> SpeechRecognizer:
         del engine
         return self.recognizer_adapter
 
+    @override
     def forced_aligner(self, engine: str) -> ForcedAligner:
         del engine
         raise WorkerProtocolError("not configured")
@@ -533,6 +550,7 @@ class _LoopbackWorker(IsolatedAnalysisWorker):
         self.worker_artifact_digest = SHA_A
         self.lock_digest = SHA_B
 
+    @override
     async def request(
         self,
         request: AnalysisWorkerRequest,
@@ -640,3 +658,245 @@ def test_engine_fingerprint_changes_with_model_and_decode_settings(
         AudioSpan(SHA_A, 0, 1, 16_000),
     )
     assert request.engine_fingerprint == first.fingerprint
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "kind", ["missing", "symlink", "empty", "extension", "malformed", "stereo", "span"]
+)
+async def test_worker_and_direct_recognizers_reject_invalid_audio(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    registry = _registry(tmp_path, monkeypatch)
+    path = tmp_path / "sample.wav"
+    span = _write_wav(path)
+    if kind == "missing":
+        path.unlink()
+    elif kind == "symlink":
+        target = path.rename(tmp_path / "original.wav")
+        path.symlink_to(target)
+    elif kind == "empty":
+        path.write_bytes(b"")
+    elif kind == "extension":
+        path = path.rename(tmp_path / "sample.bin")
+    elif kind == "malformed":
+        path.write_bytes(b"invalid header")
+    elif kind == "stereo":
+        with wave.open(str(path), "wb") as stream:
+            stream.setparams((2, 2, 16000, 0, "NONE", ""))
+            stream.writeframes(bytes(80))
+    else:
+        span = replace(span, end_frame=span.end_frame - 1)
+    direct = MlxWhisperRecognizer(
+        registry=registry,
+        audio_root=tmp_path,
+        execution=_execution(),
+        calibration_fingerprint=SHA_A,
+    )
+    worker = Mock()
+    worker.definition = BUILT_IN_WORKERS["whisper"]
+    remote = WorkerBackedSpeechRecognizer(
+        engine="whisper",
+        worker=worker,
+        audio_root=tmp_path,
+        adapter_fingerprint=direct.fingerprint,
+        timeout_seconds=5,
+    )
+    for adapter in (direct, remote):
+        with pytest.raises(ValidationError):
+            await adapter.recognize(path, language="en", span=span)
+    assert not worker.mock_calls
+
+
+def test_builtin_worker_selects_only_registered_engine_roles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registry = _registry(tmp_path, monkeypatch)
+    factory = BuiltInEngineFactory(registry, tmp_path, SHA_A, SHA_A, SHA_A)
+    for engine, kind in (
+        ("whisper", MlxWhisperRecognizer),
+        ("qwen", MlxAudioQwenRecognizer),
+        ("parakeet", ParakeetMlxRecognizer),
+    ):
+        assert isinstance(factory.recognizer(engine), kind)
+        with pytest.raises(WorkerProtocolError):
+            factory.forced_aligner(engine)
+    assert isinstance(factory.forced_aligner("qwen-forced"), MlxAudioQwenForcedAligner)
+    with pytest.raises(WorkerProtocolError):
+        factory.recognizer("qwen-forced")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("text", None),
+        ("language", True),
+        ("segments", False),
+        ("segments", [None]),
+        ("segments.0.words", "invalid"),
+        ("segments.0.words.0.start", "0"),
+        ("segments.0.words.0.start", -1),
+        ("segments.0.words.0.end", -1),
+        ("segments.0.words.0.end", 0.1),
+        ("segments.0.words.0.word", False),
+    ],
+)
+async def test_malformed_whisper_output_cannot_be_accepted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str, value: object
+) -> None:
+    audio = tmp_path / "sample.wav"
+    span = _write_wav(audio)
+    result_path = tmp_path / "response.json"
+    result_path.write_text(json.dumps(_whisper_raw(start=0.2)))
+    change_json_field(result_path, field, value)
+    result = json.loads(result_path.read_text())
+    adapter = MlxWhisperRecognizer(
+        registry=_registry(tmp_path, monkeypatch),
+        audio_root=tmp_path,
+        execution=_execution(),
+        calibration_fingerprint=SHA_A,
+        module_loader=lambda: _WhisperResult(result),
+    )
+    with pytest.raises(ValidationError):
+        await adapter.recognize(audio, language="en", span=span)
+
+
+@pytest.mark.parametrize("present", [True, False])
+@pytest.mark.asyncio
+async def test_default_loaders_use_pinned_local_models_and_unload_before_reuse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, present: bool
+) -> None:
+    registry = _registry(tmp_path, monkeypatch)
+    audio = tmp_path / "audio.wav"
+    span = _write_wav(audio)
+    holder = SimpleNamespace(model=object(), model_path="cached")
+    loads: list[str] = []
+
+    def parakeet(path: str) -> _Parakeet:
+        assert Path(path) == registry.require_path("parakeet")
+        loads.append("parakeet")
+        return _Parakeet()
+
+    def qwen(path: Path) -> _Qwen | _QwenForced:
+        engine = path.parent.name
+        assert path == registry.require_path(engine)
+        loads.append(engine)
+        return _QwenForced() if engine == "qwen-forced" else _Qwen()
+
+    modules = {
+        "parakeet_mlx": SimpleNamespace(from_pretrained=parakeet),
+        "mlx_audio.stt": SimpleNamespace(load=qwen),
+        "mlx_whisper": _Whisper(),
+        "mlx_whisper.transcribe": SimpleNamespace(ModelHolder=holder),
+    }
+    for name, module in modules.items():
+        monkeypatch.setitem(
+            sys.modules, name, cast(ModuleType, module if present else None)
+        )
+    recognizers = [
+        adapter(
+            registry=registry,
+            audio_root=tmp_path,
+            execution=_execution(),
+            calibration_fingerprint=SHA_A,
+        )
+        for adapter in (
+            MlxWhisperRecognizer,
+            ParakeetMlxRecognizer,
+            MlxAudioQwenRecognizer,
+        )
+    ]
+    aligner = MlxAudioQwenForcedAligner(
+        registry=registry, audio_root=tmp_path, execution=_execution()
+    )
+    for adapter in recognizers:
+        if present:
+            for _ in range(2):
+                result = await adapter.recognize(audio, language="en", span=span)
+                assert result.tokens[0].text == "wren"
+                adapter.unload()
+        else:
+            with pytest.raises(BackendUnavailableError):
+                await adapter.recognize(audio, language="en", span=span)
+    if present:
+        for _ in range(2):
+            result = await aligner.force_align(
+                audio,
+                "Three expected words",
+                language="en",
+                purpose=AlignmentPurpose.NON_AUTHORITATIVE,
+                span=span,
+            )
+            assert result.issues == ("forced_alignment_incomplete",)
+            aligner.unload()
+        assert loads == [
+            "parakeet",
+            "parakeet",
+            "qwen",
+            "qwen",
+            "qwen-forced",
+            "qwen-forced",
+        ]
+        assert holder.model is None and holder.model_path is None
+    else:
+        with pytest.raises(BackendUnavailableError):
+            await aligner.force_align(
+                audio,
+                "hello",
+                language="en",
+                purpose=AlignmentPurpose.NON_AUTHORITATIVE,
+                span=span,
+            )
+
+
+@pytest.mark.parametrize(
+    ("engine", "field", "value", "message"),
+    [
+        ("qwen", "text", None, "text"),
+        ("qwen", "prompt_tokens", -1, "integer"),
+        ("qwen", "language", ["en", "de"], "language"),
+        ("parakeet", "tokens", "bad", "array"),
+        (
+            "parakeet",
+            "tokens",
+            [SimpleNamespace(text="word", start=False, end=0.2)],
+            "numeric",
+        ),
+        (
+            "parakeet",
+            "tokens",
+            [SimpleNamespace(text="word", start=float("nan"), end=0.2)],
+            "finite",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_object_adapter_requires_typed_tokens_language_and_usage(
+    *,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    engine: str,
+    field: str,
+    value: object,
+    message: str,
+) -> None:
+    registry = _registry(tmp_path, monkeypatch)
+    audio = tmp_path / "window.wav"
+    span = _write_wav(audio)
+    raw = SimpleNamespace(text="word", tokens=[], sentences=[])
+    setattr(raw, field, value)
+    model = Mock()
+    model.generate.return_value = model.transcribe.return_value = raw
+    adapter_class = (
+        MlxAudioQwenRecognizer if engine == "qwen" else ParakeetMlxRecognizer
+    )
+    adapter = adapter_class(
+        registry=registry,
+        audio_root=tmp_path,
+        execution=_execution(),
+        calibration_fingerprint=SHA_A,
+        model_loader=lambda _path: model,
+    )
+    with pytest.raises(ValidationError, match=message):
+        await adapter.recognize(audio, language="en", span=span)

@@ -16,6 +16,33 @@ from yakbox.errors import ValidationError
         ("$schema", "https://invalid/schema"),
         ("schema_version", 99),
         ("book.cover", 42),
+        ("audio_cues.BAD", {"path": "source/book.md"}),
+        ("audio_cues.door", {"path": "missing.wav"}),
+        ("audio_cues.door", {"path": "source/book.md", "unknown": 1}),
+        ("audio_cues.door", {"path": "source/book.md", "mode": "replace"}),
+        ("audio_cues.door", {"path": "source/book.md", "mode": 3}),
+        ("audio_cues.door", {"path": "source/book.md", "gain_db": "loud"}),
+        ("audio_cues.door", {"path": "source/book.md", "gain_db": 13}),
+        ("audio_cues.door", {"path": "source/book.md", "fade_in_ms": 30_001}),
+        ("targets.default.quality_min_lufs", "invalid"),
+        ("targets.default.quality_min_lufs", float("inf")),
+        ("targets.default.quality_max_leading_silence_seconds", -1),
+        ("targets.default.wav_bit_depth", 32),
+        ("targets.default.from_stage", "release"),
+        (
+            "profiles.local",
+            {"backend": "chatterbox-local", "voice": "narrator", "seed": "invalid"},
+        ),
+        (
+            "profiles.local",
+            {
+                "backend": "chatterbox-local",
+                "voice": "narrator",
+                "worker_timeout_seconds": 0,
+            },
+        ),
+        ("sources", ["../*.md"]),
+        ("targets.", {}),
         ("book.title", " "),
         ("book.series_position", False),
         ("book.series_position", " "),
@@ -153,3 +180,32 @@ def test_target_output_directories_must_be_disjoint(
         )
     with pytest.raises(ValidationError, match="overlapping output roots"):
         manifests.load_manifest(path)
+
+
+def test_legacy_source_paths_and_fallback_voice_resolve(book_workspace: Path) -> None:
+    path = book_workspace / "yakbox.toml"
+    path.write_text(
+        path.read_text()
+        .replace('sources = ["source/book.md"]', "")
+        .replace(
+            "[book]",
+            '[source]\npaths = ["source/book.md"]\n\n[book]\nseries_position = 2',
+        )
+    )
+    book = manifests.load_manifest(path)
+    assert book.sources == (book_workspace / "source/book.md",)
+    assert book.book.series_position == "2"
+    assert book.profile_for_speaker(
+        "narrator", fallback_profile="default"
+    ) == book.profile("default")
+    with pytest.raises(ValidationError, match="audio cue"):
+        book.audio_cue("absent")
+
+
+def test_export_can_find_cover_path_after_project_assets_are_removed(
+    book_workspace: Path,
+) -> None:
+    path = book_workspace / "yakbox.toml"
+    assert manifests.load_release_cover(path) is None
+    path.write_text(path.read_text().replace("[book]", '[book]\ncover = "old.jpg"'))
+    assert manifests.load_release_cover(path) == book_workspace / "old.jpg"

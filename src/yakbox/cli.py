@@ -11,9 +11,11 @@ import sys
 import unicodedata
 from collections.abc import Generator, Sequence
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
+from functools import partial
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Literal, NoReturn, TextIO, cast, overload, override
 
 import click
 from rich.console import Console
@@ -54,6 +56,7 @@ from yakbox.audiobook import (
 from yakbox.audiobook.artifacts import verify_artifact
 from yakbox.audiobook.build import (
     PreparedBuild,
+    ReleaseCheck,
     ReleaseListing,
     execute_prepared,
     list_releases,
@@ -61,29 +64,45 @@ from yakbox.audiobook.build import (
     publication_label,
     publish_completed_build,
 )
-from yakbox.audiobook.manifest import MAX_MEDIA_CONCURRENCY, AudiobookManifest
-from yakbox.audiobook.planner import BuildStage, _select_chapters
-from yakbox.audiobook.release_assembly import assemble_snapshot
-from yakbox.audiobook.release_export import export_release
+from yakbox.audiobook.manifest import (
+    MAX_MEDIA_CONCURRENCY,
+    AudiobookManifest,
+    find_target,
+    load_release_targets,
+)
+from yakbox.audiobook.planner import select_chapters
+from yakbox.audiobook.release_assembly import assemble_snapshot, export_snapshot_m4b
+from yakbox.audiobook.release_export import export_release, resolve_release_id
 from yakbox.audiobook.scene_preview import preview_scene
 from yakbox.audiobook.sources import PronunciationAudit, normalize_manifest
 from yakbox.audiobook.status import read_run_history
 from yakbox.audiobook.transcript_export import TranscriptOptions, export_transcripts
 from yakbox.chatterbox_models import VARIANTS, record_snapshot, verify_snapshot
-from yakbox.cli_completion import configure_cli_completion
+from yakbox.cli_callbacks import OutputStatus
+from yakbox.cli_completion import configure_cli_completion, discover_manifest
 from yakbox.cli_dialogue import register_dialogue_commands
-from yakbox.cli_help import configure_cli_help
+from yakbox.cli_help import BuildHelpCommand, TaskGroup, configure_cli_help
 from yakbox.cli_migrate import register_migration_commands
 from yakbox.cli_options import (
     audio_output_options,
     explicit_text_options,
+    manifest_option,
+    requests_json,
+    resolve_audio_output,
     text_file_option,
     timestamp_seconds,
 )
 from yakbox.cli_queue import register_queue_commands
 from yakbox.cli_repair import register_repair_commands
 from yakbox.cli_runtime import register_runtime_commands
-from yakbox.cli_status import status_failures, status_timings, watch_status
+from yakbox.cli_status import (
+    current_status,
+    run_status,
+    status_failures,
+    status_timings,
+    wait_for_run,
+    watch_status,
+)
 from yakbox.cli_whisper import register_whisper_commands
 from yakbox.cli_workspace import _toml_string, register_workspace_commands
 from yakbox.config import YakboxConfig, load_config
@@ -93,7 +112,6 @@ from yakbox.direct_batch import synthesize_batch
 from yakbox.direct_join import join_clips
 from yakbox.direct_speech import synthesize_profile_text, synthesize_text
 from yakbox.errors import (
-    BuildError,
     ValidationError,
     YakboxError,
     stable_error_code,
@@ -117,15 +135,61 @@ error_console = Console(stderr=True)
 
 
 class Context:
-    def __init__(self, *, json_output: bool, quiet: bool, verbose: bool) -> None:
+    def __init__(self, *, json_output: bool, quiet: bool) -> None:
         self.json_output = json_output
         self.quiet = quiet
-        self.verbose = verbose
+
+
+@dataclass(slots=True)
+class _Invocation:
+    context: click.Context | None = None
+
+
+_INVOCATION_CONTEXT: ContextVar[_Invocation | None] = ContextVar(
+    "cli_invocation_context", default=None
+)
 
 
 class YakboxGroup(click.Group):
     """Preserve machine-readable output even when Click rejects arguments."""
 
+    @override
+    def format_commands(
+        self, ctx: click.Context, formatter: click.HelpFormatter
+    ) -> None:
+        workflow = (
+            "init",
+            "check",
+            "preview",
+            "plan",
+            "build",
+            "status",
+            "release",
+            "wait",
+        )
+        tools = ("audio", "project", "artifacts", "repair", "queue", "setup", "doctor")
+        for title, names in (("Audiobook workflow", workflow), ("Tools", tools)):
+            with formatter.section(title):
+                formatter.write_dl(
+                    [
+                        (name, command.get_short_help_str())
+                        for name in names
+                        if (command := self.get_command(ctx, name)) is not None
+                    ]
+                )
+
+    @overload
+    def main(
+        self,
+        args: Sequence[str] | None = None,
+        prog_name: str | None = None,
+        complete_var: str | None = None,
+        standalone_mode: Literal[True] = True,
+        windows_expand_args: bool = True,
+        **extra: object,
+    ) -> NoReturn: ...
+
+    @overload
     def main(
         self,
         args: Sequence[str] | None = None,
@@ -133,8 +197,19 @@ class YakboxGroup(click.Group):
         complete_var: str | None = None,
         standalone_mode: bool = True,
         windows_expand_args: bool = True,
-        **extra: Any,  # noqa: ANN401 - matches Click's dynamic override
-    ) -> Any:  # noqa: ANN401 - Click's main() return type is dynamic
+        **extra: object,
+    ) -> object: ...
+
+    @override
+    def main(
+        self,
+        args: Sequence[str] | None = None,
+        prog_name: str | None = None,
+        complete_var: str | None = None,
+        standalone_mode: bool = True,
+        windows_expand_args: bool = True,
+        **extra: object,
+    ) -> object:
         arguments = list(args) if args is not None else sys.argv[1:]
         if not standalone_mode:
             return super().main(
@@ -145,7 +220,9 @@ class YakboxGroup(click.Group):
                 windows_expand_args=windows_expand_args,
                 **extra,
             )
-        json_requested = "--json" in arguments
+        json_requested = requests_json(self, arguments)
+        invocation = _Invocation()
+        token = _INVOCATION_CONTEXT.set(invocation)
         try:
             result = super().main(
                 args=args,
@@ -161,7 +238,7 @@ class YakboxGroup(click.Group):
                     code=_click_error_code(error),
                     message=error.format_message(),
                     exit_code=error.exit_code,
-                    command=_command_hint(arguments),
+                    command=_usage_command(error, invocation),
                 )
             error.show()
             raise SystemExit(error.exit_code) from error
@@ -172,7 +249,7 @@ class YakboxGroup(click.Group):
                     message="Operation interrupted",
                     exit_code=130,
                     status="aborted",
-                    command=_command_hint(arguments),
+                    command=_command_identifier(invocation.context),
                 )
             click.echo("Aborted!", err=True)
             raise SystemExit(130) from None
@@ -182,9 +259,11 @@ class YakboxGroup(click.Group):
                     code="internal_error",
                     message="An unexpected internal error occurred",
                     exit_code=1,
-                    command=_command_hint(arguments),
+                    command=_command_identifier(invocation.context),
                 )
             raise
+        finally:
+            _INVOCATION_CONTEXT.reset(token)
         raise SystemExit(result if isinstance(result, int) else 0)
 
 
@@ -192,13 +271,14 @@ def _context() -> Context:
     context = click.get_current_context().find_root().obj
     if isinstance(context, Context):
         return context
-    return Context(json_output=False, quiet=False, verbose=False)
+    return Context(json_output=False, quiet=False)
 
 
 @click.group(
     cls=YakboxGroup,
     context_settings={"help_option_names": ["-h", "--help"]},
     invoke_without_command=False,
+    epilog="Try yakbox init my-book --source manuscript.docx",
 )
 @click.option(
     "--version",
@@ -211,26 +291,48 @@ def _context() -> Context:
 @click.option("--json", "json_output", is_flag=True, help="Emit versioned JSON.")
 @click.option("--no-color", is_flag=True, help="Disable color output.")
 @click.option("-q", "--quiet", is_flag=True, help="Suppress non-error output.")
-@click.option("-v", "--verbose", is_flag=True, help="Show safe diagnostic detail.")
 @click.pass_context
 def main(
     context: click.Context,
     json_output: bool,
     no_color: bool,
     quiet: bool,
-    verbose: bool,
 ) -> None:
     """Build reproducible audiobooks and use speech backends directly."""
-    if quiet and verbose:
-        raise click.UsageError("--quiet and --verbose are mutually exclusive")
-    if no_color or os.environ.get("NO_COLOR"):
-        console.no_color = True
-        error_console.no_color = True
-    context.obj = Context(json_output=json_output, quiet=quiet, verbose=verbose)
+    console.no_color = error_console.no_color = no_color or bool(
+        os.environ.get("NO_COLOR")
+    )
+    context.obj = Context(json_output=json_output, quiet=quiet)
 
 
-@main.command("validate")
-@click.argument("manifest", type=click.Path(path_type=Path), default="yakbox.toml")
+@main.group("audio", cls=TaskGroup, short_help="Generate, edit, and inspect audio.")
+def audio_group() -> None:
+    """Generate, edit, and inspect audio files."""
+
+
+@main.group(
+    "project", cls=TaskGroup, short_help="Explore the manuscript and build plan."
+)
+def project_group() -> None:
+    """Explore the manuscript, diagnose a build, and manage project formats."""
+
+
+@main.group(
+    "setup", cls=TaskGroup, short_help="Manage models, runtimes, and completion."
+)
+def setup_group() -> None:
+    """Manage local models, runtimes, and shell completion."""
+
+
+@main.group(
+    "release", cls=TaskGroup, short_help="Check, publish, and deliver releases."
+)
+def release_group() -> None:
+    """Check, publish, and deliver audiobook releases."""
+
+
+@main.command("check", short_help="Check the manifest and manuscript.")
+@manifest_option
 def validate_command(manifest: Path) -> None:
     """Validate an audiobook manifest and normalized source."""
     try:
@@ -258,8 +360,8 @@ def validate_command(manifest: Path) -> None:
     )
 
 
-@main.command("chapters")
-@click.argument("manifest", type=click.Path(path_type=Path), default="yakbox.toml")
+@project_group.command("chapters")
+@manifest_option
 @click.option("--target", help="Use this target's source normalization.")
 @click.option("--chapter", help="Filter by chapter number, range, ID, or title.")
 def chapters_command(manifest: Path, target: str | None, chapter: str | None) -> None:
@@ -267,7 +369,7 @@ def chapters_command(manifest: Path, target: str | None, chapter: str | None) ->
     try:
         loaded = load_manifest(manifest)
         document = normalize_manifest(loaded, target_name=target)
-        chapters = _select_chapters(document.chapters, chapter)
+        chapters = select_chapters(document.chapters, chapter)
     except (YakboxError, OSError, ValueError) as error:
         _fail(error)
     entries = [
@@ -291,42 +393,13 @@ def chapters_command(manifest: Path, target: str | None, chapter: str | None) ->
     )
 
 
-@main.command("plan")
-@click.argument("manifest", type=click.Path(path_type=Path), default="yakbox.toml")
-@click.option("--target", default="default", show_default=True)
-@click.option("--chapter", "--chapters")
-def plan_command(manifest: Path, target: str, chapter: str | None) -> None:
-    """Resolve a deterministic build plan without generating audio."""
-    try:
-        loaded = load_manifest(manifest)
-        prepared = prepare_build(loaded, target_name=target, chapter_selector=chapter)
-        plan = prepared.plan
-        preflight = prepared.preflight()
-    except (YakboxError, ValueError) as error:
-        _fail(error)
-    _emit(
-        {
-            **prepared.plan_document(),
-            "change_summary": preflight.change_summary.to_dict(),
-            "preflight": preflight.to_dict(),
-        },
-        f"{len(plan.nodes)} nodes; plan {plan.fingerprint[:12]}; "
-        f"synthesize {preflight.pending_synthesis_chunks}/"
-        f"{preflight.synthesis_chunks} chunk(s), "
-        f"inspect {preflight.affected_join_count} affected join(s)"
-        + (
-            f" · {preflight.time_estimate.summary()}" if preflight.time_estimate else ""
-        ),
-    )
-
-
-@main.group("pronunciations")
+@project_group.group("pronunciations")
 def pronunciations_group() -> None:
     """Inspect the pronunciation lexicon against speakable source text."""
 
 
 @pronunciations_group.command("audit")
-@click.argument("manifest", type=click.Path(path_type=Path), default="yakbox.toml")
+@manifest_option
 @click.option(
     "--fail-unused",
     is_flag=True,
@@ -399,8 +472,8 @@ def _pronunciation_audit_message(
     return "\n".join(lines)
 
 
-@main.command("build")
-@click.argument("manifest", type=click.Path(path_type=Path), default="yakbox.toml")
+@main.command("build", cls=BuildHelpCommand, short_help="Build chapter audio.")
+@manifest_option
 @click.option(
     "--target",
     "targets",
@@ -408,33 +481,23 @@ def _pronunciation_audit_message(
     default=("default",),
     help="Build this target. Repeat to build sequentially in the given order.",
 )
+@click.option("--chapter")
 @click.option(
-    "--mode",
-    type=click.Choice(["draft", "proof", "release"]),
-    help="Select a target named draft, proof, or release.",
-)
-@click.option("--chapter", "--chapters")
-@click.option(
-    "--changed",
-    is_flag=True,
-    help="Build only chapters changed since the last success.",
-)
-@click.option(
-    "--failed", is_flag=True, help="Build only chapters from the latest failed run."
-)
-@click.option(
-    "--missing",
-    is_flag=True,
-    help="Build only chapters with missing or invalid artifacts.",
+    "--select",
+    "selection",
+    multiple=True,
+    type=click.Choice(["changed", "failed", "missing"]),
+    help="Select chapters by what changed, failed, or needs output.",
 )
 @click.option(
     "--since",
     metavar="RELEASE_ID_OR_PATH",
-    help="With --changed, compare against a release manifest.",
+    help="With --select changed, compare against a release.",
 )
 @click.option("--profile")
-@click.option("--resume/--no-resume", default=True, show_default=True)
-@click.option("--dry-run", is_flag=True)
+@click.option(
+    "--no-resume", is_flag=True, help="Start a new run using reusable artifacts."
+)
 @click.option(
     "--from",
     "from_stage",
@@ -451,7 +514,9 @@ def _pronunciation_audit_message(
 )
 @click.option(
     "--stage",
-    type=click.Choice(["synthesize", "master", "encode_mp3", "inspect"]),
+    type=click.Choice(
+        ["synthesize", "master", "verify_manuscript", "encode_mp3", "inspect"]
+    ),
     help="Run exactly one stage; cannot be combined with --from/--through.",
 )
 @click.option(
@@ -469,21 +534,15 @@ def _pronunciation_audit_message(
     help="Override media concurrency for this invocation.",
 )
 @click.option(
-    "--publish",
-    is_flag=True,
-    help="Publish an immutable local snapshot after each successful full build.",
-)
-@click.option(
     "--memory-aware", is_flag=True, help="Bound local batches using measured memory."
 )
-@click.option("--label", help="Label the published snapshot.")
 @click.option(
     "--cache-only", is_flag=True, help="Build only with verified cached speech."
 )
 @click.option(
-    "--max-chapters",
+    "--limit",
     type=click.IntRange(min=1),
-    help="With --missing, build at most this many missing chapters.",
+    help="With --select missing, limit the number of chapters.",
 )
 @click.option(
     "--keep-going",
@@ -495,56 +554,46 @@ def _pronunciation_audit_message(
     type=click.Choice(["master", "encode_mp3"]),
     help="Regenerate media from this stage using verified existing inputs.",
 )
-def build_command(  # noqa: PLR0913,PLR0917 - Click injects CLI parameters.
+def build_command(  # noqa: PLR0917 - Click supplies the callback parameters
     manifest: Path,
     targets: tuple[str, ...],
-    mode: str | None,
     chapter: str | None,
-    changed: bool,
-    failed: bool,
-    missing: bool,
+    selection: tuple[str, ...],
     since: str | None,
     profile: str | None,
-    resume: bool,
-    dry_run: bool,
     from_stage: str | None,
     through_stage: str | None,
     stage: str | None,
-    no_progress: bool,
     exclude_chapters: tuple[str, ...],
     media_jobs: int | None,
-    publish: bool,
     cache_only: bool,
     memory_aware: bool,
-    label: str | None,
-    max_chapters: int | None,
+    limit: int | None,
     keep_going: bool,
     refresh_from: str | None,
+    no_resume: bool = False,
+    no_progress: bool = False,
 ) -> None:
-    """Build raw, mastered WAV, MP3, and inspection artifacts."""
+    """Generate and reuse chapter audio for the selected target."""
+    if len(selection) > 1:
+        raise click.UsageError("Use --select once per invocation")
     options = _BuildCommandOptions(
         manifest=manifest,
-        target=targets[0],
-        mode=mode,
         chapter=chapter,
-        changed=changed,
-        failed=failed,
-        missing=missing,
+        selection=next(iter(selection), None),
         since=since,
         profile=profile,
-        resume=resume,
-        dry_run=dry_run,
+        resume=not no_resume,
+        dry_run=click.get_current_context().info_name == "plan",
         from_stage=from_stage,
         through_stage=through_stage,
         stage=stage,
         no_progress=no_progress,
         exclude_chapters=exclude_chapters,
         media_jobs=media_jobs,
-        publish=publish,
         cache_only=cache_only,
         memory_aware=memory_aware,
-        label=label,
-        max_chapters=max_chapters,
+        limit=limit,
         keep_going=keep_going,
         refresh_from=refresh_from,
     )
@@ -552,42 +601,56 @@ def build_command(  # noqa: PLR0913,PLR0917 - Click injects CLI parameters.
         output = _run_builds(options, targets)
     except (YakboxError, OSError, ValueError) as error:
         _fail(error)
+    _emit_build(output)
+
+
+def _emit_build(output: _BuildOutput) -> None:
     _emit(
         output.data,
         output.message,
         status="partial_failure" if output.exit_code else "ok",
         exit_code=output.exit_code,
+        soft_wrap=True,
     )
     if output.exit_code:
         raise click.exceptions.Exit(output.exit_code)
 
 
+main.add_command(
+    BuildHelpCommand(
+        "plan",
+        callback=build_command.callback,
+        params=[
+            option
+            for option in build_command.params
+            if option.name not in {"no_resume", "no_progress"}
+        ],
+        help="Show what a build would do, including reuse and estimated time.",
+        short_help="Show pending work and estimated time.",
+    )
+)
+
+
 @dataclass(frozen=True, slots=True)
 class _BuildCommandOptions:
     manifest: Path
-    target: str
-    mode: str | None
-    chapter: str | None
-    changed: bool
-    failed: bool
-    missing: bool
-    since: str | None
-    profile: str | None
-    resume: bool
-    dry_run: bool
-    from_stage: str | None
-    through_stage: str | None
-    stage: str | None
-    no_progress: bool
-    exclude_chapters: tuple[str, ...]
-    media_jobs: int | None
-    publish: bool
-    cache_only: bool
-    memory_aware: bool
-    label: str | None
-    max_chapters: int | None
-    keep_going: bool
-    refresh_from: str | None
+    chapter: str | None = None
+    selection: str | None = None
+    since: str | None = None
+    profile: str | None = None
+    resume: bool = True
+    dry_run: bool = False
+    from_stage: str | None = None
+    through_stage: str | None = None
+    stage: str | None = None
+    no_progress: bool = False
+    exclude_chapters: tuple[str, ...] = ()
+    media_jobs: int | None = None
+    cache_only: bool = False
+    memory_aware: bool = False
+    limit: int | None = None
+    keep_going: bool = False
+    refresh_from: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -608,16 +671,9 @@ class _BuildOutput:
 def _run_builds(
     options: _BuildCommandOptions, targets: tuple[str, ...]
 ) -> _BuildOutput:
-    if options.label is not None and not options.publish:
-        raise click.UsageError("--label requires --publish")
-    publication_label(options.label)
     if len(set(targets)) != len(targets):
         raise click.UsageError("Build targets must be unique")
-    if options.mode is not None and len(targets) > 1:
-        raise click.UsageError("--mode cannot be combined with multiple targets")
-    requests = tuple(
-        _resolve_build_request(replace(options, target=target)) for target in targets
-    )
+    requests = tuple(_resolve_build_request(options, target) for target in targets)
     manifest = load_manifest(options.manifest)
     prepared = tuple(
         _prepare_cli_build(manifest, options, request) for request in requests
@@ -640,9 +696,9 @@ def _run_builds(
     )
 
 
-def _check_cached_targets(prepared: tuple[PreparedBuild | None, ...]) -> None:
+def _check_cached_targets(prepared: tuple[PreparedBuild, ...]) -> None:
     for plan in prepared:
-        if plan is not None:
+        if plan.nodes:
             plan.preflight()
 
 
@@ -650,7 +706,7 @@ def _prepare_cli_build(
     manifest: AudiobookManifest,
     options: _BuildCommandOptions,
     request: _ResolvedBuildRequest,
-) -> PreparedBuild | None:
+) -> PreparedBuild:
     prepared = prepare_build(
         manifest,
         target_name=request.target,
@@ -660,13 +716,6 @@ def _prepare_cli_build(
         through_stage=request.through_stage,
         exclude_chapters=options.exclude_chapters,
     )
-    if options.publish and (
-        prepared.from_stage is not BuildStage.SYNTHESIZE
-        or prepared.through_stage is not BuildStage.INSPECT
-    ):
-        raise click.UsageError(
-            "--publish requires a full build from synthesis through inspection"
-        )
     prepared = replace(
         prepared,
         refresh=options.refresh_from is not None,
@@ -675,26 +724,29 @@ def _prepare_cli_build(
         target=replace(
             prepared.target,
             memory_aware=options.memory_aware or prepared.target.memory_aware,
+            media_concurrency=options.media_jobs or prepared.target.media_concurrency,
         ),
     )
     if request.selection is not None:
         since = (
             _release_manifest_path(
-                options.since, prepared.target.output_root / "release"
+                resolve_release_id(manifest.path, request.target, options.since),
+                prepared.target.output_root / "release",
             )
             if options.since is not None
             else None
         )
-        return prepared.select(request.selection, since, limit=options.max_chapters)
+        selected = prepared.select(request.selection, since, limit=options.limit)
+        return selected if selected is not None else prepared.for_chapters(frozenset())
     return prepared
 
 
 def _run_cli_build(
     options: _BuildCommandOptions,
     request: _ResolvedBuildRequest,
-    prepared: PreparedBuild | None,
+    prepared: PreparedBuild,
 ) -> _BuildOutput:
-    if prepared is None:
+    if not prepared.plan.nodes and not options.dry_run:
         return _BuildOutput(
             {
                 "schema_version": 1,
@@ -705,13 +757,17 @@ def _run_cli_build(
             },
             f"No {request.selection} chapters to build",
         )
-    if options.media_jobs is not None:
-        prepared = replace(
-            prepared,
-            target=replace(prepared.target, media_concurrency=options.media_jobs),
-        )
+    result = _execute_cli_build(options, prepared)
+    if options.dry_run:
+        return _plan_output(result, prepared, request.selection)
+    return _completed_build_output(result)
+
+
+def _execute_cli_build(
+    options: _BuildCommandOptions, prepared: PreparedBuild
+) -> BuildResult:
     with _build_progress(options, len(prepared.nodes)) as progress:
-        result = asyncio.run(
+        return asyncio.run(
             execute_prepared(
                 prepared,
                 dry_run=options.dry_run,
@@ -719,81 +775,58 @@ def _run_cli_build(
                 progress=progress,
             )
         )
+
+
+def _plan_output(
+    result: BuildResult, prepared: PreparedBuild, selection: str | None
+) -> _BuildOutput:
+    empty = not prepared.plan.nodes
+    data = {
+        **prepared.plan_document(),
+        "status": "up_to_date" if empty else "planned",
+        "selection": selection,
+        "preflight": result.preflight.to_dict(),
+        "change_summary": result.preflight.change_summary.to_dict(),
+    }
+    return _BuildOutput(
+        data,
+        f"No {selection} chapters to build" if empty else _plan_message(result),
+    )
+
+
+def _completed_build_output(result: BuildResult) -> _BuildOutput:
     data = _build_result_data(result)
     message = _build_result_message(result)
     if result.failed_nodes:
         return _BuildOutput(
             data, f"{message}\nFailed stages: {', '.join(result.failed_nodes)}", 1
         )
-    if options.publish:
-        publication = publish_completed_build(
-            load_manifest(options.manifest), result, label=options.label
-        )
-        if publication.release_manifest is None:
-            raise BuildError("Cannot publish build: " + " | ".join(publication.issues))
-        data["release_manifest"] = str(publication.release_manifest)
-        message += f"\nPublished {publication.release_manifest}"
     return _BuildOutput(data, message)
 
 
-def _resolve_build_request(options: _BuildCommandOptions) -> _ResolvedBuildRequest:
-    if options.mode is not None and options.target != "default":
-        raise click.UsageError("--mode cannot be combined with a non-default --target")
+def _resolve_build_request(
+    options: _BuildCommandOptions, target: str
+) -> _ResolvedBuildRequest:
     if options.stage is not None and (
         options.from_stage is not None or options.through_stage is not None
     ):
         raise click.UsageError("--stage cannot be combined with --from or --through")
-    if sum((options.changed, options.failed, options.missing)) > 1:
+    if options.limit is not None and options.selection != "missing":
+        raise click.UsageError("--limit requires --select missing")
+    if options.since is not None and options.selection != "changed":
+        raise click.UsageError("--since requires --select changed")
+    if options.refresh_from and (
+        options.from_stage or options.stage or options.selection
+    ):
         raise click.UsageError(
-            "--changed, --failed, and --missing are mutually exclusive"
+            "--refresh-from cannot be combined with --from, --stage, or --select"
         )
-    if options.max_chapters is not None and not options.missing:
-        raise click.UsageError("--max-chapters requires --missing")
-    if options.since is not None and not options.changed:
-        raise click.UsageError("--since requires --changed")
-    selection = next(
-        (
-            name
-            for name, selected in (
-                ("changed", options.changed),
-                ("failed", options.failed),
-                ("missing", options.missing),
-            )
-            if selected
-        ),
-        None,
-    )
-    if options.refresh_from is not None:
-        _validate_refresh_options(options, selection)
-    if options.publish:
-        _validate_publish_options(options, selection)
     return _ResolvedBuildRequest(
-        target=options.mode or options.target,
-        selection=selection,
+        target=target,
+        selection=options.selection,
         from_stage=options.refresh_from or options.stage or options.from_stage,
         through_stage=options.stage or options.through_stage,
     )
-
-
-def _validate_publish_options(
-    options: _BuildCommandOptions, selection: str | None
-) -> None:
-    if options.dry_run or options.chapter or options.exclude_chapters or selection:
-        raise click.UsageError(
-            "--publish requires a full build without dry runs or chapter filters"
-        )
-    if options.profile is not None:
-        raise click.UsageError("--publish uses the configured target profile")
-
-
-def _validate_refresh_options(
-    options: _BuildCommandOptions, selection: str | None
-) -> None:
-    if options.from_stage or options.stage or selection or options.publish:
-        raise click.UsageError(
-            "--refresh-from cannot be combined with --from, --stage, "
-            "--changed, --failed, --missing, or --publish"
-        )
 
 
 @contextmanager
@@ -849,15 +882,31 @@ def _build_result_data(result: BuildResult) -> dict[str, object]:
 
 
 def _build_result_message(result: BuildResult) -> str:
-    summary = (
-        f"Build {result.status}: {len(result.artifacts)} artifact(s), "
-        f"{len(result.reused_nodes)} reused; synthesize "
-        f"{result.preflight.pending_synthesis_chunks}/"
-        f"{result.preflight.synthesis_chunks} chunk(s)"
+    audio = tuple(
+        item
+        for item in result.artifacts
+        if item.kind in (ArtifactKind.RAW, ArtifactKind.MASTER, ArtifactKind.DELIVERY)
     )
-    if result.status != "planned":
-        return summary
-    lines = [summary]
+    reused_ids = frozenset(result.reused_nodes)
+    reused = sum(item.id in reused_ids for item in audio)
+    summary = (
+        f"Build {result.status} · {len(audio) - reused} audio files written, "
+        f"{reused} reused"
+    )
+    for kind in (ArtifactKind.DELIVERY, ArtifactKind.MASTER, ArtifactKind.RAW):
+        directory = next(
+            (item.path.parent for item in audio if item.kind is kind), None
+        )
+        if directory is not None:
+            return f"{summary}\nAudio output · {directory}"
+    return summary
+
+
+def _plan_message(result: BuildResult) -> str:
+    lines = [
+        f"Plan for {result.target} · {result.preflight.pending_nodes} pending stages · "
+        f"{result.preflight.pending_synthesis_chunks} speech chunks to generate"
+    ]
     if result.preflight.time_estimate is not None:
         lines.append(result.preflight.time_estimate.summary())
     for work in result.preflight.chapter_work:
@@ -870,11 +919,11 @@ def _build_result_message(result: BuildResult) -> str:
     return "\n".join(lines)
 
 
-@main.command("audition")
-@click.argument("manifest", type=click.Path(path_type=Path), default="yakbox.toml")
+@audio_group.command("compare")
+@manifest_option
 @click.option("--target", default="default", show_default=True)
-@click.option("--profile", "--profiles", "profiles", multiple=True, required=True)
-@click.option("--chapter", "--chapters")
+@click.option("--profile", "profiles", multiple=True, required=True)
+@click.option("--chapter")
 @explicit_text_options
 @click.option(
     "--play", is_flag=True, help="Open generated samples in the default audio player."
@@ -885,7 +934,7 @@ def _build_result_message(result: BuildResult) -> str:
     metavar="KEY=VALUE[,VALUE...]",
     help="Render the deterministic Cartesian product of profile settings.",
 )
-def audition_command(  # noqa: PLR0917 - Click injects one parameter per CLI option.
+def audition_command(  # noqa: PLR0917 - Click supplies the callback parameters
     manifest: Path,
     target: str,
     profiles: tuple[str, ...],
@@ -927,11 +976,11 @@ def audition_command(  # noqa: PLR0917 - Click injects one parameter per CLI opt
     )
 
 
-@main.command("preview")
-@click.argument("manifest", type=click.Path(path_type=Path), default="yakbox.toml")
+@main.command("preview", short_help="Listen to a short sample.")
+@manifest_option
 @click.option("--target", default="default", show_default=True)
 @click.option("--profile")
-@click.option("--chapter", "--chapters")
+@click.option("--chapter")
 @click.option("--lines", help="Render one chapter's source line range (START-END).")
 @explicit_text_options
 @click.option(
@@ -939,7 +988,7 @@ def audition_command(  # noqa: PLR0917 - Click injects one parameter per CLI opt
     is_flag=True,
     help="Open the generated preview in the default audio player.",
 )
-def preview_command(  # noqa: PLR0917 - Click injects one parameter per CLI option.
+def preview_command(  # noqa: PLR0917 - Click supplies the callback parameters
     manifest: Path,
     target: str,
     profile: str | None,
@@ -958,31 +1007,30 @@ def preview_command(  # noqa: PLR0917 - Click injects one parameter per CLI opti
                 "Provide a chapter selector or explicit preview text, not both"
             )
         loaded = load_manifest(manifest)
-        if lines is None:
+        if lines is not None and chapter is None:
+            raise click.UsageError("--lines requires --chapter")
+        if sample is not None:
             record = asyncio.run(
                 preview_audiobook(
                     loaded,
                     target_name=target,
                     profile_override=profile,
                     text=sample,
-                    chapter_selector=chapter,
                 )
             )
         else:
-            if chapter is None:
-                raise click.UsageError("--lines requires --chapter")
             record = asyncio.run(
                 preview_scene(
                     loaded,
                     target_name=target,
                     profile_override=profile,
                     chapter_selector=chapter,
-                    lines=_preview_line_range(lines),
+                    lines=_preview_line_range(lines) if lines is not None else None,
                 )
             )
         if play:
             play_audio(record.path)
-    except (YakboxError, OSError) as error:
+    except (YakboxError, OSError, ValueError) as error:
         _fail(error)
     _emit(
         {"artifact": record.to_dict(root=manifest.resolve().parent)},
@@ -1002,27 +1050,20 @@ def _preview_line_range(value: str) -> tuple[int, int]:
     )
 
 
-@main.command("inspect")
-@click.argument("manifest", type=click.Path(path_type=Path), default="yakbox.toml")
-@click.argument("paths", nargs=-1, type=click.Path(path_type=Path))
-@click.option("--target", default="default", show_default=True)
-def inspect_command(manifest: Path, paths: tuple[Path, ...], target: str) -> None:
-    """Inspect generated audio with FFprobe."""
-    try:
-        loaded = load_manifest(manifest)
-        selected = paths or tuple(
-            record.path
-            for record in inventory_artifacts(loaded.target(target).output_root).records
-            if record.media_type and record.media_type.startswith("audio/")
-        )
-        inspections = [inspect_audio(path).to_dict() for path in selected]
-    except (YakboxError, OSError) as error:
-        _fail(error)
-    _emit({"inspections": inspections}, f"Inspected {len(inspections)} file(s)")
+@audio_group.command("inspect")
+@click.argument(
+    "paths",
+    nargs=-1,
+    required=True,
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+)
+def inspect_command(paths: tuple[Path, ...]) -> None:
+    """Show the duration, format, and audio properties of files."""
+    _inspect_files(paths, verify=False)
 
 
-@main.command("assemble")
-@click.argument("manifest", type=click.Path(path_type=Path), default="yakbox.toml")
+@release_group.command("assemble")
+@manifest_option
 @click.option("--target", default="default", show_default=True)
 @click.option("--chapter", help="Assemble an excerpt from these chapter masters.")
 @click.option(
@@ -1038,7 +1079,11 @@ def assemble_command(
         raise click.UsageError("--chapter and --release are mutually exclusive")
     try:
         destination = (
-            assemble_snapshot(manifest, target_name=target, release_id=release_id)
+            assemble_snapshot(
+                manifest,
+                target_name=target,
+                release_id=resolve_release_id(manifest, target, release_id),
+            )
             if release_id is not None
             else assemble_release(
                 load_manifest(manifest), target_name=target, chapter_selector=chapter
@@ -1049,48 +1094,120 @@ def assemble_command(
     _emit({"path": str(destination)}, f"Assembled {destination}")
 
 
-@main.group("release")
-def release_group() -> None:
-    """Validate and publish immutable release evidence."""
-
-
 @release_group.command("check")
-@click.argument("manifest", type=click.Path(path_type=Path), default="yakbox.toml")
-@click.option("--target", default="default", show_default=True)
-@click.option(
-    "--write-manifest",
-    is_flag=True,
-    help=(
-        "Publish a new immutable release directory and release manifest after "
-        "validation."
-    ),
-)
-@click.option("--label", help="Label the published snapshot.")
-def release_check_command(
-    manifest: Path, target: str, write_manifest: bool, label: str | None
-) -> None:
-    """Validate release readiness; optionally publish immutable evidence."""
+@manifest_option
+@click.option("--target", default="default")
+def release_check_command(manifest: Path, target: str) -> None:
+    """Check whether the working audio is ready to publish."""
     try:
-        result = check_release(
-            load_manifest(manifest),
-            target_name=target,
-            write_manifest=write_manifest,
-            label=label,
-        )
+        result = check_release(load_manifest(manifest), target_name=target)
     except (YakboxError, OSError) as error:
         _fail(error)
-    _emit(
-        result.to_dict(),
-        "Release complete" if result.complete else "\n".join(result.issues),
-        status="ok" if result.complete else "partial_failure",
-        exit_code=0 if result.complete else 1,
+    _emit_build(
+        _BuildOutput(
+            result.to_dict(),
+            "Ready to publish. Run yakbox release publish to create a snapshot."
+            if result.complete
+            else "\n".join(result.issues),
+            0 if result.complete else 1,
+        )
     )
-    if not result.complete:
-        raise click.exceptions.Exit(1)
+
+
+@release_group.command("publish")
+@manifest_option
+@click.option("--target", default="default")
+@click.option("--label", help="Label the published snapshot.")
+@click.option(
+    "--build",
+    "build_first",
+    is_flag=True,
+    help="Complete a full build before publishing.",
+)
+@click.option(
+    "--cache-only", is_flag=True, help="With --build, use verified cached speech."
+)
+@click.option(
+    "--keep-going",
+    is_flag=True,
+    help="With --build, continue independent chapters after a failure.",
+)
+def release_publish_command(
+    *,
+    manifest: Path,
+    target: str,
+    label: str | None,
+    build_first: bool,
+    cache_only: bool,
+    keep_going: bool,
+) -> None:
+    """Publish an immutable local snapshot of the completed target."""
+    if not build_first and (cache_only or keep_going):
+        raise click.UsageError("--cache-only and --keep-going require --build")
+    try:
+        label = publication_label(label)
+        loaded = load_manifest(manifest)
+        if build_first:
+            options = _BuildCommandOptions(
+                manifest, cache_only=cache_only, keep_going=keep_going
+            )
+            output = _build_and_publish(loaded, target, options, label=label)
+        else:
+            result = check_release(
+                loaded, target_name=target, write_manifest=True, label=label
+            )
+            output = _publication_output(result)
+    except (YakboxError, OSError, ValueError) as error:
+        _fail(error)
+    _emit_build(output)
+
+
+def _build_and_publish(
+    manifest: AudiobookManifest,
+    target: str,
+    options: _BuildCommandOptions,
+    *,
+    label: str | None,
+) -> _BuildOutput:
+    request = _resolve_build_request(options, target)
+    prepared = _prepare_cli_build(manifest, options, request)
+    selected = {node.stage for node in prepared.nodes}
+    missing = dict.fromkeys(
+        node.stage.value for node in prepared.plan.nodes if node.stage not in selected
+    )
+    if missing:
+        raise ValidationError(
+            f"Target {target!r} omits stages required for publication: "
+            + ", ".join(missing)
+        )
+    build = _execute_cli_build(options, prepared)
+    if build.failed_nodes:
+        issues = (f"Failed stages: {', '.join(build.failed_nodes)}",)
+        result = ReleaseCheck(False, issues, (), ())
+    else:
+        result = publish_completed_build(
+            load_manifest(manifest.path), build, label=label
+        )
+    return _publication_output(result, build=build)
+
+
+def _publication_output(
+    result: ReleaseCheck, *, build: BuildResult | None = None
+) -> _BuildOutput:
+    data = result.to_dict()
+    path = result.release_manifest
+    if path is not None:
+        data["release_id"] = path.parent.name
+    if build is not None:
+        data["build"] = _build_result_data(build)
+    message = (
+        f"Published {path.parent.name}\n{path}" if path else "\n".join(result.issues)
+    )
+    return _BuildOutput(data, message, 0 if path else 1)
 
 
 @release_group.command("list")
-@click.argument("manifest", type=click.Path(path_type=Path), default="yakbox.toml")
+@manifest_option
 @click.option("--target", default="default", show_default=True)
 def release_list_command(manifest: Path, target: str) -> None:
     """List saved audiobook releases, newest first."""
@@ -1144,25 +1261,21 @@ def _release_listing_line(item: ReleaseListing) -> str:
 
 
 @release_group.command("export")
-@click.argument("release_id")
-@click.option("--manifest", type=click.Path(path_type=Path), default="yakbox.toml")
+@click.argument("release_id", metavar="RELEASE_ID_OR_LATEST")
+@manifest_option
 @click.option("--target", default="default")
 @click.option(
-    "--to",
+    "--out",
     "destination",
     type=click.Path(path_type=Path),
     required=True,
-    help="Create this new directory or ZIP with the exported audio and checksums.",
+    help="Create a new directory, ZIP archive, or M4B file.",
 )
 @click.option(
     "--format",
     "audio_format",
-    type=click.Choice(["mp3", "wav", "flac"]),
-    default="mp3",
-    help="Copy MP3 or WAV, or encode lossless FLAC from the archived WAV.",
-)
-@click.option(
-    "--zip", "archive", is_flag=True, help="Write one ZIP with audio and checksums."
+    type=click.Choice(["mp3", "wav", "flac", "m4b"]),
+    help="Choose the audio format. Defaults to M4B for .m4b output, MP3 otherwise.",
 )
 @click.option(
     "--playlist", is_flag=True, help="Include an M3U8 playlist in chapter order."
@@ -1181,23 +1294,43 @@ def release_export_command(
     manifest: Path,
     target: str,
     destination: Path,
-    audio_format: str,
-    archive: bool,
+    audio_format: str | None,
     playlist: bool,
     chapter: str | None,
     include_cover: bool,
     filename_style: str,
 ) -> None:
-    """Export verified chapter files from an immutable release."""
-    if archive and destination.suffix.casefold() != ".zip":
-        raise click.UsageError("--zip requires a .zip destination")
+    """Deliver chapter files or an M4B from an immutable release."""
+    suffix = destination.suffix.lower()
+    archive = suffix == ".zip"
+    selected = _release_export_format(suffix, audio_format)
+    if selected == "m4b" and (
+        playlist or chapter is not None or include_cover or filename_style != "id"
+    ):
+        raise click.UsageError(
+            "Chapter filters and delivery extras require a directory or ZIP"
+        )
     try:
+        release_id = resolve_release_id(manifest, target, release_id)
+        if selected == "m4b":
+            path = export_snapshot_m4b(manifest, target, release_id, destination)
+            _emit(
+                {
+                    "release_id": release_id,
+                    "target": target,
+                    "format": selected,
+                    "path": str(path),
+                },
+                f"Exported {path}",
+                soft_wrap=True,
+            )
+            return
         result = export_release(
             manifest,
             release_id,
             target_name=target,
             destination=destination,
-            audio_format=audio_format,
+            audio_format=selected,
             archive=archive,
             playlist=playlist,
             chapter_selector=chapter,
@@ -1210,7 +1343,7 @@ def release_export_command(
         {
             "release_id": release_id,
             "target": target,
-            "format": audio_format,
+            "format": selected,
             "archive" if archive else "directory": str(result.path),
             "files": list(result.files),
             **(
@@ -1233,18 +1366,25 @@ def release_export_command(
     )
 
 
+def _release_export_format(suffix: str, audio_format: str | None) -> str:
+    if suffix == ".m4b":
+        if audio_format not in (None, "m4b"):
+            raise click.UsageError("Output extension conflicts with --format")
+        return "m4b"
+    if audio_format == "m4b":
+        raise click.UsageError("M4B export requires an .m4b output")
+    if suffix in {".mp3", ".wav", ".flac"}:
+        raise click.UsageError("Export chapter files to a directory or .zip file")
+    return audio_format or "mp3"
+
+
 @release_group.command("transcripts")
 @click.argument("release_id")
-@click.option(
-    "--manifest",
-    type=click.Path(path_type=Path),
-    default="yakbox.toml",
-    help="Read release locations from this audiobook manifest.",
-)
+@manifest_option
 @click.option("--target", default="default", help="Select the published edition.")
 @click.option("--chapter", help="Export only these chapters.")
 @click.option(
-    "--to",
+    "--out",
     "destination",
     type=click.Path(path_type=Path),
     required=True,
@@ -1281,7 +1421,12 @@ def release_transcripts_command(
         options = replace(options, model=model)
     try:
         result = asyncio.run(
-            export_transcripts(manifest, release_id, destination, options)
+            export_transcripts(
+                manifest,
+                resolve_release_id(manifest, target, release_id),
+                destination,
+                options,
+            )
         )
     except (YakboxError, OSError, ValueError) as error:
         _fail(error)
@@ -1299,12 +1444,7 @@ def release_transcripts_command(
 @release_group.command("diff")
 @click.argument("left")
 @click.argument("right")
-@click.option(
-    "--manifest",
-    type=click.Path(path_type=Path),
-    default="yakbox.toml",
-    show_default=True,
-)
+@manifest_option
 @click.option("--target", default="default", show_default=True)
 def release_diff_command(
     left: str,
@@ -1314,11 +1454,17 @@ def release_diff_command(
 ) -> None:
     """Compare two release IDs or release.json paths."""
     try:
-        loaded = load_manifest(manifest)
-        release_root = loaded.target(target).output_root / "release"
-        left_path = _release_manifest_path(left, release_root)
-        right_path = _release_manifest_path(right, release_root)
-        result = diff_releases(left_path, right_path)
+        edition = find_target(load_release_targets(manifest), target)
+        release_root = edition.output_root / "release"
+        left_path = _release_manifest_path(
+            resolve_release_id(manifest, target, left), release_root
+        )
+        right_path = _release_manifest_path(
+            resolve_release_id(manifest, target, right), release_root
+        )
+        result = diff_releases(
+            left_path, right_path, legacy_m4b_bitrate=edition.m4b_bitrate
+        )
     except (YakboxError, OSError) as error:
         _fail(error)
     _emit(
@@ -1335,15 +1481,12 @@ def release_diff_command(
 
 
 @main.command("status")
-@click.argument("manifest", type=click.Path(path_type=Path), default="yakbox.toml")
+@manifest_option
 @click.option("--target", default="default", show_default=True)
 @click.option(
     "--watch",
     is_flag=True,
     help="Refresh build progress every two seconds until Ctrl+C.",
-)
-@click.option(
-    "--latest", is_flag=True, help="Return only the newest target run summary."
 )
 @click.option(
     "--limit", type=click.IntRange(min=1), help="Return at most this many target runs."
@@ -1354,102 +1497,152 @@ def release_diff_command(
     help="Refresh watch mode at this interval in seconds (default: 2).",
 )
 @click.option(
-    "--exit-when-done",
-    is_flag=True,
-    help="Stop watching when the latest run finishes; exit 1 if it did not complete.",
-)
-@click.option(
     "--timings", is_flag=True, help="Show stage and chapter time for saved runs."
 )
-def status_command(  # noqa: PLR0917 - Click injects one parameter per CLI option.
+def status_command(  # noqa: PLR0917 - Click supplies the callback parameters
     manifest: Path,
     target: str,
     watch: bool,
-    latest: bool,
     limit: int | None,
     interval: float | None,
-    exit_when_done: bool,
     timings: bool,
 ) -> None:
     """Show run and managed-artifact status."""
     if watch and (_context().json_output or _context().quiet):
         raise click.UsageError("--watch cannot be combined with --json or --quiet")
-    if latest and limit is not None:
-        raise click.UsageError("--latest and --limit are mutually exclusive")
-    if watch and (latest or limit is not None or timings):
-        raise click.UsageError(
-            "--latest, --limit, and --timings cannot be combined with --watch"
-        )
-    if not watch and (interval is not None or exit_when_done):
-        raise click.UsageError("--interval and --exit-when-done require --watch")
+    if watch and (limit is not None or timings):
+        raise click.UsageError("--limit and --timings cannot be combined with --watch")
+    if not watch and interval is not None:
+        raise click.UsageError("--interval requires --watch")
     if interval is not None and not math.isfinite(interval):
         raise click.BadParameter("must be finite", param_hint="--interval")
     try:
-        loaded = load_manifest(manifest)
-        loaded.target(target)
+        manifest = manifest.expanduser().resolve()
+        edition = find_target(load_release_targets(manifest), target)
         if watch:
-            succeeded = watch_status(
-                loaded.root,
+            watch_status(
+                manifest.parent,
                 target,
                 console,
                 interval=interval if interval is not None else 2,
-                exit_when_done=exit_when_done,
             )
-            if not succeeded:
-                raise click.exceptions.Exit(1)
             return
         runs = read_run_history(
-            loaded.root,
+            manifest.parent,
             target,
-            limit=1 if latest or (timings and limit is None) else limit,
+            limit=limit or 1,
         )
         extra, detail = _saved_status_details(
-            loaded, target=target, runs=runs, latest=latest, timings=timings
+            manifest, target=target, runs=runs, timings=timings
         )
-        inventory = inventory_artifacts(loaded.target(target).output_root)
+        inventory = inventory_artifacts(edition.output_root)
+        current, summary = current_status(manifest, target)
     except (YakboxError, OSError, json.JSONDecodeError) as error:
         _fail(error)
-    _emit(
-        {
-            "runs": runs,
-            **extra,
-            "managed_artifacts": len(inventory.records),
-            "managed_bytes": inventory.managed_bytes,
-            "unknown_files": [str(path) for path in inventory.unknown_files],
-        },
-        f"{len(runs)} run(s), {len(inventory.records)} managed artifact(s), "
-        f"{inventory.managed_bytes} bytes" + (f"\n{detail}" if detail else ""),
-        soft_wrap=bool(detail),
+    _emit_build(
+        _BuildOutput(
+            {
+                "runs": runs,
+                **current,
+                **extra,
+                "managed_artifacts": len(inventory.records),
+                "managed_bytes": inventory.managed_bytes,
+                "unknown_files": [str(path) for path in inventory.unknown_files],
+            },
+            f"{summary}\n{len(runs)} saved run(s), "
+            f"{len(inventory.records)} managed artifact(s), "
+            f"{inventory.managed_bytes} bytes" + (f"\n{detail}" if detail else ""),
+            int("readiness_error" in current),
+        )
     )
 
 
 def _saved_status_details(
-    manifest: AudiobookManifest,
+    manifest: Path,
     *,
     target: str,
     runs: tuple[dict[str, object], ...],
-    latest: bool,
     timings: bool,
 ) -> tuple[dict[str, object], str]:
     extra: dict[str, object] = {}
     lines = []
+    if len(runs) > 1:
+        lines.extend(f"{run['run_id']} · {run['status']}" for run in runs)
     if timings:
-        reports, message = status_timings(manifest.root, runs)
+        reports, message = status_timings(manifest.parent, runs)
         extra["timings"] = reports
         lines.append(message)
-    if latest and runs and runs[0].get("status") == "failed":
-        failures, message = status_failures(
-            manifest.root, manifest.path, target, runs[0]
-        )
+    if runs and runs[0].get("status") == "failed":
+        failures, message = status_failures(manifest.parent, manifest, target, runs[0])
         extra["failures"] = failures
         lines.append(message)
     return extra, "\n".join(lines)
 
 
-@main.command("explain")
-@click.argument("manifest", type=click.Path(path_type=Path), default="yakbox.toml")
+@main.command("wait", short_help="Wait for a specific build to finish.")
+@manifest_option
+@click.argument("run_id", required=False)
+@click.option(
+    "--next",
+    "next_run",
+    is_flag=True,
+    help="Wait for a run started after this command.",
+)
+@click.option("--target", help="Select the target. With --next, defaults to default.")
+@click.option(
+    "--timeout",
+    type=click.FloatRange(min=0, min_open=True),
+    default=3600.0,
+    help="Stop waiting after this many seconds.",
+)
+@click.option(
+    "--interval",
+    type=click.FloatRange(min=0, min_open=True),
+    default=2.0,
+    help="Check progress at this interval in seconds.",
+)
+def wait_command(
+    *,
+    manifest: Path,
+    run_id: str | None,
+    next_run: bool,
+    target: str | None,
+    timeout: float,
+    interval: float,
+) -> None:
+    """Wait for one build and return its final state."""
+    if (run_id is not None) == next_run:
+        raise click.UsageError("Supply RUN_ID or --next")
+    if not math.isfinite(timeout) or not math.isfinite(interval):
+        raise click.UsageError("--timeout and --interval must be finite")
+    try:
+        loaded = load_manifest(manifest)
+        if next_run and target is None:
+            target = "default"
+        if target is not None:
+            loaded.target(target)
+        progress = wait_for_run(
+            loaded.root,
+            target,
+            run_id,
+            timeout=timeout,
+            interval=interval,
+        )
+    except (YakboxError, OSError, ValueError) as error:
+        _fail(error)
+    _emit_build(
+        _BuildOutput(
+            run_status(progress),
+            f"Run {progress.run_id} · {progress.state}",
+            int(progress.state != "complete"),
+        )
+    )
+
+
+@project_group.command("explain")
+@manifest_option
 @click.option("--target", default="default", show_default=True)
-@click.option("--chapter", "--chapters")
+@click.option("--chapter")
 @click.option("--artifact")
 def explain_command(
     manifest: Path, target: str, chapter: str | None, artifact: str | None
@@ -1513,8 +1706,12 @@ def explain_command(
     )
 
 
-@main.command("doctor")
-@click.argument("manifest", required=False, type=click.Path(path_type=Path))
+@main.command("doctor", short_help="Check installation and device readiness.")
+@click.option(
+    "--manifest",
+    type=click.Path(path_type=Path, dir_okay=False),
+    help="Include diagnostics for this project.",
+)
 @click.option("--target")
 @click.option("--backend")
 @click.option("--deep", is_flag=True)
@@ -1525,7 +1722,7 @@ def explain_command(
     is_flag=True,
     help="Check the local MLX Whisper package and pinned model.",
 )
-def doctor_command(  # noqa: PLR0917 - Click injects CLI parameters.
+def doctor_command(  # noqa: PLR0917 - Click supplies the callback parameters
     manifest: Path | None,
     target: str | None,
     backend: str | None,
@@ -1534,6 +1731,13 @@ def doctor_command(  # noqa: PLR0917 - Click injects CLI parameters.
     strict: bool,
 ) -> None:
     """Run read-only installation and workspace diagnostics."""
+    if manifest is None:
+        closest = discover_manifest(Path.cwd())
+        manifest = closest if closest.is_file() else None
+    if target is not None and manifest is None:
+        raise click.UsageError(
+            "--target requires a project. Pass --manifest or run inside a book."
+        )
     try:
         report = asyncio.run(
             run_doctor(
@@ -1557,11 +1761,18 @@ def doctor_command(  # noqa: PLR0917 - Click injects CLI parameters.
             status="ok" if accepted else "partial_failure",
             exit_code=0 if accepted else 1,
         )
-    elif not _context().quiet:
+    elif not _context().quiet or not accepted:
         table = Table("Check", "Status", "Summary", "Action")
         for item in report.diagnostics:
-            table.add_row(item.id, item.status.value, item.summary, item.action or "")
-        console.print(table)
+            if (
+                item.status is DiagnosticStatus.FAIL
+                or (strict and item.status is DiagnosticStatus.WARN)
+                or not _context().quiet
+            ):
+                table.add_row(
+                    item.id, item.status.value, item.summary, item.action or ""
+                )
+        (console if accepted else error_console).print(table)
     if not accepted:
         raise click.exceptions.Exit(1)
 
@@ -1572,7 +1783,7 @@ def artifacts_group() -> None:
 
 
 @artifacts_group.command("list")
-@click.argument("manifest", type=click.Path(path_type=Path), default="yakbox.toml")
+@manifest_option
 @click.option("--target", default="default")
 @click.option("--kind", type=click.Choice([item.value for item in ArtifactKind]))
 @click.option(
@@ -1607,7 +1818,7 @@ def artifacts_list_command(
 
 
 @artifacts_group.command("usage")
-@click.argument("manifest", type=click.Path(path_type=Path), default="yakbox.toml")
+@manifest_option
 @click.option("--target", default="default")
 def artifacts_usage_command(manifest: Path, target: str) -> None:
     loaded = _manifest(manifest)
@@ -1628,7 +1839,7 @@ def artifacts_cache_group() -> None:
 
 
 @artifacts_cache_group.command("list")
-@click.argument("manifest", type=click.Path(path_type=Path), default="yakbox.toml")
+@manifest_option
 def artifacts_cache_list_command(manifest: Path) -> None:
     loaded = _manifest(manifest)
     inventory = inventory_synthesis_cache(loaded.root)
@@ -1641,7 +1852,7 @@ def artifacts_cache_list_command(manifest: Path) -> None:
 
 @artifacts_cache_group.command("inspect")
 @click.argument("fingerprint")
-@click.argument("manifest", type=click.Path(path_type=Path), default="yakbox.toml")
+@manifest_option
 def artifacts_cache_inspect_command(fingerprint: str, manifest: Path) -> None:
     """Show privacy-safe request metadata for one cache entry."""
     loaded = _manifest(manifest)
@@ -1661,7 +1872,7 @@ def artifacts_cache_inspect_command(fingerprint: str, manifest: Path) -> None:
 
 @artifacts_cache_group.command("why-miss")
 @click.argument("chunk_id")
-@click.argument("manifest", type=click.Path(path_type=Path), default="yakbox.toml")
+@manifest_option
 @click.option("--target", default="default", show_default=True)
 def artifacts_cache_why_miss_command(
     chunk_id: str,
@@ -1685,7 +1896,7 @@ def artifacts_cache_why_miss_command(
 
 
 @artifacts_cache_group.command("clean")
-@click.argument("manifest", type=click.Path(path_type=Path), default="yakbox.toml")
+@manifest_option
 @click.option("--max-age-days", type=click.IntRange(min=0))
 @click.option("--max-bytes", type=click.IntRange(min=0))
 @click.option("--apply", "apply_changes", is_flag=True)
@@ -1722,7 +1933,7 @@ def artifacts_cache_clean_command(
 
 
 @artifacts_group.command("verify")
-@click.argument("manifest", type=click.Path(path_type=Path), default="yakbox.toml")
+@manifest_option
 @click.option("--target", default="default")
 @click.option(
     "--repair-metadata",
@@ -1771,14 +1982,34 @@ def artifacts_verify_command(
         raise click.exceptions.Exit(1)
 
 
+@artifacts_group.command("inspect")
+@manifest_option
+@click.option("--target", default="default")
+def artifacts_inspect_command(manifest: Path, target: str) -> None:
+    """Show audio properties for this project's managed files."""
+    try:
+        loaded = load_manifest(manifest)
+        inventory = inventory_artifacts(loaded.target(target).output_root)
+    except (YakboxError, OSError) as error:
+        _fail(error)
+    _inspect_files(
+        tuple(
+            record.path
+            for record in inventory.records
+            if record.media_type and record.media_type.startswith("audio/")
+        ),
+        verify=False,
+    )
+
+
 @artifacts_group.command("clean")
-@click.argument("manifest", type=click.Path(path_type=Path), default="yakbox.toml")
+@manifest_option
 @click.option("--target", default="default")
 @click.option("--kind", type=click.Choice([item.value for item in ArtifactKind]))
 @click.option("--older-than", type=click.IntRange(min=0))
 @click.option("--keep-runs", type=click.IntRange(min=0))
 @click.option("--apply", "apply_plan", is_flag=True)
-def artifacts_clean_command(  # noqa: PLR0917 - Click injects CLI parameters.
+def artifacts_clean_command(  # noqa: PLR0917 - Click supplies the callback parameters
     manifest: Path,
     target: str,
     kind: str | None,
@@ -1839,7 +2070,7 @@ def artifacts_trash_group() -> None:
 
 
 @artifacts_trash_group.command("list")
-@click.argument("manifest", type=click.Path(path_type=Path), default="yakbox.toml")
+@manifest_option
 def artifacts_trash_list_command(manifest: Path) -> None:
     loaded = _manifest(manifest)
     trash = loaded.root / ".yakbox" / "trash"
@@ -1853,7 +2084,7 @@ def artifacts_trash_list_command(manifest: Path) -> None:
 
 @artifacts_trash_group.command("restore")
 @click.argument("cleanup_id")
-@click.argument("manifest", type=click.Path(path_type=Path), default="yakbox.toml")
+@manifest_option
 @click.option(
     "--path",
     "relative_path",
@@ -1886,7 +2117,7 @@ def artifacts_trash_restore_command(
 
 @artifacts_trash_group.command("purge")
 @click.argument("cleanup_id", required=False)
-@click.argument("manifest", type=click.Path(path_type=Path), default="yakbox.toml")
+@manifest_option
 @click.option(
     "--all",
     "purge_all",
@@ -1913,7 +2144,7 @@ def artifacts_trash_purge_command(
     _emit({"purged": count}, f"Permanently removed {count} quarantine entrie(s)")
 
 
-@main.command("tts")
+@audio_group.command("speak")
 @click.argument("text", required=False)
 @text_file_option
 @click.option("--backend")
@@ -1954,14 +2185,14 @@ def artifacts_trash_purge_command(
     show_default=True,
     help="Change the playback tempo while preserving pitch.",
 )
-def tts_command(  # noqa: PLR0917 - Click injects CLI parameters.
+def tts_command(  # noqa: PLR0917 - Click supplies the callback parameters
     text: str | None,
     text_file: Path | None,
     backend: str | None,
     voice: str,
     profile: str | None,
     out: Path,
-    output_format: str,
+    output_format: str | None,
     overwrite: bool,
     variant: str,
     model_directory: Path | None,
@@ -1972,13 +2203,15 @@ def tts_command(  # noqa: PLR0917 - Click injects CLI parameters.
     speed: float,
 ) -> None:
     """Synthesize a single text using the shared speech service."""
+    if profile is not None and manifest is None:
+        manifest = discover_manifest(Path.cwd())
+        if not manifest.is_file():
+            raise click.UsageError(
+                "--profile requires a project. Pass --manifest or run inside a book."
+            )
+    out, output_format = resolve_audio_output(out, output_format)
     content = _read_text(text, text_file)
     format_value = AudioFormat(output_format)
-    if format_value is AudioFormat.MP3 and (
-        click.get_current_context().get_parameter_source("out")
-        is click.core.ParameterSource.DEFAULT
-    ):
-        out = out.with_suffix(".mp3")
     try:
         options = ChatterboxSynthesisOptions(
             variant=variant,
@@ -2050,18 +2283,18 @@ def _validate_profile_tts_options(
         or voice_source is click.core.ParameterSource.COMMANDLINE
     ):
         raise click.UsageError(
-            "--manifest supplies the backend, voice, and model settings"
+            "The project profile supplies the backend, voice, and model settings"
         )
 
 
-@main.command("vc")
+@audio_group.command("convert")
 @click.argument("input_audio", type=click.Path(exists=True, path_type=Path))
 @click.option("--backend", default="local", show_default=True)
 @click.option("--voice", default="narrator", show_default=True)
 @click.option("--profile")
 @click.option("--reference-audio", type=click.Path(exists=True, path_type=Path))
 @audio_output_options("converted.wav", include_format=False)
-def vc_command(  # noqa: PLR0917 - Click injects one parameter per CLI option.
+def vc_command(  # noqa: PLR0917 - Click supplies the callback parameters
     input_audio: Path,
     backend: str,
     voice: str,
@@ -2071,6 +2304,7 @@ def vc_command(  # noqa: PLR0917 - Click injects one parameter per CLI option.
     overwrite: bool,
 ) -> None:
     """Transform an audio file using a shared transformation service."""
+    out, _ = resolve_audio_output(out, None, allowed=("wav",))
     try:
         artifact = asyncio.run(
             _direct_vc(
@@ -2088,7 +2322,7 @@ def vc_command(  # noqa: PLR0917 - Click injects one parameter per CLI option.
     _emit(_artifact_value(artifact), f"Wrote {artifact.path}")
 
 
-@main.command("batch")
+@audio_group.command("batch")
 @click.argument("script_file", type=click.Path(exists=True, path_type=Path))
 @click.option("--backend")
 @click.option("--voice", default="narrator")
@@ -2159,7 +2393,7 @@ def local_batch_command(
     )
 
 
-@main.command("join")
+@audio_group.command("join")
 @click.argument(
     "clips",
     nargs=-1,
@@ -2179,6 +2413,7 @@ def local_batch_command(
 )
 def join_command(clips: tuple[Path, ...], out: Path, overwrite: bool) -> None:
     """Join standalone PCM WAV clips in the given order."""
+    out, _ = resolve_audio_output(out, None, allowed=("wav",))
     try:
         joined = join_clips(clips, out, overwrite=overwrite)
     except (YakboxError, OSError) as error:
@@ -2189,7 +2424,7 @@ def join_command(clips: tuple[Path, ...], out: Path, overwrite: bool) -> None:
     )
 
 
-@main.command("clip")
+@audio_group.command("clip")
 @click.argument("source", type=click.Path(exists=True, dir_okay=False, path_type=Path))
 @click.option("--start", required=True, help="Start in seconds, MM:SS, or HH:MM:SS.")
 @click.option("--end", required=True, help="End in seconds, MM:SS, or HH:MM:SS.")
@@ -2205,6 +2440,7 @@ def clip_command(
     *, source: Path, start: str, end: str, out: Path, overwrite: bool, fade_ms: int
 ) -> None:
     """Extract a timestamp range from a PCM WAV recording."""
+    out, _ = resolve_audio_output(out, None, allowed=("wav",))
     try:
         result = clip_wav(
             source,
@@ -2222,92 +2458,55 @@ def clip_command(
     )
 
 
-@main.command("verify")
+@audio_group.command("verify")
 @click.argument(
-    "audio", nargs=-1, required=True, type=click.Path(exists=True, path_type=Path)
+    "paths",
+    nargs=-1,
+    required=True,
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
 )
-def verify_command(audio: tuple[Path, ...]) -> None:
-    """Inspect local audio files."""
+def verify_command(paths: tuple[Path, ...]) -> None:
+    """Fail if any file is unsuitable for audiobook production."""
+    _inspect_files(paths, verify=True)
+
+
+def _inspect_files(paths: tuple[Path, ...], *, verify: bool) -> None:
     try:
-        reports = [inspect_audio(path).to_dict() for path in audio]
-    except YakboxError as error:
+        reports = [inspect_audio(path) for path in paths]
+    except (YakboxError, OSError) as error:
         _fail(error)
-    _emit({"inspections": reports}, f"Verified {len(reports)} file(s)")
-
-
-@main.command("models")
-@click.option(
-    "--record",
-    type=click.Path(exists=True, file_okay=False, path_type=Path),
-    help="Record a trusted local Chatterbox snapshot.",
-)
-@click.option(
-    "--verify",
-    type=click.Path(exists=True, file_okay=False, path_type=Path),
-    help="Verify a previously recorded local snapshot.",
-)
-@click.option(
-    "--variant",
-    type=click.Choice(VARIANTS),
-    default="original",
-    help="Select the model snapshot variant.",
-)
-@click.option("--repository", help="Record the source Hugging Face owner/name.")
-@click.option("--revision", help="Record the full immutable source commit.")
-@click.option(
-    "--license",
-    "license_id",
-    type=click.Choice(("MIT", "Apache-2.0")),
-    help="Record the reviewed model license; required for MLX conversions.",
-)
-@click.option(
-    "--profile-snippet",
-    metavar="NAME",
-    help="With --verify, print a TOML profile with this name.",
-)
-def models_command(
-    *,
-    record: Path | None,
-    verify: Path | None,
-    variant: str,
-    repository: str | None,
-    revision: str | None,
-    license_id: str | None,
-    profile_snippet: str | None,
-) -> None:
-    """Report local model-package availability without loading models."""
-    if profile_snippet is not None and (verify is None or not profile_snippet.strip()):
-        raise click.UsageError("--profile-snippet needs a name and --verify")
-    if record is not None and verify is not None:
-        raise click.UsageError("Choose --record or --verify")
-    if record is not None or verify is not None:
-        try:
-            if record is not None:
-                if repository is None or revision is None:
-                    raise click.UsageError(
-                        "--record requires --repository and --revision"
-                    )
-                value = record_snapshot(
-                    record,
-                    variant=variant,
-                    repository=repository,
-                    revision=revision,
-                    license_id=license_id,
-                )
-            elif verify is not None:
-                value = verify_snapshot(verify, variant=variant)
-        except (YakboxError, OSError) as error:
-            _fail(error)
-        message = f"Verified {variant} snapshot: {value['fingerprint']}"
-        if profile_snippet is not None and verify is not None:
-            message = _model_profile_snippet(profile_snippet, verify.resolve(), value)
-            value = {**value, "profile_snippet": message}
-        _emit(value, message, soft_wrap=profile_snippet is not None)
-        return
-    if repository is not None or revision is not None or license_id is not None:
-        raise click.UsageError(
-            "--repository, --revision, and --license require --record"
+    lines = []
+    for report in reports:
+        validity = "PASS" if report.valid else "FAIL"
+        lines.append(
+            f"{report.path} · {validity} · {report.duration_seconds:.2f}s · "
+            f"{report.format_name}/{report.codec} · "
+            f"{report.sample_rate} Hz · {report.channels} channel(s)"
         )
+        lines.extend(f"  {issue}" for issue in report.issues)
+    exit_code = int(verify and any(not report.valid for report in reports))
+    _emit_build(
+        _BuildOutput(
+            {"inspections": [report.to_dict() for report in reports]},
+            "\n".join(lines) or "No managed audio files",
+            exit_code,
+        )
+    )
+
+
+@setup_group.group("models")
+def models_group() -> None:
+    """Install and verify local speech and analysis models."""
+
+
+@models_group.group("chatterbox")
+def chatterbox_models_group() -> None:
+    """Check Chatterbox availability and manage recorded snapshots."""
+
+
+@chatterbox_models_group.command("status")
+def chatterbox_status_command() -> None:
+    """Report whether Chatterbox is installed without loading it."""
     available = importlib.util.find_spec("chatterbox") is not None
     _emit(
         {"chatterbox_installed": available},
@@ -2315,7 +2514,80 @@ def models_command(
     )
 
 
-@main.group("backends")
+@chatterbox_models_group.command("record")
+@click.argument(
+    "directory", type=click.Path(exists=True, file_okay=False, path_type=Path)
+)
+@click.option(
+    "--variant",
+    type=click.Choice(VARIANTS),
+    default="original",
+    help="Select the snapshot variant.",
+)
+@click.option(
+    "--repository", required=True, help="Record the source Hugging Face owner/name."
+)
+@click.option(
+    "--revision", required=True, help="Record the full immutable source commit."
+)
+@click.option(
+    "--license",
+    "license_id",
+    type=click.Choice(("MIT", "Apache-2.0")),
+    help="Record the reviewed license. Required for MLX conversions.",
+)
+def chatterbox_record_command(
+    directory: Path,
+    variant: str,
+    repository: str,
+    revision: str,
+    license_id: str | None,
+) -> None:
+    """Record the provenance of a trusted local Chatterbox snapshot."""
+    try:
+        value = record_snapshot(
+            directory,
+            variant=variant,
+            repository=repository,
+            revision=revision,
+            license_id=license_id,
+        )
+    except (YakboxError, OSError) as error:
+        _fail(error)
+    _emit(value, f"Recorded {variant} snapshot {value['fingerprint']}")
+
+
+@chatterbox_models_group.command("verify")
+@click.argument(
+    "directory", type=click.Path(exists=True, file_okay=False, path_type=Path)
+)
+@click.option(
+    "--variant",
+    type=click.Choice(VARIANTS),
+    default="original",
+    help="Select the snapshot variant.",
+)
+@click.option(
+    "--profile-snippet", metavar="NAME", help="Print a TOML profile with this name."
+)
+def chatterbox_verify_command(
+    directory: Path, variant: str, profile_snippet: str | None
+) -> None:
+    """Verify a recorded Chatterbox snapshot."""
+    if profile_snippet is not None and not profile_snippet.strip():
+        raise click.BadParameter("must not be blank", param_hint="--profile-snippet")
+    try:
+        value = verify_snapshot(directory, variant=variant)
+    except (YakboxError, OSError) as error:
+        _fail(error)
+    if profile_snippet is not None:
+        message = _model_profile_snippet(profile_snippet, directory.resolve(), value)
+        _emit({**value, "profile_snippet": message}, message, soft_wrap=True)
+    else:
+        _emit(value, f"Verified {variant} snapshot {value['fingerprint']}")
+
+
+@setup_group.group("backends")
 def backends_group() -> None:
     """Inspect available speech backends."""
 
@@ -2351,13 +2623,13 @@ def backends_capabilities_command(name: str) -> None:
     _emit(asdict(capabilities), str(capabilities))
 
 
-@main.group("shards")
+@project_group.group("shards")
 def shards_group() -> None:
     """Export and verify deterministic build shards."""
 
 
 @shards_group.command("export")
-@click.argument("manifest", type=click.Path(path_type=Path), default="yakbox.toml")
+@manifest_option
 @click.option("--target", default="default", show_default=True)
 @click.option("--count", type=click.IntRange(min=1), required=True)
 @click.option(
@@ -2386,7 +2658,7 @@ def shards_export_command(
 
 
 @shards_group.command("verify")
-@click.argument("manifest", type=click.Path(path_type=Path), default="yakbox.toml")
+@manifest_option
 @click.argument(
     "shard_files", nargs=-1, required=True, type=click.Path(exists=True, path_type=Path)
 )
@@ -2483,7 +2755,7 @@ def _read_text(text: str | None, text_file: Path | None) -> str:
     if text_file is not None:
         try:
             if str(text_file) == "-":
-                return sys.stdin.read()
+                return cast(TextIO, sys.stdin).read()
             return text_file.read_text(encoding="utf-8")
         except UnicodeError as error:
             raise click.BadParameter(
@@ -2531,7 +2803,7 @@ def _emit(
     value: dict[str, object],
     message: str,
     *,
-    status: str = "ok",
+    status: OutputStatus = "ok",
     exit_code: int = 0,
     soft_wrap: bool = False,
 ) -> None:
@@ -2545,6 +2817,8 @@ def _emit(
             "data": value,
         }
         click.echo(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+    elif message and exit_code:
+        error_console.print(message, soft_wrap=True, markup=False)
     elif not context.quiet and message:
         console.print(message, soft_wrap=soft_wrap, markup=not soft_wrap)
 
@@ -2554,7 +2828,7 @@ def _emit_bootstrap_error(
     code: str,
     message: str,
     exit_code: int,
-    status: str = "error",
+    status: Literal["error", "aborted"] = "error",
     command: str | None = None,
 ) -> NoReturn:
     click.echo(
@@ -2611,8 +2885,8 @@ def _fail(error: Exception) -> NoReturn:
     raise click.ClickException(message)
 
 
-def _command_identifier() -> str:
-    context = click.get_current_context(silent=True)
+def _command_identifier(context: click.Context | None = None) -> str:
+    context = context or click.get_current_context(silent=True)
     names: list[str] = []
     while context is not None and context.parent is not None:
         if context.info_name:
@@ -2621,17 +2895,9 @@ def _command_identifier() -> str:
     return " ".join(reversed(names)) or "unknown"
 
 
-def _command_hint(arguments: Sequence[str]) -> str:
-    command: click.Command = main
-    names: list[str] = []
-    for argument in arguments:
-        if not isinstance(command, click.Group):
-            break
-        child = command.commands.get(argument)
-        if child is not None:
-            names.append(argument)
-            command = child
-    return " ".join(names) or "unknown"
+def _usage_command(error: click.ClickException, invocation: _Invocation) -> str:
+    context = error.ctx if isinstance(error, click.UsageError) else None
+    return _command_identifier(context or invocation.context)
 
 
 def _artifact_value(artifact: SpeechArtifact) -> dict[str, object]:
@@ -2665,12 +2931,55 @@ def _module(name: str) -> bool:
     return importlib.util.find_spec(name) is not None
 
 
-register_dialogue_commands(main, emit=_emit, fail=_fail)
-register_migration_commands(main, emit=_emit, fail=_fail)
+def _configure_output_options(group: click.Group) -> None:
+    for command in group.commands.values():
+        command.params.extend(
+            click.Option(
+                flags,
+                is_flag=True,
+                expose_value=False,
+                callback=_enable_output_option,
+                help=description,
+            )
+            for flags, description in (
+                (["--json", "json_output"], "Emit versioned JSON."),
+                (["--quiet", "-q"], "Suppress non-error output."),
+                (["--no-color"], "Disable color output."),
+            )
+        )
+        if isinstance(command, click.Group):
+            _configure_output_options(command)
+
+
+def _enable_output_option(
+    ctx: click.Context,
+    parameter: click.Parameter,
+    value: bool,
+) -> None:
+    invocation = _INVOCATION_CONTEXT.get()
+    if invocation is not None:
+        invocation.context = ctx
+    root = ctx.find_root()
+    context = root.obj
+    if not value or not isinstance(context, Context):
+        return
+    if parameter.name == "no_color":
+        console.no_color = error_console.no_color = True
+        return
+    if parameter.name is not None:
+        setattr(context, parameter.name, True)
+        root.params[parameter.name] = True
+
+
+register_dialogue_commands(project_group, emit=_emit, fail=_fail)
+register_migration_commands(project_group, emit=_emit, fail=_fail)
 register_queue_commands(main, emit=_emit, fail=_fail)
 register_repair_commands(main, emit=_emit, fail=_fail)
-register_runtime_commands(main, emit=_emit, fail=_fail)
-register_whisper_commands(main, emit=_emit, fail=_fail)
-register_workspace_commands(main, emit=_emit, fail=_fail)
+register_runtime_commands(setup_group, emit=_emit, fail=_fail)
+register_whisper_commands(audio_group, models_group, emit=_emit, fail=_fail)
+register_workspace_commands(
+    main, setup_group, emit=partial(_emit, soft_wrap=True), fail=_fail
+)
+_configure_output_options(main)
 configure_cli_help(main)
 configure_cli_completion(main)

@@ -38,7 +38,7 @@ class AudioInspection:
 
     def to_dict(self, *, root: Path | None = None) -> dict[str, object]:
         """Serialize the inspection using its versioned JSON contract."""
-        value = asdict(self)
+        value = asdict(self, dict_factory=dict[str, object])
         value.update(runtime_metadata("audio-inspection"))
         value["path"] = (
             self.path.relative_to(root).as_posix()

@@ -6,7 +6,7 @@ from pathlib import Path
 
 from yakbox._files import atomic_write_json, sha256_file
 from yakbox.audiobook.planner import BuildPlan, shard_plan
-from yakbox.contracts import runtime_metadata
+from yakbox.contracts import is_schema_version, runtime_metadata
 from yakbox.errors import BuildError
 
 
@@ -81,31 +81,37 @@ def verify_shard_manifests(
         raise BuildError("Shard manifests are not compatible")
     expected_count = shards[0].count
     indexes = {shard.index for shard in shards}
-    if indexes != set(range(1, expected_count + 1)):
+    if len(shards) != expected_count or indexes != set(range(1, expected_count + 1)):
         raise BuildError("Shard manifest set is incomplete")
     node_ids = [node_id for shard in shards for node_id in shard.node_ids]
     if len(node_ids) != len(set(node_ids)):
         raise BuildError("Shard manifests contain duplicate nodes")
     for shard in shards:
         for artifact in shard.artifact_paths:
-            metadata = artifact.with_suffix(f"{artifact.suffix}.artifact.json")
-            if not artifact.is_file() or not metadata.is_file():
-                raise BuildError(f"Shard artifact is incomplete: {artifact}")
-            try:
-                raw = json.loads(metadata.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError) as error:
-                raise BuildError(f"Invalid artifact manifest {metadata}") from error
-            if raw.get("sha256") != sha256_file(artifact):
-                raise BuildError(f"Shard artifact digest mismatch: {artifact}")
+            _verify_shard_artifact(artifact)
     return tuple(sorted(shards, key=lambda shard: shard.index))
+
+
+def _verify_shard_artifact(artifact: Path) -> None:
+    metadata = artifact.with_suffix(f"{artifact.suffix}.artifact.json")
+    if not artifact.is_file() or not metadata.is_file():
+        raise BuildError(f"Shard artifact is incomplete: {artifact}")
+    try:
+        raw = json.loads(metadata.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise BuildError(f"Invalid artifact manifest {metadata}") from error
+    if not isinstance(raw, dict):
+        raise BuildError(f"Invalid artifact manifest {metadata}")
+    if raw.get("sha256") != sha256_file(artifact):
+        raise BuildError(f"Shard artifact digest mismatch: {artifact}")
 
 
 def _load_shard(path: Path, *, root: Path) -> ShardManifest:
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
         raise BuildError(f"Cannot read shard manifest {path}: {error}") from error
-    if not isinstance(raw, dict) or raw.get("schema_version") != 1:
+    if not isinstance(raw, dict) or not is_schema_version(raw.get("schema_version")):
         raise BuildError(f"Unsupported shard manifest {path}")
     node_ids = raw.get("node_ids")
     artifact_paths = raw.get("artifact_paths")
@@ -124,6 +130,6 @@ def _load_shard(path: Path, *, root: Path) -> ShardManifest:
 
 def _required_int(raw: dict[str, object], key: str) -> int:
     value = raw.get(key)
-    if not isinstance(value, int):
+    if type(value) is not int:
         raise BuildError(f"Shard field {key!r} must be an integer")
     return value

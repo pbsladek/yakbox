@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import override
+
 import click
 
 COMMAND_HELP = {
@@ -13,10 +15,10 @@ COMMAND_HELP = {
     "artifacts trash list": "List quarantined cleanup entries available to restore.",
     "artifacts trash restore": "Restore one quarantined cleanup entry safely.",
     "artifacts trash purge": "Permanently delete selected quarantined entries.",
-    "backends list": "Report configured speech backends and availability.",
-    "backends capabilities": "Show the typed capabilities of one speech backend.",
-    "shards export": "Export deterministic build shards for distributed work.",
-    "shards verify": "Verify complete, non-overlapping build shard manifests.",
+    "setup backends list": "Report configured speech backends and availability.",
+    "setup backends capabilities": "Show the capabilities of one speech backend.",
+    "project shards export": "Export deterministic build shards for distributed work.",
+    "project shards verify": "Verify complete, non-overlapping build shard manifests.",
 }
 
 OPTION_HELP = {
@@ -27,11 +29,9 @@ OPTION_HELP = {
     "chapter": "Select one chapter ID, comma list, or supported chapter range.",
     "count": "Split the plan into this many deterministic shards.",
     "deep": "Inspect local runtime and device readiness without loading a model.",
-    "dry_run": "Validate and report planned work without writing output.",
     "from_stage": "Start at this build stage after verifying prerequisites.",
     "keep_runs": "Protect this many recent successful build runs from cleanup.",
     "kind": "Limit artifacts to this artifact-kind value.",
-    "manifest": "Use this audiobook manifest when comparing releases.",
     "max_age_days": "Select cache entries at least this many days old.",
     "max_bytes": "Reduce selected cache storage to at most this many bytes.",
     "no_progress": "Disable the interactive progress display on stderr.",
@@ -43,7 +43,6 @@ OPTION_HELP = {
     "profile": "Override the manifest's configured backend profile.",
     "profiles": "Render each named backend profile; the option may be repeated.",
     "reference_audio": "Use this authorized reference recording for voice cloning.",
-    "resume": "Resume an interrupted build when compatible journal state exists.",
     "sample_rate": "Request this output sample rate in hertz.",
     "target": "Select the named manifest build target.",
     "text": "Use this explicit text instead of selecting manuscript content.",
@@ -54,9 +53,85 @@ OPTION_HELP = {
 }
 
 OPTION_OVERRIDES = {
-    ("batch", "backend"): "Select fake or chatterbox-local.",
+    ("audio batch", "backend"): "Select fake or chatterbox-local.",
+    ("preview", "chapter"): "Preview one chapter by number, ID, or title.",
+    (
+        "audio compare",
+        "chapter",
+    ): "Compare voices on one chapter by number, ID, or title.",
     ("release diff", "target"): "Select the target within the supplied manifest.",
 }
+
+EXAMPLES = {
+    "audio": "yakbox audio inspect chapter.wav",
+    "artifacts": "yakbox artifacts verify",
+    "build": "yakbox build --chapter 1-3",
+    "plan": "yakbox plan --select changed",
+    "preview": "yakbox preview --chapter 1 --play",
+    "project": "yakbox project chapters",
+    "queue": "yakbox queue add --manifest my-book/yakbox.toml",
+    "release": "yakbox release publish --label 'First edition'",
+    "repair": "yakbox repair locate chapter-one 01:10",
+    "setup": "yakbox setup models whisper status",
+}
+
+_COMMAND_ORDER = {
+    "audio": ("speak", "compare", "inspect", "verify", "clip", "join"),
+    "project": ("chapters", "explain", "dialogue", "pronunciations"),
+    "release": ("check", "publish", "list", "export", "assemble"),
+    "setup": ("models", "runtime", "completion"),
+}
+
+_ADVANCED_BUILD_OPTIONS = {
+    "cache_only",
+    "from_stage",
+    "keep_going",
+    "media_jobs",
+    "memory_aware",
+    "no_progress",
+    "no_resume",
+    "profile",
+    "refresh_from",
+    "stage",
+    "through_stage",
+}
+
+
+class BuildHelpCommand(click.Command):
+    """Keep everyday selections separate from tuning and stage controls."""
+
+    @override
+    def format_options(
+        self, ctx: click.Context, formatter: click.HelpFormatter
+    ) -> None:
+        standard = []
+        advanced = []
+        for parameter in self.get_params(ctx):
+            if isinstance(parameter, click.Option) and (
+                entry := parameter.get_help_record(ctx)
+            ):
+                (
+                    advanced if parameter.name in _ADVANCED_BUILD_OPTIONS else standard
+                ).append(entry)
+        for title, entries in (
+            ("Options", standard),
+            ("Advanced build options", advanced),
+        ):
+            if entries:
+                with formatter.section(title):
+                    formatter.write_dl(entries)
+
+
+class TaskGroup(click.Group):
+    """List the most common commands first in each task group."""
+
+    @override
+    def list_commands(self, ctx: click.Context) -> list[str]:
+        names = super().list_commands(ctx)
+        order = _COMMAND_ORDER.get(self.name or "", ())
+        return [name for name in order if name in names] + [
+            name for name in names if name not in order
+        ]
 
 
 def configure_cli_help(root: click.Command) -> None:
@@ -64,8 +139,9 @@ def configure_cli_help(root: click.Command) -> None:
 
     def visit(command: click.Command, path: tuple[str, ...]) -> None:
         command_path = " ".join(path)
-        if path and not command.help:
-            command.help = COMMAND_HELP.get(command_path)
+        if example := EXAMPLES.get(command_path):
+            command.epilog = f"Example · {example}"
+        command.help = command.help or COMMAND_HELP.get(command_path)
         for parameter in command.params:
             if not isinstance(parameter, click.Option) or parameter.hidden:
                 continue

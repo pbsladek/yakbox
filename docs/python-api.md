@@ -148,6 +148,10 @@ Application functions: `load_manifest`, `normalize_sources`,
 `begin_repair_batch`, `stage_repair_batch_entry`, `load_repair_batch`,
 `finalize_repair_batch`, and `explain_synthesis_chunk`.
 
+Pass the target bitrate as `legacy_m4b_bitrate` to `diff_releases` when comparing
+snapshots that predate the saved M4B bitrate. With the default `None`, a missing
+bitrate compares as unknown.
+
 ## Direct speech services
 
 `open_configured_speech_backend` is the preferred factory because its typed

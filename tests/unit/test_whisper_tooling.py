@@ -9,13 +9,21 @@ from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import cast
+from unittest.mock import Mock, call
 
 import pytest
 from tests.schema_helpers import validate_contract
 from tests.support.alignment import make_whisper_alignment
 
+from yakbox import whisper_models
 from yakbox._files import sha256_file
 from yakbox.audio.crop import SpeechRegion
+from yakbox.errors import (
+    ArtifactError,
+    BackendUnavailableError,
+    BuildError,
+    ValidationError,
+)
 from yakbox.local_alignment import MlxWhisperAligner
 from yakbox.local_phoneme_alignment import (
     _ctc_forced_alignment,
@@ -47,7 +55,10 @@ from yakbox.whisper_models import model_status, require_model_path
 from yakbox.whisper_qa import (
     JoinSpecification,
     WhisperClipType,
+    _join_lexical_reasons,
+    classify_clip_type,
     evaluate_alignment,
+    inspect_join_signal,
     inspect_joins,
     verify_manuscript,
 )
@@ -1284,3 +1295,152 @@ def test_short_review_decision_is_bound_to_report_and_audio_hashes(
         encoding="utf-8"
     )
     assert discovered[0]["status"] == "pass"
+
+
+@pytest.mark.parametrize(
+    "files, issue",
+    [
+        ({}, "model_directory_empty"),
+        ({"weights.safetensors": b"weights"}, "config_missing"),
+        ({"config.json": b"[]", "weights.safetensors": b"weights"}, "config_invalid"),
+        ({"config.json": b"{", "weights.safetensors": b"weights"}, "config_invalid"),
+        ({"config.json": b"{}", "weights.safetensors": b""}, "model_file_incomplete"),
+        ({"config.json": b"{}"}, "weights_missing"),
+    ],
+)
+def test_whisper_refuses_incomplete_snapshots(
+    tmp_path: Path, files: dict[str, bytes], issue: str
+) -> None:
+    for name, content in files.items():
+        (tmp_path / name).write_bytes(content)
+    assert issue in model_status(str(tmp_path), None).issues
+    with pytest.raises(BackendUnavailableError, match=issue):
+        require_model_path(str(tmp_path), None)
+
+
+def test_whisper_explicit_install_checks_pinned_snapshot_offline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, revision = "example/whisper", "a" * 40
+    (tmp_path / "config.json").write_text("{}")
+    (tmp_path / "weights.safetensors").write_bytes(b"weights")
+    hub = Mock()
+    hub.snapshot_download.side_effect = [
+        FileNotFoundError(),
+        str(tmp_path),
+        str(tmp_path),
+    ]
+    monkeypatch.setattr(whisper_models, "_hub", lambda: hub)
+    monkeypatch.setattr(whisper_models.importlib.util, "find_spec", lambda _: object())
+    assert model_status(repo, None).issues == ("remote_revision_unpinned",)
+    with pytest.raises(BackendUnavailableError, match="pinned"):
+        whisper_models.install_model(repo, None)
+    with pytest.raises(BackendUnavailableError, match="not installed"):
+        require_model_path(repo, revision)
+    status = whisper_models.install_model(repo, revision)
+    assert status.verified and status.local_path == tmp_path
+    assert hub.snapshot_download.call_args_list == [
+        call(repo_id=repo, revision=revision, local_files_only=True),
+        call(repo_id=repo, revision=revision),
+        call(repo_id=repo, revision=revision, local_files_only=True),
+    ]
+    hub.snapshot_download.side_effect = OSError("offline")
+    with pytest.raises(BackendUnavailableError, match="Could not install"):
+        whisper_models.install_model(repo, revision)
+
+
+def test_phoneme_encoding_reports_first_unrepresentable_unicode_character() -> None:
+    vocab = {"ts": 1, "t": 2, "s": 3, "a": 4}
+    assert _target_tokens("ts_a", vocab) == (("ts", "a"), (1, 4))
+    with pytest.raises(BuildError, match=r"U\+0292"):
+        _target_tokens("ts_ʒa", vocab)
+    with pytest.raises(BuildError, match="no model phonemes"):
+        _target_tokens(" _ ", vocab)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("times", "window", "gap", "message"),
+    [
+        ([], 1.5, 0.1, "At least one join"),
+        ([1], 0, 0.1, "window must be positive"),
+        ([1], 1.5, -0.1, "gap cannot be negative"),
+        ([0], 1.5, 0.1, "outside the audio"),
+        ([0.8, 0.7], 1.5, 0.1, "strictly increasing"),
+    ],
+)
+async def test_join_inspection_validates_bounds_before_requesting_decode(
+    tmp_path: Path, times: list[float], window: float, gap: float, message: str
+) -> None:
+    audio = tmp_path / "audio.wav"
+    _write_join_wav(audio)
+    aligner = _FakeQaAligner(make_whisper_alignment("hello"))
+    with pytest.raises(ValidationError, match=message):
+        await inspect_joins(
+            audio,
+            tuple(JoinSpecification(v) for v in times),
+            model="test",
+            revision=None,
+            language="en",
+            window_seconds=window,
+            coalesce_gap_seconds=gap,
+            aligner=aligner,
+        )
+    assert not aligner.windows
+
+
+def test_join_signal_uses_unsigned_eight_bit_pcm_and_validates_frame_bounds(
+    tmp_path: Path,
+) -> None:
+    audio = tmp_path / "audio.wav"
+    with pytest.raises(ArtifactError, match="Cannot read PCM"):
+        inspect_join_signal(audio, at_seconds=0.1)
+    with wave.open(str(audio), "wb") as stream:
+        stream.setparams((1, 1, 1000, 0, "NONE", "not compressed"))
+        stream.writeframes(bytes([128]) * 100 + bytes([255]) * 100)
+    signal = inspect_join_signal(audio, at_seconds=0.1)
+    assert signal.silence_before_ms == 20
+    assert signal.sample_jump_ratio > 0.98
+    with pytest.raises(ValidationError, match="outside the PCM samples"):
+        inspect_join_signal(audio, at_seconds=0.2)
+
+
+@pytest.mark.parametrize(
+    ("text", "kind"),
+    [("Hi.", WhisperClipType.ONE_WORD), ("Yes, please.", WhisperClipType.SHORT_PHRASE)],
+)
+def test_classifies_short_transcripts_by_spoken_word_count(
+    text: str, kind: WhisperClipType
+) -> None:
+    assert classify_clip_type(text) == kind
+
+
+def test_clause_pause_and_unscored_word_receive_independent_evidence() -> None:
+    base = make_whisper_alignment("first", "next")
+    result = replace(
+        base,
+        tokens=(
+            replace(base.tokens[0], confidence=None),
+            replace(base.tokens[1], start_seconds=4.0, end_seconds=4.3),
+        ),
+    )
+    evaluation = evaluate_alignment(
+        result, clip_type=WhisperClipType.SENTENCE, expected_text="First, next."
+    )
+    assert "confidence_missing" in evaluation.reason_codes
+    assert "excessive_internal_pause" in evaluation.reason_codes
+
+
+@pytest.mark.parametrize(
+    ("words", "boundary", "reason"),
+    [
+        (("the", "the"), 0.46, "repeated_join_token"),
+        (("look", "up", "look", "up"), 0.8, "repeated_join_phrase"),
+    ],
+)
+def test_join_repetition_is_reported_on_either_side_of_splice(
+    words: tuple[str, ...], boundary: float, reason: str
+) -> None:
+    assert reason in _join_lexical_reasons(
+        make_whisper_alignment(*words), at_seconds=boundary
+    )

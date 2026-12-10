@@ -3,11 +3,10 @@ from __future__ import annotations
 import json
 import wave
 from pathlib import Path
-from typing import Any, cast
 
 import pytest
-from click.testing import CliRunner
 from tests.schema_helpers import validate_contract
+from tests.support.cli import invoke_json
 
 from yakbox import cli, direct_speech
 from yakbox._files import sha256_file
@@ -15,18 +14,9 @@ from yakbox.audio import inspect_audio
 from yakbox.audio.processes import run_command
 from yakbox.audiobook import BuildProgressCallback, load_manifest
 from yakbox.audiobook.build import BuildResult, PreparedBuild
-from yakbox.cli import main
 from yakbox.errors import BuildError
 from yakbox.speech import SpeechArtifact, SpeechSynthesisRequest
 from yakbox.speech.services import FakeSpeechService
-
-
-def _invoke(*args: str, expect: int = 0) -> dict[str, Any]:
-    result = CliRunner().invoke(main, ["--json", *args])
-    assert result.exit_code == expect, result.output or result.exception
-    payload = json.loads(result.output)
-    validate_contract("cli-output", payload)
-    return cast(dict[str, Any], payload.get("error", payload.get("data")))
 
 
 @pytest.fixture
@@ -42,8 +32,8 @@ def test_init_imports_manuscript_files_in_argument_order(tmp_path: Path) -> None
     first.write_text("# Opening\n\nA short beginning.\n")
     second.write_text("A short ending.\n")
     root = tmp_path / "book"
-    initialized = _invoke(
-        "init", str(root), "--source", str(first), "--source", str(second)
+    initialized = invoke_json(
+        "init", "--demo", str(root), "--source", str(first), "--source", str(second)
     )
     manifest = load_manifest(root / "yakbox.toml")
     assert manifest.sources == (root / "source/z.md", root / "source/a.txt")
@@ -54,7 +44,9 @@ def test_init_imports_manuscript_files_in_argument_order(tmp_path: Path) -> None
         second.read_bytes(),
     ]
     assert (
-        _invoke("build", str(manifest.path), "--through", "synthesize")["status"]
+        invoke_json(
+            "build", "--manifest", str(manifest.path), "--through", "synthesize"
+        )["status"]
         == "complete"
     )
 
@@ -74,8 +66,15 @@ def test_init_checks_all_imports_before_writing_manifest(
         destination.parent.mkdir(parents=True)
         destination.write_bytes(b"Keep this manuscript")
     second.write_bytes(b"\xff" if invalid == "encoding" else b"An ending.")
-    _invoke(
-        "init", str(root), "--source", str(first), "--source", str(second), expect=1
+    invoke_json(
+        "init",
+        "--demo",
+        str(root),
+        "--source",
+        str(first),
+        "--source",
+        str(second),
+        expect=1,
     )
     assert not (root / "yakbox.toml").exists()
     if invalid == "collision":
@@ -89,7 +88,15 @@ def test_batch_recovers_after_interruption_and_regenerates_only_stale_rows(
 ) -> None:
     script, output = tmp_path / "lines.txt", tmp_path / "audio"
     script.write_text("First sentence.\nSecond sentence.\nThird sentence.\n")
-    args = ("batch", str(script), "--backend", "fake", "--out-dir", str(output))
+    args = (
+        "audio",
+        "batch",
+        str(script),
+        "--backend",
+        "fake",
+        "--out-dir",
+        str(output),
+    )
     calls: list[str] = []
     original = FakeSpeechService.synthesize_to_file
 
@@ -107,10 +114,10 @@ def test_batch_recovers_after_interruption_and_regenerates_only_stale_rows(
 
     with monkeypatch.context() as patched:
         patched.setattr(FakeSpeechService, "synthesize_to_file", render)
-        _invoke(*args, expect=1)
+        invoke_json(*args, expect=1)
     first = output / "000001.wav"
     digest = sha256_file(first)
-    result = _invoke(*args, "--resume")
+    result = invoke_json(*args, "--resume")
     assert result["reused"] == 1
     assert len(result["artifacts"]) == 3
     assert sha256_file(first) == digest
@@ -120,11 +127,11 @@ def test_batch_recovers_after_interruption_and_regenerates_only_stale_rows(
 
     (output / "000002.wav").write_bytes(b"damaged audio")
     script.write_text("First sentence.\nSecond sentence.\nChanged ending.\n")
-    updated = _invoke(*args, "--resume")
+    updated = invoke_json(*args, "--resume")
     assert updated["reused"] == 1
     assert updated["artifacts"][1]["sha256"] == result["artifacts"][1]["sha256"]
     assert updated["artifacts"][2]["sha256"] != result["artifacts"][2]["sha256"]
-    assert _invoke(*args, "--resume", "--voice", "other")["reused"] == 0
+    assert invoke_json(*args, "--resume", "--voice", "other")["reused"] == 0
 
 
 def test_batch_resume_refuses_to_adopt_existing_untracked_audio(tmp_path: Path) -> None:
@@ -132,8 +139,8 @@ def test_batch_resume_refuses_to_adopt_existing_untracked_audio(tmp_path: Path) 
     script.write_text("One line.\n")
     path = tmp_path / "000001.wav"
     path.write_bytes(b"Keep this file")
-    result = _invoke(
-        "batch", str(script), "--out-dir", str(tmp_path), "--resume", expect=1
+    result = invoke_json(
+        "audio", "batch", str(script), "--out-dir", str(tmp_path), "--resume", expect=1
     )
     assert "no Yakbox checkpoint" in result["message"]
     assert path.read_bytes() == b"Keep this file"
@@ -169,8 +176,9 @@ sample_rate = 24000
 
     monkeypatch.setattr(FakeSpeechService, "synthesize_to_file", capture)
     path = book_workspace / "guest.wav"
-    _invoke(
-        "tts",
+    invoke_json(
+        "audio",
+        "speak",
         "A short speech.",
         "--manifest",
         str(manifest),
@@ -187,8 +195,9 @@ sample_rate = 24000
     )
     with wave.open(str(path), "rb") as audio:
         assert audio.getframerate() == 24000
-    _invoke(
-        "tts",
+    invoke_json(
+        "audio",
+        "speak",
         "A short speech.",
         "--manifest",
         str(manifest),
@@ -203,7 +212,8 @@ def test_tts_encodes_an_mp3_and_preserves_it_on_destination_collision(
 ) -> None:
     path = tmp_path / "speech.mp3"
     args = (
-        "tts",
+        "audio",
+        "speak",
         "A short speech.",
         "--backend",
         "fake",
@@ -212,14 +222,14 @@ def test_tts_encodes_an_mp3_and_preserves_it_on_destination_collision(
         "--out",
         str(path),
     )
-    output = _invoke(*args)
+    output = invoke_json(*args)
     audio = inspect_audio(path)
     assert audio.valid and audio.format_name == "mp3"
     assert output["format"] == "mp3"
     assert output["bytes_written"] == path.stat().st_size
     digest = sha256_file(path)
     assert output["sha256"] == digest
-    _invoke(*args, expect=1)
+    invoke_json(*args, expect=1)
     assert sha256_file(path) == digest
     assert not list(tmp_path.glob(".yakbox-tts-*"))
 
@@ -247,8 +257,9 @@ def test_multiple_targets_run_sequentially_with_a_temporary_media_limit(
         )
 
     monkeypatch.setattr(cli, "execute_prepared", track)
-    result = _invoke(
+    result = invoke_json(
         "build",
+        "--manifest",
         str(two_chapters),
         "--target",
         "second",
@@ -261,7 +272,7 @@ def test_multiple_targets_run_sequentially_with_a_temporary_media_limit(
     assert [item["target"] for item in result["builds"]] == ["second", "default"]
     assert all(item["status"] == "complete" for item in result["builds"])
     assert load_manifest(two_chapters).target("default").media_concurrency == 2
-    later = _invoke("build", str(two_chapters), "--dry-run")
+    later = invoke_json("plan", "--manifest", str(two_chapters))
     assert all(
         not work["pending_stages"] for work in later["preflight"]["chapter_work"]
     )
@@ -270,27 +281,43 @@ def test_multiple_targets_run_sequentially_with_a_temporary_media_limit(
 def test_build_skip_excludes_the_chapter_and_refuses_partial_publication(
     two_chapters: Path,
 ) -> None:
-    _invoke(
-        "build",
+    invoke_json(
+        "release",
+        "publish",
+        "--build",
+        "--manifest",
         str(two_chapters),
         "--exclude-chapter",
         "Appendix",
-        "--publish",
         expect=2,
     )
-    _invoke("build", str(two_chapters), "--exclude-chapter", "1-2", expect=1)
-    built = _invoke("build", str(two_chapters), "--exclude-chapter", "Appendix")
+    invoke_json(
+        "build", "--manifest", str(two_chapters), "--exclude-chapter", "1-2", expect=1
+    )
+    built = invoke_json(
+        "build", "--manifest", str(two_chapters), "--exclude-chapter", "Appendix"
+    )
     work = built["preflight"]["chapter_work"]
     assert [item["chapter_id"] for item in work] == ["0001-chapter-one"]
     assert not (two_chapters.parent / "build/yakbox/raw/0002-appendix.wav").exists()
-    _invoke("release", "check", str(two_chapters), expect=1)
+    invoke_json("release", "check", "--manifest", str(two_chapters), expect=1)
 
 
 def test_assemble_excerpt_uses_only_selected_master_and_preserves_title(
     two_chapters: Path,
 ) -> None:
-    _invoke("build", str(two_chapters), "--chapter", "2", "--through", "master")
-    built = _invoke("assemble", str(two_chapters), "--chapter", "2")
+    invoke_json(
+        "build",
+        "--manifest",
+        str(two_chapters),
+        "--chapter",
+        "2",
+        "--through",
+        "master",
+    )
+    built = invoke_json(
+        "release", "assemble", "--manifest", str(two_chapters), "--chapter", "2"
+    )
     path = Path(built["path"])
     assert path.name.endswith("-excerpt.m4b")
     result = run_command(
@@ -300,15 +327,25 @@ def test_assemble_excerpt_uses_only_selected_master_and_preserves_title(
     assert result.returncode == 0, result.stderr
     chapters = json.loads(result.stdout)["chapters"]
     assert [entry["tags"]["title"] for entry in chapters] == ["Appendix"]
-    _invoke("assemble", str(two_chapters), "--chapter", "1", expect=1)
-    _invoke("assemble", str(two_chapters), expect=1)
+    invoke_json(
+        "release",
+        "assemble",
+        "--manifest",
+        str(two_chapters),
+        "--chapter",
+        "1",
+        expect=1,
+    )
+    invoke_json("release", "assemble", "--manifest", str(two_chapters), expect=1)
 
 
 def test_build_publish_and_release_export_verify_audio_in_delivery_order(
     two_chapters: Path,
     tmp_path: Path,
 ) -> None:
-    built = _invoke("build", str(two_chapters), "--publish")
+    built = invoke_json(
+        "release", "publish", "--build", "--manifest", str(two_chapters)
+    )
     release = Path(built["release_manifest"])
     snapshot = json.loads(release.read_bytes())
     validate_contract("audiobook-release", snapshot)
@@ -320,7 +357,7 @@ def test_build_publish_and_release_export_verify_audio_in_delivery_order(
         "--manifest",
         str(two_chapters),
     )
-    spec = _invoke(*args, "--format", "mp3", "--to", str(destination))
+    spec = invoke_json(*args, "--format", "mp3", "--out", str(destination))
     assert spec["files"] == ["0001-chapter-one.mp3", "0002-appendix.mp3"]
     expected = [
         f"{item['sha256']}  {Path(item['path']).name}"
@@ -329,11 +366,11 @@ def test_build_publish_and_release_export_verify_audio_in_delivery_order(
     assert (destination / "SHA256SUMS").read_text().splitlines() == expected
     for item in snapshot["delivery_mp3s"]:
         assert sha256_file(destination / Path(item["path"]).name) == item["sha256"]
-    _invoke(*args, "--to", str(destination), expect=1)
+    invoke_json(*args, "--out", str(destination), expect=1)
     source = release.parent / "mp3/0002-appendix.mp3"
     source.write_bytes(b"damaged snapshot")
     bad = tmp_path / "failed-copy"
-    _invoke(*args, "--to", str(bad), expect=1)
+    invoke_json(*args, "--out", str(bad), expect=1)
     assert not bad.exists()
 
 
@@ -341,9 +378,15 @@ def test_profile_tts_default_mp3_name(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.chdir(tmp_path)
-    init = _invoke("init", "book")
-    result = _invoke(
-        "tts", "One standalone line.", "--manifest", init["manifest"], "--format", "mp3"
+    init = invoke_json("init", "--demo", "book")
+    result = invoke_json(
+        "audio",
+        "speak",
+        "One standalone line.",
+        "--manifest",
+        init["manifest"],
+        "--format",
+        "mp3",
     )
     path = tmp_path / "speech.mp3"
     assert Path(result["path"]) == path
@@ -361,8 +404,9 @@ def test_tts_overwrite_keeps_previous_audio_when_encoding_fails(
         raise BuildError("Encoder stopped")
 
     monkeypatch.setattr(direct_speech, "encode_mp3", fail_encoding)
-    _invoke(
-        "tts",
+    invoke_json(
+        "audio",
+        "speak",
         "Replacement speech.",
         "--backend",
         "fake",
@@ -380,5 +424,14 @@ def test_tts_overwrite_keeps_previous_audio_when_encoding_fails(
 def test_build_publish_rejects_limited_stages_before_writing(
     two_chapters: Path,
 ) -> None:
-    _invoke("build", str(two_chapters), "--through", "master", "--publish", expect=2)
+    invoke_json(
+        "release",
+        "publish",
+        "--build",
+        "--manifest",
+        str(two_chapters),
+        "--through",
+        "master",
+        expect=2,
+    )
     assert not (two_chapters.parent / "build").exists()

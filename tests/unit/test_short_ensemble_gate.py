@@ -38,6 +38,7 @@ async def test_candidate_ensemble_gate_preserves_projection_and_cache_provenance
     candidate = replace(
         candidate, recipe=replace(candidate.recipe, text="Before. No. After.")
     )
+    assert candidate.full_audio is not None
     await LongFakeSpeechService().synthesize_to_file(
         SpeechSynthesisRequest(text=candidate.recipe.text, voice="narrator"),
         candidate.full_audio,

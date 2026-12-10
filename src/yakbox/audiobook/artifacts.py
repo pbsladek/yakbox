@@ -9,7 +9,7 @@ from typing import cast
 from yakbox._files import atomic_write_json, safe_child, sha256_file
 from yakbox.audio import inspect_audio
 from yakbox.audiobook.journal import OUTPUT_LOCK_NAME, output_lock
-from yakbox.contracts import runtime_metadata, schema_uri
+from yakbox.contracts import is_schema_version, runtime_metadata, schema_uri
 from yakbox.errors import ArtifactError
 
 SHA256_HEX_LENGTH = 64
@@ -50,7 +50,7 @@ class ArtifactRecord:
 
     def to_dict(self, *, root: Path) -> dict[str, object]:
         """Serialize artifact identity relative to its managed root."""
-        value = asdict(self)
+        value = asdict(self, dict_factory=dict[str, object])
         value.update(runtime_metadata("audiobook-artifact"))
         value["kind"] = self.kind.value
         value["path"] = self.path.resolve().relative_to(root.resolve()).as_posix()
@@ -81,12 +81,12 @@ class InventoryReport:
         }
 
 
-def _metadata_path(audio_or_report: Path) -> Path:
+def artifact_metadata_path(audio_or_report: Path) -> Path:
     return audio_or_report.with_suffix(f"{audio_or_report.suffix}.artifact.json")
 
 
 def write_artifact_record(record: ArtifactRecord, *, root: Path) -> Path:
-    metadata_path = _metadata_path(record.path)
+    metadata_path = artifact_metadata_path(record.path)
     atomic_write_json(metadata_path, record.to_dict(root=root))
     return metadata_path
 
@@ -97,8 +97,7 @@ def load_artifact_record(path: Path, *, root: Path) -> ArtifactRecord:
         if (
             not isinstance(decoded, dict)
             or decoded.get("$schema") != schema_uri("audiobook-artifact")
-            or type(decoded.get("schema_version")) is not int
-            or decoded["schema_version"] != 1
+            or not is_schema_version(decoded.get("schema_version"))
         ):
             raise ArtifactError(f"Unsupported artifact manifest {path}")
         raw = cast(dict[str, object], decoded)
@@ -176,7 +175,7 @@ def repair_artifact_metadata(
         path = safe_child(root, record.path)
         try:
             current = load_artifact_record(
-                safe_child(root, _metadata_path(path)), root=root
+                safe_child(root, artifact_metadata_path(path)), root=root
             )
         except OSError as error:
             raise ArtifactError(

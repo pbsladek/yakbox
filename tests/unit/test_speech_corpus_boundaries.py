@@ -6,6 +6,7 @@ from typing import cast
 
 import pytest
 from jsonschema import Draft202012Validator
+from tests.support.documents import change_json_field
 
 from yakbox.errors import ValidationError
 from yakbox.schemas import load_schema
@@ -262,4 +263,50 @@ def test_boundary_truth_rejects_missing_second_pass(tmp_path: Path) -> None:
             authoring,
             transcripts=transcripts,
             partition=partition,
+        )
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("schema_version", True),
+        ("cases", {}),
+        ("cases.0", {}),
+        ("cases.0.source_window_id", "absent"),
+        ("cases.0.tokens", False),
+        ("cases.0.tokens.0", {}),
+        ("cases.0.tokens.0.token_index", 5),
+        ("cases.0.tokens", []),
+        ("cases.0.passes", []),
+        ("cases.0.passes.0", {}),
+        ("cases.0.passes.0.pass_index", 2),
+        ("cases.0.passes.0.boundaries", {}),
+        ("cases.0.passes.0.boundaries.0", None),
+        ("cases.0.passes.0.boundaries", []),
+        ("cases.0.passes.0.boundaries.0.start_frame", -1),
+        ("cases.0.passes.0.boundaries.0.end_frame", 9999999),
+        ("cases.0.adjudicator_fingerprint", "bad"),
+        ("cases.0.accepted_boundaries.0.end_frame", True),
+        ("cases.0.review_status", "pending"),
+        ("cases.0.voice", False),
+        ("case_count", 0),
+    ],
+)
+def test_approved_boundaries_reject_damaged_or_unbound_records(
+    tmp_path: Path, field: str, value: object
+) -> None:
+    transcripts, partition, alignments = _inputs()
+    raw = build_boundary_review_authoring(
+        transcripts,
+        partition,
+        alignments,
+        case_ids=(transcripts.cases[0].source_window_id,),
+    )
+    _approve(raw)
+    path = tmp_path / "boundaries.json"
+    write_boundary_review_authoring(path, raw)
+    change_json_field(path, field, value)
+    with pytest.raises(ValidationError):
+        load_approved_corpus_boundaries(
+            path, transcripts=transcripts, partition=partition
         )

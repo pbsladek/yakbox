@@ -51,7 +51,7 @@ jobs:
         if: steps.pr.outputs.number != ''
         with:
           ref: ${{ steps.pr.outputs.branch }}
-          clean: false # Keep the helper environment until the version lock is refreshed.
+          clean: false # The release helper reuses .venv with --no-sync.
           persist-credentials: false
       - name: Refresh the release lock and worker
         if: steps.pr.outputs.number != ''

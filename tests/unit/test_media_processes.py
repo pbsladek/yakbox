@@ -195,8 +195,8 @@ def test_event_loop_shutdown_drains_writers_before_releasing_the_lock(
         await started.wait()
         loop.call_later(0.05, release.set)
         assert not task.done()
-        # Returning triggers asyncio.run's cancellation of every pending Task.
 
+    # asyncio.run cancels the pending build when application returns.
     try:
         asyncio.run(application())
     finally:

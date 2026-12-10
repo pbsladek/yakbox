@@ -6,8 +6,8 @@ import wave
 from pathlib import Path
 
 import pytest
+from tests.support.media import probe_media
 
-from yakbox.audio.processes import run_command
 from yakbox.audiobook import (
     AudiobookManifest,
     assemble_release,
@@ -15,11 +15,14 @@ from yakbox.audiobook import (
     check_release,
     load_manifest,
 )
+from yakbox.speech import FakeSpeechService, SpeechArtifact, SpeechSynthesisRequest
 
 
 def _copy_example(tmp_path: Path, name: str) -> AudiobookManifest:
     example = Path(__file__).parents[2] / "examples" / name
-    workspace = shutil.copytree(example, tmp_path / name)
+    workspace = shutil.copytree(
+        example, tmp_path / name, ignore=shutil.ignore_patterns(".yakbox", "build")
+    )
     return load_manifest(workspace / "yakbox.toml")
 
 
@@ -44,6 +47,37 @@ async def test_offline_example_builds_and_releases(
 
 
 @pytest.mark.asyncio
+async def test_cast_edition_publishes_the_tagged_character(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest = _copy_example(tmp_path, "multiple-voices")
+    calls: list[tuple[str, str]] = []
+    synthesize = FakeSpeechService.synthesize_to_file
+
+    async def record(
+        self: FakeSpeechService,
+        request: SpeechSynthesisRequest,
+        destination: Path,
+        *,
+        overwrite: bool = False,
+    ) -> SpeechArtifact:
+        calls.append((request.voice, request.text))
+        return await synthesize(self, request, destination, overwrite=overwrite)
+
+    monkeypatch.setattr(FakeSpeechService, "synthesize_to_file", record)
+    result = await build_audiobook(manifest, target_name="cast-edition")
+    assert result.status == "complete"
+    assert result.artifacts and all(
+        item.logical_voices == ("narrator", "character") for item in result.artifacts
+    )
+    assert [voice for voice, text in calls if "station clock" in text] == ["narrator"]
+    assert [voice for voice, text in calls if "night train" in text] == ["character"]
+    release = check_release(manifest, target_name="cast-edition", write_manifest=True)
+    assert release.complete and release.release_manifest is not None
+    assert release.release_manifest.is_file()
+
+
+@pytest.mark.asyncio
 async def test_m4b_example_publishes_manuscript_chapters(tmp_path: Path) -> None:
     manifest = _copy_example(tmp_path, "m4b-release")
     result = await build_audiobook(manifest)
@@ -65,12 +99,7 @@ async def test_m4b_example_publishes_manuscript_chapters(tmp_path: Path) -> None
 def _assert_chapter_table(
     output: Path, titles: tuple[str, ...], masters: tuple[Path, ...]
 ) -> None:
-    probe = run_command(
-        ["ffprobe", "-v", "error", "-show_chapters", "-of", "json", str(output)],
-        timeout=15,
-    )
-    probe.check_returncode()
-    chapters = json.loads(probe.stdout)["chapters"]
+    chapters = probe_media(output)["chapters"]
     assert [chapter["tags"]["title"] for chapter in chapters] == list(titles)
     elapsed = 0.0
     for chapter, master in zip(chapters, masters, strict=True):

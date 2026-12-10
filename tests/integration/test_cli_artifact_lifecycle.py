@@ -36,70 +36,107 @@ def test_direct_speech_batch_and_conversion_share_real_audio_contracts(
     source.write_text("A local sentence.")
     audio = tmp_path / "speech.wav"
     direct = _invoke(
-        "tts", "--text-file", str(source), "--backend", "fake", "--out", str(audio)
+        "audio",
+        "speak",
+        "--text-file",
+        str(source),
+        "--backend",
+        "fake",
+        "--out",
+        str(audio),
     )
     speech = json.loads(direct.output)["data"]
     assert speech["bytes_written"] == audio.stat().st_size
     assert speech["hosted_usage"] is None
-    _invoke("verify", str(audio))
+    _invoke("audio", "verify", str(audio))
     converted = tmp_path / "converted.wav"
-    result = _invoke("vc", str(audio), "--backend", "fake", "--out", str(converted))
+    result = _invoke(
+        "audio", "convert", str(audio), "--backend", "fake", "--out", str(converted)
+    )
     assert json.loads(result.output)["data"]["sha256"] == speech["sha256"]
     script = tmp_path / "batch.txt"
     script.write_text("First line.\nSecond line.\n")
     output = tmp_path / "batch"
     result = _invoke(
-        "batch", str(script), "--backend", "fake", "--out-dir", str(output)
+        "audio", "batch", str(script), "--backend", "fake", "--out-dir", str(output)
     )
     assert len(json.loads(result.output)["data"]["artifacts"]) == 2
     assert len(tuple(output.glob("*.wav"))) == 2
-    capabilities = json.loads(_invoke("backends", "capabilities", "fake").output)[
-        "data"
-    ]
+    capabilities = json.loads(
+        _invoke("setup", "backends", "capabilities", "fake").output
+    )["data"]
     assert capabilities["synthesis"] and capabilities["transformation"]
     assert not capabilities["hosted"]
-    result = _invoke("models")
+    result = _invoke("setup", "models", "chatterbox", "status")
     assert isinstance(json.loads(result.output)["data"]["chatterbox_installed"], bool)
 
 
 def test_cli_build_cache_inventory_and_selective_rebuild(book_workspace: Path) -> None:
     manifest = str(book_workspace / "yakbox.toml")
-    _invoke("build", manifest)
+    _invoke("build", "--manifest", manifest)
     listed = json.loads(
         _invoke(
-            "artifacts", "list", manifest, "--voice", "narrator", "--limit", "1"
+            "artifacts",
+            "list",
+            "--manifest",
+            manifest,
+            "--voice",
+            "narrator",
+            "--limit",
+            "1",
         ).output
     )["data"]
     assert len(listed["artifacts"]) == 1
     assert (
-        json.loads(_invoke("artifacts", "usage", manifest).output)["data"][
-            "managed_bytes"
-        ]
+        json.loads(_invoke("artifacts", "usage", "--manifest", manifest).output)[
+            "data"
+        ]["managed_bytes"]
         > 0
     )
-    _invoke("artifacts", "verify", manifest)
-    cache = json.loads(_invoke("artifacts", "cache", "list", manifest).output)["data"]
+    _invoke("artifacts", "verify", "--manifest", manifest)
+    cache = json.loads(
+        _invoke("artifacts", "cache", "list", "--manifest", manifest).output
+    )["data"]
     entry = cache["entries"][0]
     inspected = json.loads(
-        _invoke("artifacts", "cache", "inspect", entry["fingerprint"], manifest).output
+        _invoke(
+            "artifacts",
+            "cache",
+            "inspect",
+            entry["fingerprint"],
+            "--manifest",
+            manifest,
+        ).output
     )["data"]
     assert inspected["valid"] is True
-    explained = json.loads(_invoke("explain", manifest).output)["data"]
+    explained = json.loads(
+        _invoke("project", "explain", "--manifest", manifest).output
+    )["data"]
     node = explained["nodes"][0]
     assert node["state"] == "reusable"
     filtered = json.loads(
-        _invoke("explain", manifest, "--artifact", node["id"]).output
+        _invoke(
+            "project", "explain", "--manifest", manifest, "--artifact", node["id"]
+        ).output
     )["data"]
     assert len(filtered["nodes"]) == 1
-    unchanged = json.loads(_invoke("build", manifest, "--changed").output)["data"]
+    unchanged = json.loads(
+        _invoke("build", "--manifest", manifest, "--select", "changed").output
+    )["data"]
     assert unchanged["status"] == "up_to_date"
-    for selection in ("--missing", "--failed"):
+    for selection in ("missing", "failed"):
         assert (
-            json.loads(_invoke("build", manifest, selection).output)["data"]["status"]
+            json.loads(
+                _invoke("build", "--manifest", manifest, "--select", selection).output
+            )["data"]["status"]
             == "up_to_date"
         )
-    _invoke("artifacts", "cache", "inspect", "unknown", manifest, exit_code=1)
-    _invoke("artifacts", "cache", "why-miss", "unknown", manifest, exit_code=1)
+    _invoke(
+        "artifacts", "cache", "inspect", "unknown", "--manifest", manifest, exit_code=1
+    )
+    _invoke(
+        "artifacts", "cache", "why-miss", "unknown", "--manifest", manifest, exit_code=1
+    )
 
 
 def test_cli_cleanup_requires_apply_and_trash_can_be_restored_and_purged(
@@ -108,11 +145,18 @@ def test_cli_cleanup_requires_apply_and_trash_can_be_restored_and_purged(
 ) -> None:
     manifest = str(book_workspace / "yakbox.toml")
     monkeypatch.chdir(book_workspace)
-    _invoke("build", manifest)
-    _invoke("preview", manifest, "--text", "A disposable preview.")
+    _invoke("build", "--manifest", manifest)
+    _invoke("preview", "--manifest", manifest, "--text", "A disposable preview.")
     dry = json.loads(
         _invoke(
-            "artifacts", "clean", manifest, "--kind", "preview", "--older-than", "0"
+            "artifacts",
+            "clean",
+            "--manifest",
+            manifest,
+            "--kind",
+            "preview",
+            "--older-than",
+            "0",
         ).output
     )["data"]
     assert not dry["applied"] and dry["candidates"]
@@ -123,6 +167,7 @@ def test_cli_cleanup_requires_apply_and_trash_can_be_restored_and_purged(
         _invoke(
             "artifacts",
             "clean",
+            "--manifest",
             manifest,
             "--kind",
             "preview",
@@ -132,17 +177,20 @@ def test_cli_cleanup_requires_apply_and_trash_can_be_restored_and_purged(
         ).output
     )["data"]
     trash = Path(applied["trash"])
-    entries = json.loads(_invoke("artifacts", "trash", "list", manifest).output)[
-        "data"
-    ]["entries"]
+    entries = json.loads(
+        _invoke("artifacts", "trash", "list", "--manifest", manifest).output
+    )["data"]["entries"]
     assert trash.name in entries
     restored = json.loads(
-        _invoke("artifacts", "trash", "restore", trash.name, manifest).output
+        _invoke(
+            "artifacts", "trash", "restore", trash.name, "--manifest", manifest
+        ).output
     )["data"]
     assert restored["restored"] == 1
     _invoke(
         "artifacts",
         "clean",
+        "--manifest",
         manifest,
         "--kind",
         "preview",
@@ -154,9 +202,9 @@ def test_cli_cleanup_requires_apply_and_trash_can_be_restored_and_purged(
         _invoke("artifacts", "trash", "purge", "--all", "--yes").output
     )["data"]
     assert purged["purged"] > 0
-    assert not json.loads(_invoke("artifacts", "trash", "list", manifest).output)[
-        "data"
-    ]["entries"]
+    assert not json.loads(
+        _invoke("artifacts", "trash", "list", "--manifest", manifest).output
+    )["data"]["entries"]
     cache = book_workspace / ".yakbox/cache"
     orphan = cache / "synthesis/00" / ("0" * 64 + ".wav")
     orphan.parent.mkdir(parents=True, exist_ok=True)
@@ -164,16 +212,25 @@ def test_cli_cleanup_requires_apply_and_trash_can_be_restored_and_purged(
     metadata = orphan.with_name("0" * 63 + "1.json")
     metadata.write_text("{}")
     inventory = json.loads(
-        _invoke("artifacts", "cache", "inspect", metadata.stem, manifest).output
+        _invoke(
+            "artifacts", "cache", "inspect", metadata.stem, "--manifest", manifest
+        ).output
     )["data"]
     assert not inventory["valid"]
     before = sorted(cache.rglob("*.wav"))
     assert before
-    _invoke("artifacts", "cache", "clean", manifest, "--max-bytes", "0")
+    _invoke("artifacts", "cache", "clean", "--manifest", manifest, "--max-bytes", "0")
     assert all(path.exists() for path in before)
     removed = json.loads(
         _invoke(
-            "artifacts", "cache", "clean", manifest, "--max-bytes", "0", "--apply"
+            "artifacts",
+            "cache",
+            "clean",
+            "--manifest",
+            manifest,
+            "--max-bytes",
+            "0",
+            "--apply",
         ).output
     )["data"]
     assert removed["removed"] == 2
@@ -186,35 +243,45 @@ def test_cli_shards_roundtrip_and_tampering_is_rejected(book_workspace: Path) ->
     manifest = str(book_workspace / "yakbox.toml")
     source = book_workspace / "source/book.md"
     source.write_text(source.read_text() + "\n# Another Chapter\n\nAnother sentence.\n")
-    _invoke("build", manifest)
-    exported = json.loads(_invoke("shards", "export", manifest, "--count", "2").output)[
-        "data"
-    ]["shards"]
+    _invoke("build", "--manifest", manifest)
+    exported = json.loads(
+        _invoke(
+            "project", "shards", "export", "--manifest", manifest, "--count", "2"
+        ).output
+    )["data"]["shards"]
     assert len(exported) == 2
-    verified = json.loads(_invoke("shards", "verify", manifest, *exported).output)[
-        "data"
-    ]
+    verified = json.loads(
+        _invoke("project", "shards", "verify", "--manifest", manifest, *exported).output
+    )["data"]
     assert verified["verified"] == 2
     path = Path(exported[0])
     raw = json.loads(path.read_text())
     raw["plan_fingerprint"] = "0" * 64
     path.write_text(json.dumps(raw))
-    _invoke("shards", "verify", manifest, *exported, exit_code=1)
+    _invoke(
+        "project", "shards", "verify", "--manifest", manifest, *exported, exit_code=1
+    )
 
 
 @pytest.mark.parametrize(
     "options",
     [
         ["--stage", "master", "--from", "synthesize"],
-        ["--changed", "--failed"],
+        ["--select", "changed", "--select", "failed"],
         ["--since", "missing"],
-        ["--mode", "draft", "--target", "other"],
+        ["--target", "draft", "--target", "draft"],
     ],
 )
 def test_cli_build_selection_rejects_conflicting_options_before_work(
     book_workspace: Path, options: list[str]
 ) -> None:
-    _invoke("build", str(book_workspace / "yakbox.toml"), *options, exit_code=2)
+    _invoke(
+        "build",
+        "--manifest",
+        str(book_workspace / "yakbox.toml"),
+        *options,
+        exit_code=2,
+    )
     assert not (book_workspace / ".yakbox").exists()
 
 
@@ -222,9 +289,11 @@ def test_cli_release_manifest_can_be_compared_to_itself(
     built_book_workspace: Path,
 ) -> None:
     manifest = str(built_book_workspace / "yakbox.toml")
-    _invoke("assemble", manifest)
-    _invoke("release", "check", manifest, "--write-manifest")
-    listing = json.loads(_invoke("release", "list", manifest).output)["data"]
+    _invoke("release", "assemble", "--manifest", manifest)
+    _invoke("release", "publish", "--manifest", manifest)
+    listing = json.loads(_invoke("release", "list", "--manifest", manifest).output)[
+        "data"
+    ]
     validate_contract("audiobook-release-list", listing)
     [release] = listing["releases"]
     assert release["formats"] == ["wav", "mp3"]
@@ -249,7 +318,15 @@ def test_cache_cleanup_while_build_publishes_pins(
     def publish_after_cleanup_attempt(
         assembly: AssemblyManifest, *, workspace: Path
     ) -> Path:
-        command = ("artifacts", "cache", "clean", manifest, "--max-bytes", "0")
+        command = (
+            "artifacts",
+            "cache",
+            "clean",
+            "--manifest",
+            manifest,
+            "--max-bytes",
+            "0",
+        )
         preview = json.loads(_invoke(*command).output)["data"]
         assert preview["candidate_count"] == 2
         result = subprocess.run(  # noqa: S603 - fixed CLI and temporary test project
@@ -266,16 +343,23 @@ def test_cache_cleanup_while_build_publishes_pins(
     monkeypatch.setattr(
         synthesis, "write_assembly_manifest", publish_after_cleanup_attempt
     )
-    _invoke("build", manifest, "--stage", "synthesize")
+    _invoke("build", "--manifest", manifest, "--stage", "synthesize")
     cleanup = json.loads(
         _invoke(
-            "artifacts", "cache", "clean", manifest, "--max-bytes", "0", "--apply"
+            "artifacts",
+            "cache",
+            "clean",
+            "--manifest",
+            manifest,
+            "--max-bytes",
+            "0",
+            "--apply",
         ).output
     )["data"]
     assert cleanup["removed"] == 0
-    inventory = json.loads(_invoke("artifacts", "cache", "list", manifest).output)[
-        "data"
-    ]
+    inventory = json.loads(
+        _invoke("artifacts", "cache", "list", "--manifest", manifest).output
+    )["data"]
     assert len(inventory["entries"]) == 2
     assert all(e["pinned"] and e["valid"] for e in inventory["entries"])
 
@@ -284,7 +368,7 @@ def test_cli_repair_refuses_a_newer_artifact_record(
     book_workspace: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     manifest = str(book_workspace / "yakbox.toml")
-    _invoke("build", manifest, "--through", "synthesize")
+    _invoke("build", "--manifest", manifest, "--through", "synthesize")
     root = book_workspace / "build/yakbox"
     (record,) = inventory_artifacts(root).records
     record.path.write_bytes(record.path.read_bytes() + b"\x00\x00")
@@ -304,7 +388,12 @@ def test_cli_repair_refuses_a_newer_artifact_record(
     monkeypatch.setattr("yakbox.cli.verify_artifact", verify_then_publish)
     data = json.loads(
         _invoke(
-            "artifacts", "verify", manifest, "--repair-metadata", exit_code=1
+            "artifacts",
+            "verify",
+            "--manifest",
+            manifest,
+            "--repair-metadata",
+            exit_code=1,
         ).output
     )["data"]
     assert not data["repaired"]

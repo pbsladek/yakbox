@@ -55,3 +55,26 @@ def test_worker_artifact_rejects_modified_entry(tmp_path: Path) -> None:
 
     with pytest.raises(ModelIntegrityError, match="differ"):
         verify_worker_artifact(artifact.path)
+
+
+@pytest.mark.parametrize(
+    "manifest,entries,message",
+    [
+        ("invalid", {}, "cannot be verified"),
+        ("[]", {}, "manifest is invalid"),
+        ("{}", {}, "entries are invalid"),
+        ('{"entries":{"a":4}}', {"a": b"x"}, "identity is invalid"),
+        ('{"entries":{"a":"bad"}}', {"a": b"x"}, "digest differs"),
+        ('{"entries":{}}', {"../escape": b"x"}, "unsafe"),
+    ],
+)
+def test_worker_archive_verifies_every_declared_entry(
+    tmp_path: Path, manifest: str, entries: dict[str, bytes], message: str
+) -> None:
+    path = tmp_path / "worker.pyz"
+    with zipfile.ZipFile(path, "w") as archive:
+        for name, body in entries.items():
+            archive.writestr(name, body)
+        archive.writestr("worker-manifest.json", manifest)
+    with pytest.raises(ModelIntegrityError, match=message):
+        verify_worker_artifact(path)

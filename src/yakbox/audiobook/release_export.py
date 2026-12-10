@@ -17,16 +17,21 @@ from yakbox._files import (
     sha256_file,
 )
 from yakbox.audio.master import copy_audio, encode_flac
-from yakbox.audiobook.build import _load_release_document
-from yakbox.audiobook.manifest import BuildTarget, find_target, load_release_targets
-from yakbox.audiobook.planner import _select_chapters
-from yakbox.audiobook.sources import Chapter
-from yakbox.contracts import schema_uri
+from yakbox.audiobook.build import list_releases
+from yakbox.audiobook.delivery import (
+    ExportFiles,
+    export_destination,
+    load_release_document,
+    publish_export,
+    select_audio,
+    snapshot_chapter_titles,
+    verify_export_digest,
+)
+from yakbox.audiobook.manifest import find_target, load_release_targets
+from yakbox.contracts import is_schema_version, schema_uri
 from yakbox.errors import ArtifactError, ValidationError
 
 _FILES_BY_FORMAT = {"mp3": "delivery_mp3s", "wav": "master_wavs"}
-
-type _ExportFiles = tuple[tuple[Path, str], ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,7 +70,7 @@ def export_release(
     archived_format = "wav" if audio_format == "flac" else audio_format
     archived = snapshot_audio(raw, output, snapshot, archived_format)
     files = (
-        _select_audio(archived, raw.get("chapters"), chapter_selector)
+        select_audio(archived, raw.get("chapters"), chapter_selector)
         if chapter_selector is not None
         else archived
     )
@@ -76,7 +81,7 @@ def export_release(
             _cover_file(snapshot, raw.get("book")) if include_cover else ()
         )
     )
-    destination = _export_destination(targets, destination)
+    destination = export_destination(targets, destination)
     with TemporaryDirectory(prefix=".yakbox-export-", dir=destination.parent) as work:
         staging = Path(work)
         if audio_format == "flac":
@@ -97,7 +102,7 @@ def export_release(
 
 
 def _delivery_names(
-    archived: _ExportFiles, metadata: object, style: str
+    archived: ExportFiles, metadata: object, style: str
 ) -> dict[str, str]:
     if style == "id":
         return {path.stem: path.stem for path, _ in archived}
@@ -124,16 +129,6 @@ def _filename_title(value: str) -> str:
     return bounded.rstrip(". ") or "Chapter"
 
 
-def _export_destination(targets: tuple[BuildTarget, ...], destination: Path) -> Path:
-    if destination.exists() or destination.is_symlink():
-        raise ArtifactError(f"Export destination already exists: {destination}")
-    destination = destination.resolve()
-    if any(destination.is_relative_to(target.output_root) for target in targets):
-        raise ArtifactError("Export destination must be outside managed build output")
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    return destination
-
-
 def _write_export(
     files: tuple[_DeliveryFile, ...],
     destination: Path,
@@ -150,43 +145,10 @@ def _write_export(
         folder = staging / "delivery"
         folder.mkdir()
         _copy_release_files(files, folder, playlist)
-        _publish_export(folder, destination)
+        publish_export(folder, destination)
 
 
-def _select_audio(files: _ExportFiles, metadata: object, selector: str) -> _ExportFiles:
-    titles = snapshot_chapter_titles(metadata)
-    chapters = tuple(
-        Chapter(path.stem, titles.get(path.stem, path.stem), order, path, ())
-        for order, (path, _) in enumerate(files, 1)
-    )
-    selected = {
-        chapter.id for chapter in _select_chapters(chapters, selector, strict=True)
-    }
-    return tuple(item for item in files if item[0].stem in selected)
-
-
-def snapshot_chapter_titles(metadata: object) -> dict[str, str]:
-    """Extract unique titles keyed by the archived chapter ID."""
-    if metadata is None:
-        return {}
-    if not isinstance(metadata, list):
-        raise ArtifactError("Invalid release chapter metadata")
-    titles: dict[str, str] = {}
-    for chapter in metadata:
-        if not isinstance(chapter, dict):
-            raise ArtifactError("Invalid release chapter metadata")
-        identity, title = chapter.get("id"), chapter.get("title")
-        if (
-            not isinstance(identity, str)
-            or not isinstance(title, str)
-            or identity in titles
-        ):
-            raise ArtifactError("Invalid or duplicate release chapter metadata")
-        titles[identity] = title
-    return titles
-
-
-def _cover_file(snapshot: Path, book: object) -> _ExportFiles:
+def _cover_file(snapshot: Path, book: object) -> ExportFiles:
     if not isinstance(book, dict):
         raise ArtifactError("Release has no archived cover")
     value, digest = book.get("cover_path"), book.get("cover_sha256")
@@ -203,21 +165,16 @@ def _cover_file(snapshot: Path, book: object) -> _ExportFiles:
     return ((cover, digest),)
 
 
-def _convert_masters(files: _ExportFiles, root: Path) -> _ExportFiles:
+def _convert_masters(files: ExportFiles, root: Path) -> ExportFiles:
     root.mkdir()
     converted: list[tuple[Path, str]] = []
     for source, digest in files:
-        _verify_export_digest(source, digest)
+        verify_export_digest(source, digest)
         destination = root / f"{source.stem}.flac"
         encode_flac(source, destination)
-        _verify_export_digest(source, digest)
+        verify_export_digest(source, digest)
         converted.append((destination, sha256_file(destination)))
     return tuple(converted)
-
-
-def _verify_export_digest(path: Path, digest: str) -> None:
-    if not path.is_file() or sha256_file(path) != digest:
-        raise ArtifactError(f"Release file differs from its manifest: {path.name}")
 
 
 def load_snapshot(
@@ -230,15 +187,25 @@ def load_snapshot(
     snapshot = safe_child(releases, releases / release_id)
     if snapshot.name != release_id or snapshot.parent != releases:
         raise ArtifactError("Release directory does not match its requested ID")
-    raw = _load_release_document(safe_child(snapshot, snapshot / "release.json"))
+    raw = load_release_document(safe_child(snapshot, snapshot / "release.json"))
     if (
         raw.get("$schema") != schema_uri("audiobook-release")
-        or raw.get("schema_version") != 1
+        or not is_schema_version(raw.get("schema_version"))
         or raw.get("release_id") != release_id
         or raw.get("target", target_name) != target_name
     ):
         raise ArtifactError("Release manifest does not match the requested snapshot")
     return snapshot, raw
+
+
+def resolve_release_id(manifest: Path, target: str, reference: str) -> str:
+    """Resolve the explicit latest selector to an immutable release ID."""
+    if reference != "latest":
+        return reference
+    releases = list_releases(manifest, target)
+    if not releases:
+        raise ArtifactError(f"No published releases for target {target!r}")
+    return releases[0].release_id
 
 
 def snapshot_audio(
@@ -328,12 +295,3 @@ def _playlist(files: tuple[_DeliveryFile, ...]) -> bytes:
 
 def _playlist_checksum(payload: bytes) -> str:
     return f"{hashlib.sha256(payload).hexdigest()}  playlist.m3u8\n"
-
-
-def _publish_export(staging: Path, destination: Path) -> None:
-    destination.mkdir()
-    try:
-        staging.replace(destination)
-    except OSError:
-        destination.rmdir()
-        raise

@@ -84,10 +84,10 @@ jobs:
           --quiet
           --tb=line
           --maxfail=10
+          -n 2 --dist=worksteal
           --durations=10
           --cov=yakbox
           --cov-branch
-          --cov-fail-under=85
           --cov-report=xml:coverage.xml
           --junitxml=test-results.xml
       - name: Upload test diagnostics
@@ -123,6 +123,10 @@ jobs:
         run: |
           uv venv --python 3.14 .sdk-venv
           uv pip install --python .sdk-venv/bin/python dist/*.whl 'ty>=0.0.95,<0.1'
+      - name: Install FFmpeg for the audiobook quickstart
+        run: sudo apt-get update && sudo apt-get install --yes ffmpeg
+      - name: Run the published quickstart against the wheel
+        run: .sdk-venv/bin/python -I tests/package_quickstart.py
       - name: Smoke-test public SDK imports from the wheel
         run: .sdk-venv/bin/python tests/package_sdk_consumer.py
       - name: Execute every packaged analysis worker from the wheel

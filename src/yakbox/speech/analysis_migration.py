@@ -13,7 +13,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import cast
 
-from yakbox._files import atomic_write_bytes, sha256_file
+from yakbox._files import atomic_write_bytes, read_toml, sha256_file
 from yakbox.audiobook.build import BuildResult, build_audiobook
 from yakbox.audiobook.manifest import AudiobookManifest, load_manifest
 from yakbox.audiobook.planner import BuildPlan, plan_audiobook
@@ -720,7 +720,7 @@ def _preserved_repairs(
 
 def _read_toml(path: Path, label: str) -> dict[str, object]:
     try:
-        return tomllib.loads(path.read_text(encoding="utf-8"))
+        return read_toml(path)
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
         raise ValidationError(f"Cannot read {label} {path}: {error}") from error
 

@@ -74,7 +74,10 @@ test = [
     "pytest-asyncio>=1.4.1",
     "pytest-cov>=7.1.0",
     "pytest-socket>=0.8.1",
+    "pytest-xdist>=3.8,<4",
     "respx>=0.23.1",
+    "rfc3339-validator>=0.1.4",
+    "rfc3986-validator>=0.1.1",
 ]
 quality = [
     "import-linter>=2.15",
@@ -82,6 +85,7 @@ quality = [
     "ruff>=0.17.3",
     "twine>=7.0.0,<8",
     "ty>=0.0.95,<0.1",
+    "types-regex>=2026.9.29,<2027",
 ]
 dev = [
     { include-group = "test" },
@@ -97,15 +101,12 @@ yakbox-release-preflight = "yakbox.release_preflight:main"
 required-version = ">=0.13.10"
 default-groups = ["dev"]
 override-dependencies = [
-    # chatterbox-tts 0.1.7 pins vulnerable releases. Keep these overrides
-    # until upstream's published metadata moves to fixed versions.
+    # Chatterbox 0.1.7 pins dependencies below their security fixes.
     "brotli>=1.2.1",
-    # Keep cryptography patched throughout the optional dependency graph.
     "cryptography>=50.0.0",
     "diffusers>=0.42.1",
     "filelock>=4.2.1",
     "gradio>=6.31.0",
-    # Keep NumPy in the reviewed 2.4 compatibility range.
     "numpy>=2,<2.5",
     "onnx>=1.22.0",
     # Gradio 6.31 still caps Pillow below the patched release.
@@ -117,12 +118,12 @@ override-dependencies = [
     "torch==2.13.0",
     "torchaudio==2.11.0",
     "transformers>=5.22.1",
-    # Patched HTTP transport used by the optional model download stack.
     "urllib3>=2.8.0",
 ]
 
 [tool.uv.build-backend]
 module-name = "yakbox"
+source-exclude = ["examples/**/.yakbox", "examples/**/build", "tests/**/.yakbox", "tests/**/build"]
 source-include = [
     "THIRD_PARTY_NOTICES.md",
     "constraints/**",
@@ -150,11 +151,13 @@ markers = [
 ]
 
 [tool.coverage.run]
+patch = ["subprocess"]
 branch = true
 source = ["yakbox"]
 
 [tool.coverage.report]
-fail_under = 85
+fail_under = 93
+precision = 2
 show_missing = true
 skip_covered = true
 
@@ -324,4 +327,18 @@ max-positional-args = 5
 python-version = "3.14"
 
 [tool.ty.src]
-include = ["src", "tests"]
+include = ["src", "tests", ".github/scripts"]
+
+
+[tool.ty.rules]
+blanket-ignore-comment = "error"
+disjoint-cast = "error"
+dynamic-function-decorator-return = "error"
+missing-override-decorator = "error"
+missing-type-argument = "error"
+possibly-missing-attribute = "error"
+possibly-missing-import = "error"
+possibly-unresolved-reference = "error"
+unsound-assignment = "error"
+unsound-return = "error"
+unsound-yield = "error"

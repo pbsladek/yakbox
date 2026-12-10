@@ -5,13 +5,17 @@ from __future__ import annotations
 import json
 import tomllib
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
 from typing import cast
 
 from yakbox._files import atomic_write_bytes
-from yakbox.contracts import runtime_metadata, schema_uri
+from yakbox.contracts import (
+    is_schema_version,
+    is_timestamp,
+    runtime_metadata,
+    schema_uri,
+)
 from yakbox.errors import ValidationError
 from yakbox.speech.analysis_evaluation import (
     ReviewDecision,
@@ -69,16 +73,14 @@ class QualificationReview:
     entries: tuple[QualificationReviewEntry, ...]
 
     def __post_init__(self) -> None:
-        if self.schema_version != 1 or not self.yakbox_version or not self.entries:
+        if (
+            not is_schema_version(self.schema_version)
+            or not self.yakbox_version
+            or not self.entries
+        ):
             raise ValidationError("Qualification review must be versioned and nonempty")
-        try:
-            created = datetime.fromisoformat(self.timestamp)
-        except ValueError as error:
-            raise ValidationError(
-                "Qualification review timestamp is invalid"
-            ) from error
-        if created.utcoffset() != timedelta(0):
-            raise ValidationError("Qualification review timestamp must be UTC")
+        if not is_timestamp(self.timestamp):
+            raise ValidationError("Qualification review timestamp must be RFC 3339 UTC")
         for value, label in (
             (self.evaluation_fingerprint, "evaluation fingerprint"),
             (self.corpus_fingerprint, "corpus fingerprint"),

@@ -78,9 +78,9 @@ def test_short_review_decisions_bind_report_and_audio_and_surface_in_cli(
     assert short.list_short_reviews(tmp_path)[0]["status"] == "pass"
     runner = CliRunner()
     for command in [
-        ["short-review", "list", str(tmp_path)],
-        ["short-review", "reject", str(report), "--notes", "Retry"],
-        ["short-review", "approve", str(report), "--notes", "Reviewed"],
+        ["audio", "short-review", "list", str(tmp_path)],
+        ["audio", "short-review", "reject", str(report), "--notes", "Retry"],
+        ["audio", "short-review", "approve", str(report), "--notes", "Reviewed"],
     ]:
         result = runner.invoke(main, ["--json", *command])
         assert result.exit_code == 0, result.output
@@ -89,7 +89,9 @@ def test_short_review_decisions_bind_report_and_audio_and_surface_in_cli(
     (report.parent / "selected.wav").write_bytes(b"tampered")
     with pytest.raises(BuildError, match="checksum"):
         short.review_audio_path(report)
-    result = runner.invoke(main, ["--json", "short-review", "approve", str(report)])
+    result = runner.invoke(
+        main, ["--json", "audio", "short-review", "approve", str(report)]
+    )
     assert result.exit_code == 1
 
 

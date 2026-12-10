@@ -5,9 +5,12 @@ from pathlib import Path
 
 import pytest
 import pytest_asyncio
+from tests.support.offline import isolate_offline_config
 
 from yakbox.audiobook import build_audiobook, load_manifest
 from yakbox.audiobook.journal import OUTPUT_LOCK_NAME
+
+__all__ = ["isolate_offline_config"]
 
 
 @pytest_asyncio.fixture(scope="session", loop_scope="session")

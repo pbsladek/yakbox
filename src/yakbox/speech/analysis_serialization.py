@@ -318,7 +318,7 @@ def _lexical_spans(raw: Mapping[str, object], key: str) -> tuple[LexicalSpan, ..
 def _identity(
     value: ModelArtifactIdentity | ExecutionIdentity,
 ) -> dict[str, object]:
-    raw = asdict(value)
+    raw = asdict(value, dict_factory=dict[str, object])
     return {key: _json_value(item) for key, item in raw.items()}
 
 
@@ -331,8 +331,8 @@ def _json_value(value: object) -> object:
 
 
 def _span(value: LexicalSpan) -> dict[str, object]:
-    raw = asdict(value)
-    raw["reason_codes"] = list(raw["reason_codes"])
+    raw = asdict(value, dict_factory=dict[str, object])
+    raw["reason_codes"] = list(value.reason_codes)
     return raw
 
 

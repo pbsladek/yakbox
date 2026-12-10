@@ -88,7 +88,7 @@ def _shelf_coefficient(frequency: int, rate: int) -> float:
 
 
 def _linear_gain(db: float) -> float:
-    return 10 ** (db / 20)
+    return math.pow(10, db / 20)
 
 
 def render_voice_mix(

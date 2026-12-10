@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+import yakbox.release_preflight as preflight
 from yakbox.release_preflight import (
     CommandRunner,
     ReleaseFile,
@@ -284,3 +285,68 @@ def test_preflight_runs_all_gates_builds_once_and_writes_release_evidence(
         "src/yakbox/runtimes/parakeet",
         "src/yakbox/runtimes/qwen",
     }
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        None,
+        {},
+        {"metadata": False},
+        {"metadata": {"component": []}},
+        {
+            "metadata": {"component": {"name": "other", "version": "1"}},
+            "bomFormat": "CycloneDX",
+            "specVersion": "1.5",
+        },
+    ],
+)
+def test_generated_sbom_must_bind_the_frozen_project(
+    tmp_path: Path, payload: object
+) -> None:
+    path = tmp_path / "bom.json"
+    path.write_text(json.dumps(payload))
+    with pytest.raises(ReleasePreflightError, match="SBOM"):
+        preflight._verify_sbom(path, name="yakbox", version="1")
+
+
+@pytest.mark.parametrize(
+    "project",
+    [
+        "project = true",
+        "[project]",
+        "[project]\nversion = 2",
+        '[project]\nversion = ""',
+        "bad = [",
+    ],
+)
+def test_preflight_rejects_invalid_project_version(
+    tmp_path: Path, project: str
+) -> None:
+    (tmp_path / "pyproject.toml").write_text(project)
+    with pytest.raises(ReleasePreflightError):
+        preflight.project_version(tmp_path)
+
+
+def test_preflight_only_replaces_owned_output_directories(tmp_path: Path) -> None:
+    with pytest.raises(ReleasePreflightError, match="child of the project root"):
+        preflight._managed_directory(tmp_path, Path(".."))
+    source = tmp_path / "source"
+    source.write_text("preserve")
+    with pytest.raises(ReleasePreflightError, match="not a directory"):
+        preflight._clear_directory(source)
+    assert source.read_text() == "preserve"
+    dist = preflight._managed_directory(tmp_path, Path("dist"))
+    dist.mkdir()
+    (dist / "old.whl").touch()
+    preflight._clear_directory(dist)
+    assert list(dist.iterdir()) == []
+    with pytest.raises(ReleasePreflightError, match="exactly one"):
+        preflight._distribution_files(dist, "1.0.0")
+
+
+def test_clean_worktree_without_head_cannot_release(tmp_path: Path) -> None:
+    with pytest.raises(
+        ReleasePreflightError, match="Cannot resolve the release commit"
+    ):
+        ensure_clean_worktree(tmp_path, runner=lambda _cmd, _cwd: "")

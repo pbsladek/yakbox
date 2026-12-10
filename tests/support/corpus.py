@@ -10,18 +10,14 @@ from yakbox._files import sha256_file
 
 def write_voice(path: Path, *, seconds: int = 20) -> None:
     rate = 16_000
+    voice = (2_000).to_bytes(2, "little", signed=True) * rate
+    silence = bytes(2 * rate)
     with wave.open(str(path), "wb") as writer:
         writer.setnchannels(1)
         writer.setsampwidth(2)
         writer.setframerate(rate)
         for second in range(seconds):
-            amplitude = 0 if second in {6, 13} else 2_000
-            writer.writeframesraw(
-                b"".join(
-                    int(amplitude).to_bytes(2, "little", signed=True)
-                    for _ in range(rate)
-                )
-            )
+            writer.writeframesraw(silence if second in {6, 13} else voice)
 
 
 def write_voice_registry(

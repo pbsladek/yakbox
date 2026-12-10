@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import math
 import wave
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from difflib import SequenceMatcher
 from enum import StrEnum
@@ -659,8 +659,8 @@ def _coalesce_compound_equivalents(
     token_aliases: Mapping[str, tuple[str, ...]] | None = None,
 ) -> tuple[tuple[str, ...], tuple[AlignmentToken, ...]]:
     """Treat joined and split spellings as the same chapter transcript token."""
-    normalized_expected = expected
-    normalized_recognized = recognized
+    normalized_expected = list(expected)
+    normalized_recognized = list(recognized)
     while True:
         matcher = SequenceMatcher(
             a=normalized_expected,
@@ -685,11 +685,7 @@ def _coalesce_compound_equivalents(
                     )
                 )
             ):
-                normalized_expected = (
-                    *normalized_expected[:start_a],
-                    recognized_span[0].text,
-                    *normalized_expected[end_a:],
-                )
+                normalized_expected[start_a:end_a] = [recognized_span[0].text]
                 changed = True
                 break
             if (
@@ -710,15 +706,11 @@ def _coalesce_compound_equivalents(
                         first.confidence, last.confidence
                     ),
                 )
-                normalized_recognized = (
-                    *normalized_recognized[:start_b],
-                    merged,
-                    *normalized_recognized[end_b:],
-                )
+                normalized_recognized[start_b:end_b] = [merged]
                 changed = True
                 break
         if not changed:
-            return normalized_expected, normalized_recognized
+            return tuple(normalized_expected), tuple(normalized_recognized)
 
 
 def _coalesce_directional_alias_equivalents(
@@ -730,7 +722,7 @@ def _coalesce_directional_alias_equivalents(
     """Resolve configured one-way aliases without remapping canonical terms."""
     if not token_aliases:
         return recognized
-    normalized = recognized
+    normalized = list(recognized)
     while True:
         matcher = SequenceMatcher(
             a=expected,
@@ -745,19 +737,15 @@ def _coalesce_directional_alias_equivalents(
             recognized_token = normalized[start_b]
             if recognized_token.text not in token_aliases.get(expected_token, ()):
                 continue
-            normalized = (
-                *normalized[:start_b],
-                replace(recognized_token, text=expected_token),
-                *normalized[end_b:],
-            )
+            normalized[start_b] = replace(recognized_token, text=expected_token)
             changed = True
             break
         if not changed:
-            return normalized
+            return tuple(normalized)
 
 
 def _joined_aliases_match(
-    expected: tuple[str, ...],
+    expected: Sequence[str],
     recognized: str,
     aliases: Mapping[str, tuple[str, ...]] | None,
 ) -> bool:

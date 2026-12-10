@@ -515,3 +515,13 @@ def test_manifest_rejects_invalid_short_utterance_policy(
 
     with pytest.raises(ValidationError, match=match):
         load_manifest(path)
+
+
+@pytest.mark.parametrize("version", ["true", "1.0"])
+def test_manifest_version_requires_an_integer(tmp_path: Path, version: str) -> None:
+    path = _write_manifest(tmp_path)
+    path.write_text(
+        path.read_text().replace("schema_version = 1", f"schema_version = {version}")
+    )
+    with pytest.raises(ValidationError, match="schema_version"):
+        load_manifest(path)

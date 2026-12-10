@@ -14,9 +14,20 @@ from typing import ClassVar, Protocol, cast
 import pytest
 from tests.support.model_files import snapshot_files
 
+from yakbox import local
 from yakbox.chatterbox_models import record_snapshot
-from yakbox.errors import ArtifactError, ModelIntegrityError
-from yakbox.local import LocalChatterboxService, _import_chatterbox_module
+from yakbox.errors import (
+    ArtifactError,
+    BackendUnavailableError,
+    ModelIntegrityError,
+    ValidationError,
+)
+from yakbox.local import (
+    LocalChatterboxService,
+    _import_chatterbox_module,
+    _resolve_device,
+    _wav_duration,
+)
 from yakbox.speech import (
     AudioFormat,
     ChatterboxSynthesisOptions,
@@ -622,3 +633,110 @@ async def test_reference_encoder_runs_in_inference_mode_before_caching(
     )
     assert called_in_context == [True, True]
     assert not active
+
+
+@pytest.mark.parametrize(
+    ("cuda", "mps", "expected"),
+    [(True, True, "cuda"), (False, True, "mps"), (False, False, "cpu")],
+)
+def test_auto_device_uses_available_accelerator(
+    monkeypatch: pytest.MonkeyPatch, cuda: bool, mps: bool, expected: str
+) -> None:
+    torch = SimpleNamespace(
+        cuda=SimpleNamespace(is_available=lambda: cuda),
+        backends=SimpleNamespace(mps=SimpleNamespace(is_available=lambda: mps)),
+    )
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    assert _resolve_device(" AUTO ") == expected
+
+
+def test_missing_backends_fail_before_creating_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with pytest.raises(ValidationError, match="must not be empty"):
+        local._resolve_device(" ")
+    monkeypatch.setitem(sys.modules, "torch", None)
+    with pytest.raises(BackendUnavailableError, match="not installed"):
+        local._resolve_device("auto")
+    with pytest.raises(ValidationError, match="cache size"):
+        LocalChatterboxService(conditioning_cache_size=0)
+    service = LocalChatterboxService(device="cpu")
+    request = SpeechSynthesisRequest("Hi.", "narrator")
+    with pytest.raises(BackendUnavailableError, match="not loaded"):
+        service._prepare_tts_reference(request, 0.5)
+    dest = tmp_path / "out.wav"
+    monkeypatch.setitem(sys.modules, "chatterbox.tts", None)
+    with pytest.raises(BackendUnavailableError, match="not installed"):
+        service._synthesize_one(request, dest, overwrite=False)
+    assert not dest.exists()
+
+
+@pytest.mark.asyncio
+async def test_output_constraints_precede_local_model_loading(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = LocalChatterboxService(device="cpu")
+    dest = tmp_path / "out.wav"
+    with pytest.raises(ValidationError, match="writes WAV"):
+        await service.synthesize_to_file(
+            SpeechSynthesisRequest("Hi.", "a", output_format=AudioFormat.MP3), dest
+        )
+    (tmp_path / "in.wav").touch()
+    request = SpeechTransformationRequest(input_path=tmp_path / "in.wav", voice="a")
+    dest.write_bytes(b"existing")
+    with pytest.raises(ArtifactError, match="already exists"):
+        await service.transform_to_file(request, dest)
+    monkeypatch.setitem(sys.modules, "chatterbox.vc", None)
+    with pytest.raises(BackendUnavailableError, match="not installed"):
+        await service.transform_to_file(request, dest, overwrite=True)
+    assert dest.read_bytes() == b"existing"
+
+
+@pytest.mark.asyncio
+async def test_evicted_reference_is_reencoded_when_a_character_returns(
+    tmp_path: Path, mocked_chatterbox: None
+) -> None:
+    del mocked_chatterbox
+    service = LocalChatterboxService(device="cpu", conditioning_cache_size=1)
+    for index, name in enumerate(("Anna", "Ben", "Anna")):
+        reference = tmp_path / f"{name}.wav"
+        reference.write_bytes(name.encode())
+        await service.synthesize_to_file(
+            SpeechSynthesisRequest("Hello.", name, reference_audio=reference),
+            tmp_path / f"{index}.wav",
+        )
+    assert [Path(path).stem for path, _ in _Factory.model.prepare_calls] == [
+        "Anna",
+        "Ben",
+        "Anna",
+    ]
+    assert service.conditioning_cache_entries == 1
+
+
+def test_mlx_rejects_cpu_even_for_verified_model(tmp_path: Path) -> None:
+    root = snapshot_files(tmp_path / "model", "mlx-turbo")
+    record = record_snapshot(
+        root,
+        variant="mlx-turbo",
+        repository="mlx-community/chatterbox-turbo",
+        revision="a" * 40,
+        license_id="Apache-2.0",
+    )
+    options = ChatterboxSynthesisOptions(
+        variant="mlx-turbo",
+        model_directory=root,
+        model_fingerprint=str(record["fingerprint"]),
+    )
+    with pytest.raises(ValidationError, match="requires device auto or mps"):
+        LocalChatterboxService(device="cpu")._load_tts(options)
+
+
+def test_corrupt_or_empty_wav_reports_backend_artifact_failure(tmp_path: Path) -> None:
+    audio = tmp_path / "audio.wav"
+    audio.write_bytes(b"not audio")
+    with pytest.raises(ArtifactError, match="unreadable WAV"):
+        _wav_duration(audio)
+    with wave.open(str(audio), "wb") as stream:
+        stream.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+    with pytest.raises(ArtifactError, match="empty WAV"):
+        _wav_duration(audio)

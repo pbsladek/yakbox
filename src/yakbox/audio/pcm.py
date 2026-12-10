@@ -5,8 +5,9 @@ from __future__ import annotations
 import sys
 from array import array
 from collections.abc import Sequence
+from typing import Literal
 
-_PCM_TYPES = {2: "h", 4: "i"}
+_PCM_TYPES: dict[int, Literal["h", "i"]] = {2: "h", 4: "i"}
 
 
 def decode_pcm(data: bytes, width: int) -> array[int]:

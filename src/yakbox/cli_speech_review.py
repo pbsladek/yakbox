@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from pathlib import Path
-from typing import NoReturn, Protocol
+from typing import NoReturn
 
 import click
 
+from yakbox.cli_callbacks import CommandCallbacks, Emit, callbacks
 from yakbox.errors import ValidationError, YakboxError
 from yakbox.speech.analysis_disposition import (
     HumanReviewDecision,
@@ -19,46 +20,16 @@ from yakbox.speech.analysis_disposition import (
 _MAXIMUM_NOTES_BYTES = 4_096
 
 
-class _Emit(Protocol):
-    def __call__(
-        self,
-        value: dict[str, object],
-        message: str,
-        *,
-        status: str = "ok",
-        exit_code: int = 0,
-    ) -> None: ...
-
-
-_emit_callback: _Emit | None = None
-_fail_callback: Callable[[Exception], NoReturn] | None = None
-
-
 def register_speech_review_commands(
     main: click.Group,
     *,
-    emit: _Emit,
+    emit: Emit,
     fail: Callable[[Exception], NoReturn],
     expose: bool = False,
 ) -> None:
     """Configure review commands and expose them only after public cutover."""
-    global _emit_callback, _fail_callback  # noqa: PLW0603 - CLI composition root
-    _emit_callback = emit
-    _fail_callback = fail
     if expose:
-        main.add_command(speech_group)
-
-
-def _emit(value: dict[str, object], message: str) -> None:
-    if _emit_callback is None:
-        raise RuntimeError("Speech review CLI commands were not registered")
-    _emit_callback(value, message)
-
-
-def _fail(error: Exception) -> NoReturn:
-    if _fail_callback is None:
-        raise RuntimeError("Speech review CLI commands were not registered")
-    _fail_callback(error)
+        CommandCallbacks(emit, fail).register(main, speech_group)
 
 
 @click.group("speech")
@@ -82,8 +53,8 @@ def speech_reviews_list_command(manifest: Path) -> None:
         store = _store_for_manifest(manifest)
         statuses = store.list()
     except (YakboxError, OSError, ValueError) as error:
-        _fail(error)
-    _emit(
+        callbacks().fail(error)
+    callbacks().emit(
         human_review_status_report(statuses),
         f"Found {len(statuses)} speech review candidate(s)",
     )
@@ -100,8 +71,8 @@ def speech_reviews_show_command(manifest: Path, review_id: str) -> None:
     try:
         status = _store_for_manifest(manifest).show(review_id)
     except (YakboxError, OSError, ValueError) as error:
-        _fail(error)
-    _emit(
+        callbacks().fail(error)
+    callbacks().emit(
         human_review_status_report((status,)),
         f"Speech review {review_id} is {status.state.value}",
     )
@@ -150,8 +121,8 @@ def speech_reviews_resolve_command(
             notes=_read_notes(notes_file),
         )
     except (YakboxError, OSError, UnicodeError, ValueError) as error:
-        _fail(error)
-    _emit(
+        callbacks().fail(error)
+    callbacks().emit(
         disposition.to_dict(),
         f"Speech review {review_id} resolved as {disposition.decision.value}",
     )

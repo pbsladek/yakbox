@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 
 from yakbox._files import atomic_write_json
 from yakbox.audiobook.journal import RunJournal
-from yakbox.contracts import runtime_metadata
+from yakbox.contracts import is_string_dict, runtime_metadata
 
 if TYPE_CHECKING:
     from yakbox.audiobook.planner import BuildPlan
@@ -196,7 +196,7 @@ def _recent_json(path: Path, *, since: datetime | None) -> dict[str, object] | N
         raw = json.loads(path.read_text(encoding="utf-8"))
     except OSError, json.JSONDecodeError:
         return None
-    if not isinstance(raw, dict):
+    if not is_string_dict(raw):
         return None
     timestamp = raw.get("timestamp")
     if since is not None and (

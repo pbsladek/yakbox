@@ -8,7 +8,7 @@ from yakbox.contracts import runtime_metadata
 
 
 class DiagnosticStatus(StrEnum):
-    PASS = "pass"  # noqa: S105 - diagnostic status, not a credential
+    PASS = "pass"  # noqa: S105 - public diagnostic status label
     WARN = "warn"
     FAIL = "fail"
     SKIP = "skip"

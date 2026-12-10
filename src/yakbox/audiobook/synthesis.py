@@ -592,7 +592,7 @@ async def _render_adaptive_chunks(
                 raise
             budget.reduce_after_failure(len(batch))
             await speech.release()
-            # Each completed file is atomic and already cached by the batch renderer.
+            # Earlier items may have usable WAVs even if the batch ran out of memory.
             failed = [item for item in batch if not _is_readable_wav(item[1])]
             remaining.extendleft(reversed(failed))
             singleton_retried = len(batch) == 1 and bool(failed)

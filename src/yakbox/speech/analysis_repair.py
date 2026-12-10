@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import re
 import wave
 from dataclasses import asdict, dataclass
@@ -10,6 +9,7 @@ from enum import StrEnum
 from itertools import pairwise
 from pathlib import Path
 
+from yakbox._async import gather_owned
 from yakbox._files import sha256_file
 from yakbox.audio.splice import (
     AdaptiveSpliceEvidence,
@@ -105,6 +105,7 @@ class ApprovedReplacementTake:
         if (
             not self.verification.accepted
             or self.verification.scope is not VerificationScope.CANDIDATE
+            or self.verification.artifact_digest != self.replacement_digest
             or self.verification.forced_alignment_fingerprint
             != self.forced_alignment_fingerprint
         ):
@@ -424,7 +425,7 @@ async def _analyze_repair_anchors(
     after: RepairAnchorInput,
     language: str,
 ) -> tuple[EnsembleAnalysis, EnsembleAnalysis]:
-    analyses = await asyncio.gather(
+    before_analysis, after_analysis = await gather_owned(
         ensemble.analyze(
             before.audio,
             expected_tokens=before.expected_tokens,
@@ -442,11 +443,13 @@ async def _analyze_repair_anchors(
             high_risk=True,
         ),
     )
-    if any(not analysis.verification.accepted for analysis in analyses):
+    if not (
+        before_analysis.verification.accepted and after_analysis.verification.accepted
+    ):
         raise SpeechAnalysisError(
             "Original repair anchors failed independent consensus"
         )
-    return analyses
+    return before_analysis, after_analysis
 
 
 def plan_repair_batch(
@@ -550,8 +553,8 @@ def assemble_repair_batch(
         destination,
         overwrite=True,
     )
-    if cache is not None:
-        cache.store_audio(stage="reconstruction", key=key, source=destination)
+    if cache is not None and event is not None:
+        cache.store_audio(stage="reconstruction", key=event.key, source=destination)
     return RepairBatchCandidate(
         plan,
         destination,

@@ -24,6 +24,7 @@ from yakbox.speech.analysis_protocol import (
     AnalysisWorkerResponse,
     RecognitionBatchItem,
     RecognitionManyWorkerRequest,
+    StatusWorkerRequest,
     WorkerBatchFinished,
     WorkerErrorCode,
     WorkerFailure,
@@ -33,10 +34,12 @@ from yakbox.speech.analysis_protocol import (
 )
 from yakbox.speech.analysis_runtime import (
     BUILT_IN_WORKERS,
+    AnalysisWorkerPool,
     IsolatedAnalysisWorker,
     WorkerBackedForcedAligner,
+    WorkerBackedSpeechRecognizer,
 )
-from yakbox.speech.analysis_scheduler import OperationMetrics
+from yakbox.speech.analysis_scheduler import OperationMetrics, WorkerHandshake
 
 
 def _worker(root: Path, family: str = "whisper") -> IsolatedAnalysisWorker:
@@ -255,3 +258,191 @@ async def test_forced_aligner_client_rejects_failures_and_wrong_evidence_types(
         await aligner.force_align(
             audio, "hello", language="en", purpose=AlignmentPurpose.NON_AUTHORITATIVE
         )
+
+
+@pytest.mark.asyncio
+async def test_pool_routes_all_engine_roles_and_closes_each_resident_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workers = {name: _worker(tmp_path, name) for name in BUILT_IN_WORKERS}
+    with pytest.raises(ValidationError, match="every built-in family"):
+        AnalysisWorkerPool({"qwen": workers["qwen"]})
+    pool = AnalysisWorkerPool(workers)
+    assert pool.for_engine("qwen-forced") is pool.for_engine("qwen") is workers["qwen"]
+    with pytest.raises(ValidationError, match="Unknown"):
+        pool.for_engine("unknown")
+    closes = [AsyncMock() for _ in workers]
+    for worker, close in zip(workers.values(), closes, strict=True):
+        monkeypatch.setattr(worker, "close", close)
+    await pool.close()
+    for close in closes:
+        close.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    ("frame", "message"), [(b"", "incomplete"), (b"{}\n", "field"), (b"bad\n", "JSON")]
+)
+@pytest.mark.asyncio
+async def test_handshake_failure_discards_child_and_never_marks_it_ready(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, frame: bytes, message: str
+) -> None:
+    worker = _worker(tmp_path)
+    stdout = asyncio.StreamReader()
+    stdout.feed_data(frame)
+    stdout.feed_eof()
+    process = Mock(stdout=stdout, returncode=None, wait=AsyncMock(return_value=0))
+    monkeypatch.setattr(
+        asyncio, "create_subprocess_exec", AsyncMock(return_value=process)
+    )
+    with pytest.raises(WorkerProtocolError, match=message):
+        await worker.start()
+    process.terminate.assert_called_once()
+    assert worker.generation == 1 and worker.handshake is None and worker.pid is None
+
+
+@pytest.mark.asyncio
+async def test_single_request_boundary_rejects_batches_and_invalid_timeout_before_start(
+    tmp_path: Path,
+) -> None:
+    worker = _worker(tmp_path)
+    with pytest.raises(ValidationError, match="timeout"):
+        await worker.request(StatusWorkerRequest("status"), timeout_seconds=0)
+    with pytest.raises(WorkerProtocolError, match="request_many"):
+        await worker.request(_request(), timeout_seconds=5)
+    assert worker.generation == 0
+
+
+@pytest.mark.parametrize(
+    ("result", "message"),
+    [
+        (WorkerFailure("req", WorkerErrorCode.TIMEOUT, "timeout", True), "timeout"),
+        (_success(), "batch frame"),
+        (WorkerSuccess("req", None), "recognition evidence"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_recognizer_client_cannot_use_missing_or_incorrect_worker_evidence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    result: AnalysisWorkerResponse,
+    message: str,
+) -> None:
+    audio = tmp_path / "audio.wav"
+    span = write_audio_span(audio)
+    worker = _worker(tmp_path)
+    monkeypatch.setattr(worker, "request", AsyncMock(return_value=result))
+
+    def client(timeout: float, engine: str) -> WorkerBackedSpeechRecognizer:
+        return WorkerBackedSpeechRecognizer(
+            engine=engine,
+            worker=worker,
+            audio_root=tmp_path,
+            adapter_fingerprint=SHA_B,
+            timeout_seconds=timeout,
+        )
+
+    with pytest.raises(ValidationError, match="timeout"):
+        client(0, "whisper")
+    with pytest.raises(ValidationError, match="family"):
+        client(5, "parakeet")
+    with pytest.raises((SpeechAnalysisError, WorkerProtocolError), match=message):
+        await client(5, "whisper").recognize(audio, language="en", span=span)
+
+
+def test_worker_definition_binds_lock_and_requires_unique_packages() -> None:
+    definition = BUILT_IN_WORKERS["whisper"]
+    assert definition.environment_fingerprint(
+        SHA_A
+    ) != definition.environment_fingerprint(SHA_B)
+    with pytest.raises(ValidationError, match="constraint"):
+        replace(definition.packages[0], version="")
+    for changes, message in [
+        ({"family": ""}, "incomplete"),
+        ({"packages": definition.packages * 2}, "unique"),
+        ({"python_version": "3.13"}, "3.14"),
+    ]:
+        with pytest.raises(ValidationError, match=message):
+            replace(definition, **changes)
+
+
+def test_forced_aligner_rejects_incompatible_worker_family(
+    tmp_path: Path,
+) -> None:
+    with pytest.raises(ValidationError, match="family"):
+        WorkerBackedForcedAligner(
+            engine="qwen-forced",
+            worker=_worker(tmp_path),
+            audio_root=tmp_path,
+            adapter_fingerprint=SHA_A,
+            timeout_seconds=1,
+        )
+
+
+@pytest.mark.parametrize(
+    ("problem", "message"), [("missing stdin", "pipes"), ("wrong id", "request ID")]
+)
+@pytest.mark.asyncio
+async def test_worker_discards_protocol_violations_in_single_requests(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, problem: str, message: str
+) -> None:
+    worker = _worker(tmp_path)
+    process = Mock(
+        stdout=Mock(),
+        stdin=None if problem == "missing stdin" else Mock(drain=AsyncMock()),
+    )
+    monkeypatch.setattr(worker, "_ensure_process", AsyncMock(return_value=process))
+    monkeypatch.setattr(
+        worker, "_read_response", AsyncMock(return_value=WorkerSuccess("other", None))
+    )
+    with pytest.raises(WorkerProtocolError, match=message):
+        await worker.request(StatusWorkerRequest("this"), timeout_seconds=1)
+    await worker.wait_idle()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("close_during_start", [False, True])
+async def test_concurrent_starts_share_one_child_and_reap_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, close_during_start: bool
+) -> None:
+    worker = _worker(tmp_path)
+    spawned: list[asyncio.subprocess.Process] = []
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    read_handshake = worker._read_handshake
+
+    async def delayed_handshake(process: asyncio.subprocess.Process) -> WorkerHandshake:
+        spawned.append(process)
+        entered.set()
+        await release.wait()
+        return await read_handshake(process)
+
+    monkeypatch.setattr(worker, "_read_handshake", delayed_handshake)
+    async with asyncio.timeout(10):
+        starts = [asyncio.create_task(worker.start()) for _ in range(3)]
+        try:
+            await entered.wait()
+            starts[0].cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await starts[0]
+            if close_during_start:
+                await worker.close()
+                results = await asyncio.gather(*starts[1:], return_exceptions=True)
+                assert all(
+                    isinstance(result, asyncio.CancelledError) for result in results
+                )
+            else:
+                release.set()
+                first, second = await asyncio.gather(*starts[1:])
+                assert first == second == worker.handshake
+                assert (
+                    await worker.request(
+                        StatusWorkerRequest("status"), timeout_seconds=2
+                    )
+                ).request_id == "status"
+        finally:
+            release.set()
+            await worker.close()
+            await asyncio.gather(*starts, return_exceptions=True)
+    assert len(spawned) == worker.generation == 1
+    assert spawned[0].returncode is not None
+    assert worker.pid is None and worker.handshake is None

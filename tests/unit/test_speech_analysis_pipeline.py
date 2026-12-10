@@ -1,14 +1,18 @@
 from __future__ import annotations
 
+import asyncio
+import threading
 import wave
 from collections.abc import Mapping
 from copy import deepcopy
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 from jsonschema import Draft202012Validator
 from jsonschema import ValidationError as SchemaError
 
+from yakbox._files import sha256_file
 from yakbox.errors import SpeechAnalysisError, ValidationError
 from yakbox.schemas import load_schema
 from yakbox.speech.analysis_cache import LayeredEvidenceCache
@@ -794,3 +798,147 @@ async def test_hierarchical_chapter_escalates_only_disagreement_window(
     assert result.defects[0].selector.chunk_id == "chunk-b"
     assert "recognition:qwen:window-one.wav" not in calls
     assert "recognition:qwen:window-two.wav" in calls
+
+
+@pytest.mark.asyncio
+async def test_recognizer_failure_drains_sibling_and_hashes_off_loop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    loop_thread = threading.get_ident()
+    hash_threads = []
+
+    def digest(path: Path) -> str:
+        hash_threads.append(threading.get_ident())
+        return sha256_file(path)
+
+    monkeypatch.setattr("yakbox.speech.analysis_pipeline.sha256_file", digest)
+    started, stopped = asyncio.Event(), asyncio.Event()
+
+    async def recognize(
+        service: FakeSpeechRecognizer, *_args: object, **_kwargs: object
+    ) -> RecognitionResult:
+        if service.fingerprint == "whisper-fingerprint":
+            await started.wait()
+            raise SpeechAnalysisError("recognizer failed")
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            stopped.set()
+        raise AssertionError("sibling should be cancelled")
+
+    monkeypatch.setattr(FakeSpeechRecognizer, "recognize", recognize)
+    audio = tmp_path / "chapter.wav"
+    _write_wav(audio)
+    with pytest.raises(SpeechAnalysisError, match="recognizer failed"):
+        await _ensemble({}, []).analyze(
+            audio,
+            expected_tokens=("hello",),
+            clip_class=ClipClass.CHAPTER,
+            scope=VerificationScope.MASTER,
+        )
+    assert stopped.is_set()
+    assert hash_threads and loop_thread not in hash_threads
+
+
+@pytest.mark.parametrize(
+    ("coordinates", "message"),
+    [
+        ([(0, 0), (1, 1)], "three markers"),
+        ([(0, 0), (1, 1), (2, 1)], "monotonic"),
+        ([(0, 0), (1, 2), (2, 4)], "residual"),
+    ],
+)
+def test_unreliable_timing_markers_cannot_qualify_a_coordinate_map(
+    coordinates: list[tuple[int, int]], message: str
+) -> None:
+    with pytest.raises(ValidationError, match=message):
+        qualify_frame_timing_map(
+            source_rate=100,
+            destination_rate=100,
+            source_frame_count=100,
+            destination_frame_count=100,
+            markers=tuple(TimingMarkerObservation(*pair) for pair in coordinates),
+            maximum_residual_frames=0,
+        )
+
+
+def test_release_and_repair_identifiers_require_real_source_projections(
+    tmp_path: Path,
+) -> None:
+    with pytest.raises(ValidationError, match="path-safe"):
+        release_verification_path(tmp_path, "../outside")
+    with pytest.raises(ValidationError, match="negative"):
+        TimingMarkerObservation(-1, 0)
+    with pytest.raises(ValidationError, match="fingerprint"):
+        JoinPcmEvidence(0, 0, 0, True, "invalid")
+    with pytest.raises(ValidationError, match="named and ordered"):
+        BoundaryObservation("vad", 100, 1)
+    with pytest.raises(ValidationError, match="three sources"):
+        boundary_agreement((BoundaryObservation("vad", 0, 100),), tolerance_frames=0)
+    with pytest.raises(SpeechAnalysisError, match="no assembly-manifest source"):
+        selector_for_span(LexicalSpan(0, 1), ())
+
+
+@pytest.mark.asyncio
+async def test_hierarchical_verification_requires_contiguous_window_and_chunk_ownership(
+    tmp_path: Path,
+) -> None:
+    first = ChapterWindowInput("a", tmp_path / "a.wav", ("one",), 0, 1)
+    second = ChapterWindowInput("b", tmp_path / "b.wav", ("two",), 1, 2)
+    chunk = ExpectedChunkSpan(
+        "c1", 0, 1, "story.md", 1, 1, "speaker", "voice", None, None
+    )
+    with pytest.raises(ValidationError, match="projection"):
+        replace(chunk, token_end=0)
+    with pytest.raises(ValidationError, match="ownership"):
+        replace(first, owned_token_end=2)
+    for windows, chunks, message in [
+        ((second,), (), "token zero"),
+        (
+            (first, replace(second, owned_token_start=2, owned_token_end=3)),
+            (),
+            "contiguous",
+        ),
+        ((first, second), (chunk,), "cover chapter"),
+        ((first, second), (chunk, replace(chunk, token_end=2)), "contiguous"),
+    ]:
+        with pytest.raises(ValidationError, match=message):
+            await verify_chapter_hierarchical(
+                _ensemble({}, []),
+                chapter_id="chapter",
+                windows=windows,
+                chunk_spans=chunks,
+            )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("problem", "message"),
+    [
+        ("unnormalized", "normalized"),
+        ("malformed", "Cannot inspect"),
+        ("stereo", "mono"),
+    ],
+)
+async def test_ensemble_refuses_unusable_input_before_recognition(
+    tmp_path: Path, problem: str, message: str
+) -> None:
+    audio = tmp_path / "audio.wav"
+    tokens = ("Upper",) if problem == "unnormalized" else ("hello",)
+    if problem == "stereo":
+        with wave.open(str(audio), "wb") as writer:
+            writer.setparams((2, 2, 16000, 0, "NONE", "not compressed"))
+            writer.writeframes(bytes(200))
+    else:
+        audio.write_bytes(b"not a wave")
+    calls: list[str] = []
+    with pytest.raises(ValidationError, match=message):
+        await _ensemble({}, calls).analyze(
+            audio,
+            expected_tokens=tokens,
+            clip_class=ClipClass.SENTENCE,
+            scope=VerificationScope.CANDIDATE,
+        )
+    assert calls == []

@@ -3,23 +3,28 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable
 from contextlib import AsyncExitStack
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 
 from yakbox._files import atomic_write_json, safe_child
+from yakbox.audio.processes import run_media
 from yakbox.audiobook.backend import BuildSpeechSession
 from yakbox.audiobook.build import (
     PreparedBuild,
-    _execute_prepared_locked,
-    _validate_storage_preflight,
     prepare_build,
 )
 from yakbox.audiobook.build_artifacts import PlanArtifacts
 from yakbox.audiobook.journal import file_lock, new_run_id
 from yakbox.audiobook.manifest import load_manifest
-from yakbox.contracts import runtime_metadata, schema_uri
+from yakbox.contracts import (
+    is_schema_version,
+    is_timestamp,
+    runtime_metadata,
+    schema_uri,
+)
 from yakbox.errors import BuildError, ValidationError, YakboxError, stable_error_code
 
 
@@ -49,7 +54,9 @@ class BuildQueue:
 
 
 def _read_job(value: object) -> QueueJob:
-    if not isinstance(value, dict):
+    if not isinstance(value, dict) or value.keys() != {
+        f.name for f in fields(QueueJob)
+    }:
         raise ValidationError("Invalid build queue job")
     for field in ("id", "manifest", "target"):
         if not isinstance(value.get(field), str) or not value[field]:
@@ -57,12 +64,16 @@ def _read_job(value: object) -> QueueJob:
     for field in ("chapter", "plan_fingerprint", "error"):
         if value.get(field) is not None and not isinstance(value[field], str):
             raise ValidationError(f"Invalid build queue job field: {field}")
+    fingerprint = value.get("plan_fingerprint")
+    if fingerprint is not None and not re.fullmatch(r"[0-9a-f]{64}", fingerprint):
+        raise ValidationError("Invalid build queue plan fingerprint")
     status = value.get("status")
     completed = value.get("completed_chapters")
     if (
         status not in ("queued", "running", "failed", "complete")
         or not isinstance(completed, list)
         or any(not isinstance(item, str) for item in completed)
+        or len(set(completed)) != len(completed)
     ):
         raise ValidationError("Invalid build queue checkpoint")
     return QueueJob(
@@ -77,6 +88,15 @@ def _read_job(value: object) -> QueueJob:
     )
 
 
+def _valid_queue_metadata(raw: dict[str, object]) -> bool:
+    return (
+        raw.get("$schema") == schema_uri("audiobook-build-queue")
+        and is_schema_version(raw.get("schema_version"))
+        and isinstance(raw.get("yakbox_version"), str)
+        and is_timestamp(raw.get("timestamp"), require_utc=False)
+    )
+
+
 def read_queue(path: Path) -> BuildQueue:
     """Read the last committed queue state."""
     try:
@@ -87,8 +107,7 @@ def read_queue(path: Path) -> BuildQueue:
         raise ValidationError(f"Cannot read build queue: {path}") from error
     if (
         not isinstance(raw, dict)
-        or raw.get("$schema") != schema_uri("audiobook-build-queue")
-        or raw.get("schema_version") != 1
+        or not _valid_queue_metadata(raw)
         or type(raw.get("paused")) is not bool
         or not isinstance(raw.get("jobs"), list)
     ):
@@ -185,7 +204,7 @@ async def _run_job(path: Path, job: QueueJob) -> None:
         log = safe_child(log_root, log_root / f"{job.id}.log")
         with prepared.execution_lock():
             prepared = prepared.with_run_history()
-            _validate_storage_preflight(prepared.work().report)
+            await run_media(prepared.validate_storage)
             async with AsyncExitStack() as stack:
                 await _run_chapters(
                     path, job, prepared, prepared.speech_session(stack, log)
@@ -210,12 +229,11 @@ async def _run_chapters(
         if read_queue(path).paused:
             return
         chapter = prepared.for_chapters(frozenset({chapter_id}))
-        if chapter_id in completed and all(
-            artifacts.reusable(node) for node in chapter.nodes
+        if chapter_id in completed and await run_media(
+            artifacts.all_reusable, chapter.nodes
         ):
             continue
-        result = await _execute_prepared_locked(
-            chapter,
+        result = await chapter.execute_locked(
             dry_run=False,
             resume=True,
             progress=None,

@@ -120,7 +120,7 @@ def require_model_path(model: str, revision: str | None) -> Path:
         identity = f"{model}@{revision}" if revision else model
         raise BackendUnavailableError(
             f"MLX Whisper model is not installed: {identity}; run "
-            f"yakbox whisper models install --model {model!r}"
+            f"yakbox setup models whisper install --model {model!r}"
         )
     if not status.verified:
         raise BackendUnavailableError(

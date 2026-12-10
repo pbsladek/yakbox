@@ -11,9 +11,9 @@ from pathlib import Path
 from typing import cast
 
 from yakbox._files import safe_child
-from yakbox.audiobook.journal import _validate_event, target_locked
+from yakbox.audiobook.journal import _validate_event, file_locked
 from yakbox.audiobook.planner import BuildStage
-from yakbox.contracts import schema_uri
+from yakbox.contracts import is_schema_version, schema_uri
 from yakbox.errors import BuildError
 
 _NODE_EVENTS = {
@@ -94,7 +94,7 @@ def read_run_history(
         try:
             summary = _read_summary(path)
         except FileNotFoundError:
-            continue  # Cleanup can remove a run between discovery and reading.
+            continue  # Cleanup may have removed the run.
         if summary["target"] == target:
             summaries.append(summary)
             if limit is not None and len(summaries) >= limit:
@@ -110,7 +110,7 @@ def _read_summary(path: Path) -> dict[str, object]:
     if (
         not isinstance(raw, dict)
         or raw.get("$schema") != schema_uri("audiobook-run")
-        or raw.get("schema_version") != 1
+        or not is_schema_version(raw.get("schema_version"))
         or raw.get("run_id") != path.parent.name
         or not isinstance(raw.get("target"), str)
     ):
@@ -118,28 +118,64 @@ def _read_summary(path: Path) -> dict[str, object]:
     return cast(dict[str, object], raw)
 
 
-def read_run_progress(workspace: Path, target: str) -> RunProgress | None:
-    """Read the most recently active run for a target, including unfinished runs."""
+def known_run_ids(workspace: Path) -> frozenset[str]:
+    """Identify run directories already present when waiting for a new run."""
     root = workspace.resolve()
     runs = safe_child(root, root / ".yakbox" / "runs")
-    for plan_path in _recent_plans(root, runs):
+    return (
+        frozenset(path.name for path in runs.iterdir())
+        if runs.is_dir()
+        else frozenset()
+    )
+
+
+def read_run_progress(
+    workspace: Path,
+    target: str | None,
+    *,
+    run_id: str | None = None,
+    exclude: frozenset[str] = frozenset(),
+) -> RunProgress | None:
+    """Read a named or recent run for a target, including unfinished runs."""
+    root = workspace.resolve()
+    runs = safe_child(root, root / ".yakbox" / "runs")
+    if (
+        run_id is not None
+        and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", run_id) is None
+    ):
+        raise BuildError("Expected a run ID")
+    plans = (
+        (safe_child(runs, runs / run_id / "plan.json"),)
+        if run_id is not None
+        else _recent_plans(root, runs)
+    )
+    for plan_path in plans:
+        if plan_path.parent.name in exclude:
+            continue
         try:
             plan = _read_plan(plan_path)
         except FileNotFoundError:
-            continue  # Cleanup can remove an old run between discovery and reading.
-        if plan.get("target") != target:
+            continue  # Cleanup may have removed the run.
+        plan_target = plan.get("target")
+        if not isinstance(plan_target, str) or (
+            target is not None and plan_target != target
+        ):
             continue
         nodes = _plan_nodes(plan)
-        run_id = plan_path.parent.name
-        journal = safe_child(root, plan_path.with_name("journal.ndjson"))
-        events = _read_events(journal, run_id)
-        state, updated = _apply_events(nodes, events)
-        if state in {"running", "waiting"} and not target_locked(
-            root / ".yakbox", target
-        ):
-            state = "stopped"
-        return RunProgress(run_id, target, state, updated)
+        return _journal_progress(root, plan_path, plan_target, nodes)
     return None
+
+
+def _journal_progress(
+    root: Path, plan_path: Path, target: str, nodes: tuple[NodeStatus, ...]
+) -> RunProgress:
+    run_id = plan_path.parent.name
+    journal = safe_child(root, plan_path.with_name("journal.ndjson"))
+    active = file_locked(journal)
+    state, updated = _apply_events(nodes, _read_events(journal, run_id))
+    if state in {"running", "waiting"} and not active and not file_locked(journal):
+        state = "stopped"
+    return RunProgress(run_id, target, state, updated)
 
 
 def _recent_plans(root: Path, runs: Path) -> tuple[Path, ...]:
@@ -163,7 +199,7 @@ def _read_plan(path: Path) -> dict[str, object]:
     if (
         not isinstance(raw, dict)
         or raw.get("$schema") != schema_uri("audiobook-plan")
-        or raw.get("schema_version") != 1
+        or not is_schema_version(raw.get("schema_version"))
     ):
         raise BuildError("Unsupported saved build plan")
     return cast(dict[str, object], raw)
@@ -368,7 +404,7 @@ def read_saved_timings(workspace: Path, run_id: str) -> SavedTimings | None:
     if (
         not isinstance(raw, dict)
         or raw.get("$schema") != schema_uri("audiobook-performance")
-        or raw.get("schema_version") != 1
+        or not is_schema_version(raw.get("schema_version"))
         or raw.get("run_id") != run_id
     ):
         raise BuildError("Invalid saved performance report")

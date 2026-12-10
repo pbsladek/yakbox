@@ -19,12 +19,14 @@ def test_init_preserves_existing_pronunciations_and_manuscript(tmp_path: Path) -
     pronunciation = tmp_path / "pronunciations.toml"
     pronunciation.write_bytes(b"schema_version = 1\n# Keep my dictionary.\n")
     original = {path: path.read_bytes() for path in (source, pronunciation)}
-    result = CliRunner().invoke(main, ["--json", "init", str(tmp_path)])
+    result = CliRunner().invoke(main, ["--json", "init", "--demo", str(tmp_path)])
     assert result.exit_code == 0, result.output
     validate_contract("cli-output", json.loads(result.output))
     assert {path: path.read_bytes() for path in original} == original
     assert (
-        CliRunner().invoke(main, ["validate", str(tmp_path / "yakbox.toml")]).exit_code
+        CliRunner()
+        .invoke(main, ["check", "--manifest", str(tmp_path / "yakbox.toml")])
+        .exit_code
         == 0
     )
     assert not list(tmp_path.rglob("*.part"))
@@ -39,7 +41,7 @@ def test_init_rejects_paths_outside_workspace_before_writing(
     outside = tmp_path / "outside"
     outside.mkdir()
     (workspace / relative).symlink_to(outside, target_is_directory=True)
-    result = CliRunner().invoke(main, ["--json", "init", str(workspace)])
+    result = CliRunner().invoke(main, ["--json", "init", "--demo", str(workspace)])
     assert result.exit_code == 1, result.output
     payload = json.loads(result.output)
     validate_contract("cli-output", payload)
@@ -57,7 +59,15 @@ def test_init_narrator_and_language_round_trip(
 ) -> None:
     result = CliRunner().invoke(
         main,
-        ["init", str(tmp_path), "--narrator", narrator, "--language", language],
+        [
+            "init",
+            "--demo",
+            str(tmp_path),
+            "--narrator",
+            narrator,
+            "--language",
+            language,
+        ],
     )
     assert result.exit_code == 0, result.output
     loaded = load_manifest(tmp_path / "yakbox.toml")
@@ -68,7 +78,9 @@ def test_init_narrator_and_language_round_trip(
 @pytest.mark.parametrize("option", ["--narrator", "--language"])
 def test_init_rejects_blank_extra_metadata(tmp_path: Path, option: str) -> None:
     workspace = tmp_path / "book"
-    result = CliRunner().invoke(main, ["--json", "init", str(workspace), option, " \t"])
+    result = CliRunner().invoke(
+        main, ["--json", "init", "--demo", str(workspace), option, " \t"]
+    )
     assert result.exit_code == 2
     payload = json.loads(result.output)
     validate_contract("cli-output", payload)
@@ -79,7 +91,16 @@ def test_init_rejects_blank_extra_metadata(tmp_path: Path, option: str) -> None:
 @pytest.mark.parametrize("machine", [False, True])
 def test_explain_rejects_unknown_artifact(book_workspace: Path, machine: bool) -> None:
     args = ["--json"] if machine else []
-    args.extend(["explain", str(book_workspace / "yakbox.toml"), "--artifact", "typo"])
+    args.extend(
+        [
+            "project",
+            "explain",
+            "--manifest",
+            str(book_workspace / "yakbox.toml"),
+            "--artifact",
+            "typo",
+        ]
+    )
     result = CliRunner().invoke(main, args)
     assert result.exit_code == 1
     assert "No planned artifact matches: typo" in result.output
@@ -95,11 +116,22 @@ def test_explain_accepts_node_id_and_output_path(
 ) -> None:
     runner = CliRunner()
     manifest = str(book_workspace / "yakbox.toml")
-    result = runner.invoke(main, ["--json", "explain", manifest])
+    result = runner.invoke(
+        main, ["--json", "project", "explain", "--manifest", manifest]
+    )
     assert result.exit_code == 0, result.output
     node = json.loads(result.output)["data"]["nodes"][0]
     selected = runner.invoke(
-        main, ["--json", "explain", manifest, "--artifact", node[selector]]
+        main,
+        [
+            "--json",
+            "project",
+            "explain",
+            "--manifest",
+            manifest,
+            "--artifact",
+            node[selector],
+        ],
     )
     assert selected.exit_code == 0, selected.output
     assert json.loads(selected.output)["data"]["nodes"] == [node]
@@ -113,7 +145,8 @@ def test_cli_suggests_close_manifest_names(
 ) -> None:
     command, *flags = options
     result = CliRunner().invoke(
-        main, ["--json", command, str(book_workspace / "yakbox.toml"), *flags]
+        main,
+        ["--json", command, "--manifest", str(book_workspace / "yakbox.toml"), *flags],
     )
     assert result.exit_code == 1, result.output
     payload = json.loads(result.output)
@@ -122,7 +155,7 @@ def test_cli_suggests_close_manifest_names(
     assert "Did you mean 'default'?" in payload["error"]["message"]
 
 
-@pytest.mark.parametrize("command", ["tts", "preview", "audition"])
+@pytest.mark.parametrize("command", ["audio speak", "preview", "audio compare"])
 @pytest.mark.parametrize("problem", ["missing", "directory", "invalid_utf8"])
 @pytest.mark.parametrize("machine", [False, True])
 def test_text_file_errors_are_actionable_and_do_not_quote_contents(
@@ -134,10 +167,10 @@ def test_text_file_errors_are_actionable_and_do_not_quote_contents(
     elif problem == "invalid_utf8":
         text_file.write_bytes(b"private manuscript text \xff")
     args = ["--json"] if machine else []
-    args.append(command)
-    if command != "tts":
-        args.append(str(book_workspace / "yakbox.toml"))
-    if command == "audition":
+    args.extend(command.split())
+    if command != "audio speak":
+        args.extend(["--manifest", str(book_workspace / "yakbox.toml")])
+    if command == "audio compare":
         args.extend(["--profile", "default"])
     args.extend(["--text-file", str(text_file)])
     result = CliRunner().invoke(main, args)
@@ -163,7 +196,8 @@ def test_utf8_text_input_still_generates_audio(tmp_path: Path, stdin: bool) -> N
         main,
         [
             "--json",
-            "tts",
+            "audio",
+            "speak",
             "--backend",
             "fake",
             "--text-file",
@@ -184,11 +218,8 @@ def test_utf8_text_input_still_generates_audio(tmp_path: Path, stdin: bool) -> N
         ["--limit", "0"],
         ["--limit", "-1"],
         ["--limit", "bad"],
-        ["--latest", "--limit", "1"],
-        ["--watch", "--latest"],
         ["--watch", "--limit", "2"],
         ["--interval", "5"],
-        ["--exit-when-done"],
         ["--watch", "--interval", "0"],
         ["--watch", "--interval", "-1"],
         ["--watch", "--interval", "nan"],
@@ -201,7 +232,9 @@ def test_status_rejects_invalid_options_before_manifest_access(
     machine: bool,
 ) -> None:
     args = ["--json"] if machine else []
-    result = CliRunner().invoke(main, [*args, "status", "/missing.toml", *options])
+    result = CliRunner().invoke(
+        main, [*args, "status", "--manifest", "/missing.toml", *options]
+    )
     assert result.exit_code == 2, result.output
     assert "Unknown target" not in result.output
     if machine:
@@ -216,20 +249,20 @@ def test_status_rejects_invalid_options_before_manifest_access(
         ("build", "--target", "d", ["default", "draft"]),
         ("plan", "--target", "p", ["proof"]),
         ("preview", "--profile", "d", ["default"]),
-        ("audition", "--profiles", "", ["default", "guest"]),
+        ("audio compare", "--profile", "", ["default", "guest"]),
         ("repair plan", "--target", "r", ["release"]),
     ],
 )
 def test_completion_uses_selected_manifest(
     tmp_path: Path, command: str, option: str, prefix: str, expected: list[str]
 ) -> None:
-    assert CliRunner().invoke(main, ["init", str(tmp_path)]).exit_code == 0
+    assert CliRunner().invoke(main, ["init", "--demo", str(tmp_path)]).exit_code == 0
     manifest = tmp_path / "yakbox.toml"
     with manifest.open("a") as stream:
         stream.write('\n[profiles.guest]\nbackend = "fake"\nvoice = "narrator"\n')
     completion = BashComplete(main, {}, "yakbox", "_YAKBOX_COMPLETE")
     items = completion.get_completions(
-        [*command.split(), str(manifest), option], prefix
+        [*command.split(), "--manifest", str(manifest), option], prefix
     )
     assert [item.value for item in items] == expected
 
@@ -241,7 +274,7 @@ def test_completion_uses_working_directory_and_handles_missing_or_invalid_manife
     completion = BashComplete(main, {}, "yakbox", "_YAKBOX_COMPLETE")
     args = ["build", "--target"]
     assert completion.get_completions(args, "") == []
-    assert CliRunner().invoke(main, ["init"]).exit_code == 0
+    assert CliRunner().invoke(main, ["init", "--demo"]).exit_code == 0
     assert [item.value for item in completion.get_completions(args, "d")] == [
         "default",
         "draft",
@@ -254,15 +287,15 @@ def test_completion_uses_working_directory_and_handles_missing_or_invalid_manife
     "arguments",
     [
         ["release", "diff", "old", "new", "--manifest", "MANIFEST", "--target"],
-        ["repair", "locate", "chapter-id", "0.5", "MANIFEST", "--target"],
-        ["build", "MANIFEST", "--target=dr"],
-        ["build", "--target", "default", "MANIFEST", "--profile"],
+        ["repair", "locate", "chapter-id", "0.5", "--manifest", "MANIFEST", "--target"],
+        ["build", "--manifest", "MANIFEST", "--target=dr"],
+        ["build", "--target", "default", "--manifest", "MANIFEST", "--profile"],
     ],
 )
 def test_completion_resolves_manifest_among_other_arguments(
     tmp_path: Path, arguments: list[str]
 ) -> None:
-    assert CliRunner().invoke(main, ["init", str(tmp_path)]).exit_code == 0
+    assert CliRunner().invoke(main, ["init", "--demo", str(tmp_path)]).exit_code == 0
     args = [
         str(tmp_path / "yakbox.toml") if value == "MANIFEST" else value
         for value in arguments
@@ -281,7 +314,7 @@ def test_completion_protocol_emits_names_without_running_the_command(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.chdir(tmp_path)
-    assert CliRunner().invoke(main, ["init"]).exit_code == 0
+    assert CliRunner().invoke(main, ["init", "--demo"]).exit_code == 0
     result = CliRunner().invoke(
         main,
         [],

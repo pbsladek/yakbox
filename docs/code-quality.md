@@ -20,7 +20,11 @@ Use uv 0.13.10 or newer. This version includes the
 [ZIP validation fix](https://github.com/astral-sh/uv/releases/tag/0.13.10).
 CI installs the latest stable uv and runs the same checks on Python 3.14
 across Linux and macOS.
-Python 3.14 is the repository's sole supported runtime.
+Python 3.14 is the repository's sole supported runtime. The type check covers
+the package, tests, and Python workflow scripts. Preserve wrapped signatures
+with parameter specifications, mark method overrides with `@override`, and
+validate decoded values before constructing domain objects. The wheel consumer
+uses `assert_type` to check the SDK types visible to callers.
 
 ## Pull requests and merges
 
@@ -38,6 +42,8 @@ and both CI and release runs retain coverage and JUnit diagnostics after a test
 failure. The package job exercises isolated wheel and source installs, SDK
 imports and typing, PyPI metadata and README validation, and the packaged
 analysis workers before a merge.
+CI also runs the tiny-book quickstart from the guide against the installed
+wheel and checks the published WAV and MP3 against their release checksums.
 Wheel and source installs must print the package version and the build commit
 with `yakbox --version`, matching the commit tested by CI.
 
@@ -97,6 +103,12 @@ lint exemptions are not allowed. A line-level exemption is acceptable only
 when an external framework dictates the shape of the code or a boundary must
 deliberately catch or load something dynamically. Every exemption must name the
 rule and include a short reason on the same line.
+
+## Comments
+
+Use a short sentence to explain why a constraint, workaround, or test setup
+matters. Remove comments that repeat the code. Check each explanation against
+the implementation when editing it.
 
 ## Types and contracts
 
@@ -167,12 +179,16 @@ The default suite is deterministic and offline. Provider calls use mocks, audio
 builds prefer the fake backend, and socket access remains limited to loopback.
 Live and performance suites require explicit markers and opt-in configuration.
 
-Branch-aware project coverage must stay at or above 85%. This is a floor, not a
-goal. New behavior and bug fixes need tests for the success path, expected
-failure path, and important branches. Changed safety-critical code—artifact
-commits, resume validation, cleanup, budgets, schemas, and credential
-redaction—should have direct branch coverage rather than relying on an
-end-to-end test to pass through it incidentally.
+The default suite must cover at least 93% of statements and branch outcomes
+combined, including code run in Python subprocesses. Test the success path,
+expected failures, and important branches for new behavior and bug fixes.
+Directly test branches in changed safety-critical code, including artifact
+commits, resume validation, cleanup, budgets, schemas, and credential redaction.
+
+For each new or changed manifest setting, identify the earliest build stage it
+affects, or state that it leaves built artifacts unchanged. In its regression
+test, change just that setting after a successful build. Assert which stages
+rerun and which chapters or upstream artifacts the build reuses.
 
 Tests should assert observable contracts. Avoid tests coupled to private call
 order unless ordering is itself part of the behavior. Use temporary workspaces,
@@ -183,9 +199,13 @@ operations.
 
 Use `uv run pytest tests/unit` for component and contract tests, and
 `uv run pytest tests/integration` for CLI, build, and process workflows.
-A plain `uv run pytest` collects both. To inspect slow calls and fixture
-setup, use `uv run pytest --durations=10`. CI and release runs print the same
-timings. The scheduled benchmarks run with
+A plain `uv run pytest` runs both suites serially. On a multicore machine,
+use `uv run pytest -n 4 --dist=worksteal` to run both suites in parallel.
+CI and release jobs use two workers for the full suite with branch coverage.
+For a single test or module, omit `-n` to avoid worker startup time.
+Use `--durations=10` to see the slowest tests and fixtures.
+
+The scheduled benchmarks run serially with
 `uv run pytest -m performance tests/performance`. Live tests have their own
 opt-in requirements in [Local narration QA](local-narration-qa.md#smoke-tests).
 

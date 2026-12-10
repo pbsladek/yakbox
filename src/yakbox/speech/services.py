@@ -191,7 +191,7 @@ async def open_speech_backend(
         return
     if normalized in {"local", "chatterbox", "chatterbox-local"}:
         if isolated_local and local_runtime_workspace is not None:
-            from yakbox.local_runtime import (  # noqa: PLC0415 - optional backend
+            from yakbox.local_runtime import (  # noqa: PLC0415 - load only for managed workers
                 LocalRuntimeOptions,
                 PersistentLocalSpeechService,
             )
@@ -209,7 +209,7 @@ async def open_speech_backend(
             )
             yield service
         elif isolated_local:
-            from yakbox.speech.workers import (  # noqa: PLC0415 - optional backend
+            from yakbox.speech.workers import (  # noqa: PLC0415 - load only for isolated workers
                 IsolatedLocalSpeechService,
             )
 
@@ -226,7 +226,7 @@ async def open_speech_backend(
             finally:
                 await service.aclose()
         else:
-            from yakbox.local import (  # noqa: PLC0415 - optional heavy dependency
+            from yakbox.local import (  # noqa: PLC0415 - load only for local Chatterbox
                 LocalChatterboxService,
             )
 
@@ -256,7 +256,7 @@ async def open_transformation_backend(
         yield FakeSpeechService()
         return
     if normalized in {"local", "chatterbox", "chatterbox-local"}:
-        from yakbox.local import (  # noqa: PLC0415 - optional heavy dependency
+        from yakbox.local import (  # noqa: PLC0415 - load only for local Chatterbox
             LocalChatterboxService,
         )
 

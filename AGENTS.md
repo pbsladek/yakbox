@@ -4,6 +4,10 @@ This file applies to the entire repository. Keep changes focused, preserve
 existing behavior unless the task calls for a behavior change, and update tests
 and documentation with the code they describe.
 
+Always read the relevant source code when investigating, reviewing, or changing
+behavior. Verify comments and docstrings against the implementation because
+they can become outdated.
+
 ## Project overview
 
 Yakbox is a local-first, reproducible audiobook build system for Python 3.14.

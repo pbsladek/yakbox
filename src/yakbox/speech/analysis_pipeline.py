@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-import asyncio
 import wave
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+from yakbox._async import gather_owned
 from yakbox._files import sha256_file
+from yakbox.audio.processes import run_media
 from yakbox.errors import SpeechAnalysisError, ValidationError
 from yakbox.speech.analysis_cache import (
     ConsensusCacheIdentity,
@@ -213,10 +214,10 @@ class SpeechAnalysisEnsemble:
             not token or token != token.casefold() for token in expected_tokens
         ):
             raise ValidationError("Ensemble expected tokens must be normalized")
-        audio_span = span or _wav_span(audio)
+        audio_span = span or await run_media(_wav_span, audio)
         hits: list[str] = []
         misses: list[str] = []
-        baseline = await asyncio.gather(
+        baseline = await gather_owned(
             *(
                 self._recognize(
                     name,
@@ -496,7 +497,7 @@ class SpeechAnalysisEnsemble:
                 self._consensus_escalation_cache.add(key)
                 hits.append("consensus:escalation")
                 return None
-            # Quarantine and miss are both recomputed; neither is evidence.
+            # Missing and quarantined entries both require fresh evidence.
             del lookup, escalation_lookup
         if key in self._consensus_escalation_cache:
             hits.append("consensus:escalation")

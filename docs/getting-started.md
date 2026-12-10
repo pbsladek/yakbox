@@ -29,12 +29,12 @@ uv tool install --python 3.14 "yakbox[local,alignment]==0.8.0" \
 <!-- x-release-please-end -->
 
 The aligner is optional and runs locally. Install the pinned Whisper model
-explicitly with `yakbox whisper models install`; audiobook builds never
+explicitly with `yakbox setup models whisper install`; audiobook builds never
 download it. The model uses about 1.61 GB on disk.
 
 For optional phoneme-level forced alignment, install
 `yakbox[local,alignment,phoneme]`, install eSpeak NG with the platform package
-manager, and run `yakbox whisper phoneme-models install`. Builds remain
+manager, and run `yakbox setup models phonemes install`. Builds remain
 offline; model downloads occur only through the explicit install command.
 
 FFmpeg and FFprobe are required for mastering, encoding, inspection, and M4B
@@ -43,28 +43,25 @@ assembly. Run `yakbox doctor` after installation.
 ## Build a tiny book
 
 ```console
-yakbox init my-book
+yakbox init my-book --demo
 cd my-book
-yakbox validate
-yakbox chapters
+yakbox check
+yakbox preview --chapter 1
 yakbox plan
-yakbox audition --profile default --text "A short voice check."
-yakbox build --dry-run
 yakbox build
 yakbox status
-yakbox release check --write-manifest
+yakbox release publish
 ```
 
-`build --dry-run` shows each chapter's new synthesis, cached chunks, approved
+`plan` shows each chapter's new synthesis, cached chunks, approved
 repairs, and stages that still need to run.
 
-The starter manifest uses the fake backend, so this workflow is fast and
-offline. The fake backend produces test fixtures, not listening-quality audio.
-Switch the profile to `chatterbox-local` when the source and plan
-are correct. For a new project, select the backend at creation instead:
+The demo uses the fake backend to generate test audio offline. To start a
+production book with Chatterbox, import the manuscript and check your setup.
 
 ```console
-yakbox init local-book --backend chatterbox-local
+yakbox init local-book --source manuscript.docx
+yakbox doctor --manifest local-book/yakbox.toml --deep
 ```
 
 Local dependencies and voice references must be configured separately; see
@@ -87,14 +84,14 @@ the default delivery set. M4B assembly is optional.
 
 ## Everyday loop
 
-Use `yakbox audition` for short, isolated profile comparisons. Use
-`yakbox preview` for a bounded sample that does not mutate production state.
+Use `yakbox preview` to hear a short manuscript sample with its configured
+speakers. Use `yakbox audio compare` to compare profiles on the same text.
 Then run `yakbox build`; unchanged nodes are digest-verified and reused.
 With an isolated local worker, the build releases Chatterbox after the last
 chapter that needs new speech. A shared workspace runtime follows its idle
 timeout.
 
-Add `--play` to `preview` or `audition` to open generated audio in the default
+Add `--play` to `preview` or `audio compare` to open generated audio in the default
 desktop player. For example:
 
 ```console
@@ -119,20 +116,20 @@ stage selectors cannot make an incomplete graph releasable:
 yakbox build --through synthesize
 yakbox build --from master
 yakbox build --stage inspect
-yakbox build --changed
-yakbox build --changed --since RELEASE_ID
-yakbox build --failed
-yakbox build --missing
-yakbox build --missing --max-chapters 3
+yakbox build --select changed
+yakbox build --select changed --since RELEASE_ID
+yakbox build --select failed
+yakbox build --select missing
+yakbox build --select missing --limit 3
 yakbox build --cache-only
 yakbox build --memory-aware
 ```
 
-Use `chapters` to find an ID and its source range for `--chapter`.
-`plan` and `build --dry-run` show a time range when matching local run
-history covers the pending stages. They account for current chapter and
-speech-cache reuse. An unknown range identifies the stages that need
-timing history.
+Use `yakbox project chapters` to find an ID and its source range for `--chapter`.
+`plan` accepts the same chapter, target, and stage selections as `build`.
+It estimates the pending work from matching local runs, accounting for
+chapter and speech-cache reuse. If timing history is missing, the plan names
+the stages it cannot estimate.
 `--cache-only` reuses finished chapters and assembles pending chapters from
 verified speech. If any selected chunk requires synthesis, the build lists
 the missing chunk IDs before rendering. The speech backend stays closed.
@@ -143,16 +140,15 @@ tight. If a worker runs out of memory or is killed, Yakbox retries missing
 chunks in smaller batches and keeps completed audio. Set
 `memory_aware = true` on a target to use this mode for queued builds too.
 
-`--chapter 2-4,7` accepts one selector containing ranges and comma-separated
-titles or chapter IDs. `--chapters` remains a compatibility alias; it is not a
-repeatable option.
-Targets can inherit from another target and define their normal stage range.
-Starter projects include `--mode draft`, `--mode proof`, and `--mode release`
-targets. Interactive builds show live node progress; `--json`, `--quiet`,
-non-TTY output, and `--no-progress` remain clean for automation.
-`--quiet` and `--verbose` are mutually exclusive.
+`--chapter 2-4,7` accepts ranges, titles, and chapter IDs. Each term must
+match, and every chapter in a range must exist. Previews and profile
+comparisons select one chapter. Production projects start with a single
+target. The demo also includes draft, proof, and release targets.
+Interactive builds show live node progress. Use `--quiet` to hide progress
+and success messages while keeping errors on stderr. A completed build
+prints the audio directory and the counts of files written and reused.
 
-Use `--missing --max-chapters 3` to build at most three missing or stale
+Use `--select missing --limit 3` to build at most three missing or stale
 chapters in manuscript order. Run the same command again for the next group.
 
 Repeat `--target` to build several targets sequentially. The first failure
@@ -164,15 +160,22 @@ yakbox build --target proof --target default --exclude-chapter appendix --media-
 ```
 
 `--media-jobs` sets FFmpeg concurrency for the current invocation. It does
-not change the manifest or invalidate cached artifacts. Use `build --publish`
+not change the manifest or invalidate cached artifacts. Use `release publish --build`
 to publish a local snapshot after a full build passes the release checks.
 See [Artifacts, cleanup, and releases](artifacts-and-releases.md).
 
 Use `build --keep-going` to finish independent chapters after a chapter
-stage fails. The command exits with status 1 if any stage failed. A later
+stage fails. If the speech backend fails to start, the run records the affected
+synthesis node and continues with the next chapter. The command exits with
+status 1 if any stage failed. A later
 build reuses completed work. Use `--refresh-from master` or
 `--refresh-from encode_mp3` to regenerate media for the selected chapters.
 The refresh requires valid inputs from earlier stages and keeps raw narration.
 
-All commands accept `--help`. Put global machine-output options before the
-command, for example `yakbox --json plan`.
+Run `yakbox --help` for the book workflow and command groups. Project commands
+look for the nearest `yakbox.toml` in the current directory or its parents.
+Pass `--manifest path/to/yakbox.toml` to select another project. Use
+`yakbox plan --json` or `yakbox --json plan` for structured output.
+An incremental plan with no changes returns empty node lists and zero
+pending stages in the same plan document.
+Output flags such as `--quiet` also work on either side of the command.

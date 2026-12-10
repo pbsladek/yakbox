@@ -16,7 +16,7 @@ from yakbox.audiobook.artifacts import (
     verify_artifact,
 )
 from yakbox.audiobook.journal import synthesis_cache_lock, target_lock
-from yakbox.contracts import runtime_metadata, schema_uri
+from yakbox.contracts import is_schema_version, runtime_metadata, schema_uri
 from yakbox.errors import ArtifactError
 
 type RestoreItem = tuple[Path, Path, Path, Path]
@@ -325,8 +325,7 @@ def _restore_lock_inputs(
     if (
         not isinstance(raw, dict)
         or raw.get("$schema") != schema_uri("audiobook-quarantine")
-        or type(raw.get("schema_version")) is not int
-        or raw["schema_version"] != 1
+        or not is_schema_version(raw.get("schema_version"))
         or raw.get("cleanup_id") != cleanup_id
         or not isinstance(raw.get("items"), list)
     ):
@@ -477,6 +476,16 @@ def _rollback_cleanup_moves(
             metadata_quarantined.replace(metadata_original)
 
 
+def _read_cleanup_record(path: Path, label: str) -> dict[str, object]:
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ArtifactError(f"Cannot classify {label} {path}: {error}") from error
+    if not isinstance(raw, dict):
+        raise ArtifactError(f"Cannot classify {label} {path}")
+    return cast(dict[str, object], raw)
+
+
 def _incomplete_run_ids(workspace: Path) -> set[str]:
     runs = workspace.resolve() / ".yakbox" / "runs"
     if not runs.exists():
@@ -487,10 +496,7 @@ def _incomplete_run_ids(workspace: Path) -> set[str]:
         if not path.is_file():
             result.add(directory.name)
             continue
-        try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as error:
-            raise ArtifactError(f"Cannot classify build run {path}: {error}") from error
+        raw = _read_cleanup_record(path, "build run")
         run_id = raw.get("run_id")
         status = raw.get("status")
         if not isinstance(run_id, str) or not isinstance(status, str):
@@ -508,12 +514,7 @@ def _release_references(artifact_root: Path) -> set[Path]:
     if not release_root.exists():
         return references
     for path in release_root.glob("*/release.json"):
-        try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as error:
-            raise ArtifactError(
-                f"Cannot classify immutable release {path}: {error}"
-            ) from error
+        raw = _read_cleanup_record(path, "immutable release")
         for key in ("master_wavs", "delivery_mp3s"):
             values = raw.get(key, [])
             if not isinstance(values, list):
@@ -559,13 +560,7 @@ def _retained_run_ids(
         return set()
     successful: set[str] = set()
     for path in sorted(runs.glob("*/run.json"), reverse=True):
-        try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as error:
-            raise ArtifactError(f"Cannot classify build run {path}: {error}") from error
-        if not isinstance(raw, dict):
-            raise ArtifactError(f"Cannot classify build run {path}")
-        run = cast(dict[str, object], raw)
+        run = _read_cleanup_record(path, "build run")
         run_id = run.get("run_id")
         if run.get("status") == "complete":
             if not isinstance(run_id, str) or run_id != path.parent.name:

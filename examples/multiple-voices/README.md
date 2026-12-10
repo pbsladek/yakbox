@@ -3,9 +3,9 @@
 Build two solo editions and a cast edition from one manuscript.
 
 ```console
-yakbox validate
-yakbox chapters
-yakbox audition --target narrator-edition --profile narrator --profile character --text "A short test."
+yakbox check
+yakbox project chapters
+yakbox audio compare --target narrator-edition --profile narrator --profile character --text "A short test."
 yakbox build --target narrator-edition
 yakbox build --target character-edition
 yakbox build --target cast-edition --memory-aware

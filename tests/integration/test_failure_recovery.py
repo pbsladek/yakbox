@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 from click.testing import CliRunner
 from tests.schema_helpers import validate_contract
+from tests.support.cli import invoke_json
 
 import yakbox.audiobook.backend as backend_module
 import yakbox.audiobook.build as build_module
@@ -23,7 +24,7 @@ from yakbox.audiobook import stages as stages_module
 from yakbox.audiobook.journal import target_locked
 from yakbox.audiobook.status import read_run_history, read_run_progress
 from yakbox.cli import main
-from yakbox.errors import ArtifactError, BuildError
+from yakbox.errors import ArtifactError, BackendUnavailableError, BuildError
 from yakbox.speech import (
     FakeSpeechService,
     SpeechArtifact,
@@ -160,14 +161,22 @@ async def test_backend_start_failure_is_visible_and_resumable(
         raise backend
 
     monkeypatch.setattr(backend_module, "open_speech_backend", unavailable)
-    with pytest.raises(BuildError, match="private diagnostic"):
-        await build_audiobook(manifest, through_stage="synthesize")
+    updates: list[build_module.BuildProgress] = []
+    with pytest.raises(BuildError, match="0001-chapter-one:synthesize: build_error"):
+        await build_audiobook(
+            manifest, through_stage="synthesize", progress=updates.append
+        )
+    assert [(update.event.value, update.completed) for update in updates] == [
+        ("started", 0),
+        ("failed", 1),
+    ]
     progress = read_run_progress(book_workspace, "default")
     assert progress is not None and progress.state == "failed"
     run = book_workspace / ".yakbox" / "runs" / progress.run_id
     assert "private diagnostic" not in (run / "journal.ndjson").read_text()
     (summary,) = read_run_history(book_workspace, "default")
     assert summary["status"] == "failed"
+    assert summary["failed_nodes"] == ["0001-chapter-one:synthesize"]
     validate_contract("audiobook-run", summary)
 
     monkeypatch.setattr(backend_module, "open_speech_backend", original)
@@ -206,7 +215,7 @@ def test_release_check_reports_corrupt_sidecars_in_json_cli(
         assert check.release_manifest is None
         assert any(issue in diagnostic for diagnostic in check.issues)
     result = CliRunner().invoke(
-        main, ["--json", "release", "check", str(manifest_path)]
+        main, ["--json", "release", "check", "--manifest", str(manifest_path)]
     )
     assert result.exit_code == 1, result.output
     report = json.loads(result.output)
@@ -284,3 +293,50 @@ async def test_final_inspections_share_media_budget_after_speech_release(
         Path(row["path"]).suffix
         for row in json.loads(report.read_text())["inspections"]
     ] == [".wav", ".mp3"]
+
+
+def test_backend_start_failure_is_a_recoverable_node_failure(
+    book_workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (book_workspace / "source/book.md").write_text(
+        "# First\n\nFirst chapter.\n\n# Second\n\nSecond chapter."
+    )
+    openings = 0
+
+    @asynccontextmanager
+    async def backend(
+        _name: str, **_options: object
+    ) -> AsyncGenerator[TextToSpeechService]:
+        nonlocal openings
+        openings += 1
+        if openings == 1:
+            raise BackendUnavailableError("private startup details")
+        yield FakeSpeechService()
+
+    monkeypatch.setattr(backend_module, "open_speech_backend", backend)
+    result = invoke_json(
+        "build",
+        "--manifest",
+        str(book_workspace / "yakbox.toml"),
+        "--keep-going",
+        "--through",
+        "synthesize",
+        expect=1,
+    )
+    assert result["failed_nodes"] == ["0001-first:synthesize"]
+    run = next((book_workspace / ".yakbox/runs").iterdir())
+    report = json.loads((run / "run.json").read_text())
+    assert report["status"] == "failed"
+    assert report["failed_nodes"] == result["failed_nodes"]
+    journal = (run / "journal.ndjson").read_text()
+    assert "private startup details" not in journal
+    events = [json.loads(line) for line in journal.splitlines()]
+    assert [
+        (e["node_id"], e["event"])
+        for e in events
+        if e["event"] in {"node_completed", "node_failed"}
+    ] == [
+        ("0001-first:synthesize", "node_failed"),
+        ("0002-second:synthesize", "node_completed"),
+    ]
+    assert (book_workspace / "build/yakbox/raw/0002-second.wav").is_file()

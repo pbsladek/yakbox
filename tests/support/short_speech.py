@@ -7,7 +7,7 @@ import struct
 import wave
 from dataclasses import replace
 from pathlib import Path
-from typing import override
+from typing import ClassVar, override
 
 from yakbox._files import sha256_file
 from yakbox.audio.crop import (
@@ -69,6 +69,8 @@ def make_candidate(
 
 
 class LongFakeSpeechService(FakeSpeechService):
+    voice_levels: ClassVar[dict[str, int]] = {}
+
     @override
     async def synthesize_to_file(
         self,
@@ -83,7 +85,11 @@ class LongFakeSpeechService(FakeSpeechService):
         rate = 16_000
         with wave.open(str(destination), "wb") as writer:
             writer.setparams((1, 2, rate, 0, "NONE", "not compressed"))
-            writer.writeframes(struct.pack("<h", 1_000) * rate * 5)
+            writer.writeframes(
+                struct.pack("<h", self.voice_levels.get(request.voice, 1_000))
+                * rate
+                * 5
+            )
         return SpeechArtifact(
             path=destination,
             backend="fake",

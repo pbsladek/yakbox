@@ -22,10 +22,12 @@ from yakbox.audiobook.planner import (
     SpeechChunk,
     plan_audiobook,
     profile_from_route,
+    select_chapters,
 )
 from yakbox.audiobook.sources import normalize_manifest
 from yakbox.audiobook.synthesis import normalize_speech_wavs
 from yakbox.errors import ValidationError
+from yakbox.speech.chunking import chunk_text
 from yakbox.speech.waves import WavJoinPart, concatenate_wavs, write_silence
 
 _MAX_SCENE_CHARACTERS = 2_000
@@ -39,22 +41,27 @@ async def preview_scene(
     *,
     target_name: str,
     profile_override: str | None,
-    chapter_selector: str,
-    lines: tuple[int, int],
+    chapter_selector: str | None,
+    lines: tuple[int, int] | None,
 ) -> ArtifactRecord:
-    """Render complete planned chunks overlapping the requested source lines."""
+    """Render a bounded sample with the speaker routes used by the build."""
+    document = normalize_manifest(manifest, target_name=target_name)
+    chapters = select_chapters(document.chapters, chapter_selector)
+    if not chapters or (chapter_selector is not None and len(chapters) != 1):
+        raise ValidationError("Choose exactly one chapter for the preview")
     plan = plan_audiobook(
         manifest,
-        normalize_manifest(manifest, target_name=target_name),
+        document,
         target_name=target_name,
         profile_override=profile_override,
-        chapter_selector=chapter_selector,
+        chapter_selector=chapters[0].id,
     )
     nodes = tuple(node for node in plan.nodes if node.stage is BuildStage.SYNTHESIZE)
     if len(nodes) != 1:
         raise ValidationError("A scene preview needs exactly one chapter")
     node = nodes[0]
-    parts = _scene_parts(tuple(node.iter_parts()), lines)
+    planned = tuple(node.iter_parts())
+    parts = _opening_parts(planned) if lines is None else _scene_parts(planned, lines)
     primary = manifest.profile(plan.profile)
     target = manifest.target(target_name)
     output = target.output_root
@@ -90,6 +97,28 @@ async def preview_scene(
     )
     write_artifact_record(record, root=output)
     return record
+
+
+def _opening_parts(parts: _SceneParts) -> _SceneParts:
+    selected: list[SpeechChunk | PauseChunk] = []
+    speech_chars = pause_ms = 0
+    for part in parts:
+        if isinstance(part, SpeechChunk):
+            if len(part.text) > _MAX_SCENE_CHARACTERS and speech_chars == 0:
+                excerpt = chunk_text(part.text, _MAX_SCENE_CHARACTERS)[0]
+                selected.append(replace(part, text=excerpt))
+                break
+            speech_chars += len(part.text)
+        else:
+            pause_ms += part.milliseconds
+        if speech_chars > _MAX_SCENE_CHARACTERS or pause_ms > _MAX_SCENE_PAUSE_MS:
+            break
+        selected.append(part)
+    if not any(isinstance(part, SpeechChunk) for part in selected):
+        raise ValidationError(
+            "Choose source lines containing a short passage of speech"
+        )
+    return tuple(selected)
 
 
 def _scene_parts(parts: _SceneParts, lines: tuple[int, int]) -> _SceneParts:

@@ -14,7 +14,7 @@ from yakbox.audiobook.backend import BackendSession
 from yakbox.audiobook.backend import resolved_speech as _resolved_speech
 from yakbox.audiobook.journal import new_run_id
 from yakbox.audiobook.manifest import load_manifest
-from yakbox.contracts import runtime_metadata
+from yakbox.contracts import is_schema_version, is_string_dict, runtime_metadata
 from yakbox.errors import BuildError, ValidationError
 from yakbox.local_alignment import open_local_aligner
 from yakbox.speech.models import AudioFormat, SpeechSynthesisRequest
@@ -68,7 +68,7 @@ async def run_short_test(
         next_context=next_context,
     )
     if manifest.runtime.enabled:
-        from yakbox.local_runtime import (  # noqa: PLC0415 - optional backend
+        from yakbox.local_runtime import (  # noqa: PLC0415 - load only for managed alignment
             LocalRuntimeOptions,
             PersistentMlxWhisperAligner,
         )
@@ -231,7 +231,7 @@ def _load_report(path: Path) -> dict[str, object]:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
         raise BuildError(f"Cannot read short-utterance report: {path}") from error
-    if not isinstance(raw, dict) or raw.get("schema_version") != 1:
+    if not is_string_dict(raw) or not is_schema_version(raw.get("schema_version")):
         raise ValidationError(f"Invalid short-utterance report: {path}")
     if raw.get("kind") != "short_utterance_qa" or not isinstance(
         raw.get("candidates"), list

@@ -10,6 +10,7 @@ from pathlib import Path
 from statistics import median
 
 from yakbox._files import sha256_file
+from yakbox.audio.processes import run_media
 from yakbox.contracts import runtime_metadata
 from yakbox.errors import SpeechAnalysisError, ValidationError
 from yakbox.speech.analysis_fingerprints import semantic_fingerprint
@@ -174,7 +175,7 @@ class JoinEvidenceStore:
             "join-evidence-key-v1",
             {
                 "join_id": join_id,
-                "audio_digest": sha256_file(contextual_audio),
+                "audio_digest": await run_media(sha256_file, contextual_audio),
                 "expected_tokens": expected_tokens,
                 "pcm": pcm,
                 "language": language,
@@ -444,7 +445,7 @@ class ReleaseEvidenceStore:
         language: str = "en",
     ) -> ReleaseVerification:
         """Reuse evidence only when every identity input remains byte-exact."""
-        if sha256_file(mastered_audio) != mastering.mastered_digest:
+        if await run_media(sha256_file, mastered_audio) != mastering.mastered_digest:
             raise ValidationError("Release master bytes differ from mastering identity")
         text_map = semantic_fingerprint(
             "release-expected-map-v1",
@@ -476,8 +477,9 @@ class ReleaseEvidenceStore:
         for identity, technical, container, decoded_audio in deliveries:
             if (
                 identity.mastered_digest != mastering.mastered_digest
-                or sha256_file(container) != identity.container_digest
-                or sha256_file(decoded_audio) != identity.decoded_pcm_digest
+                or await run_media(sha256_file, container) != identity.container_digest
+                or await run_media(sha256_file, decoded_audio)
+                != identity.decoded_pcm_digest
                 or technical.decoded_pcm_digest != identity.decoded_pcm_digest
                 or technical.selected_stream_index != identity.stream_index
                 or technical.inspection_fingerprint
@@ -606,7 +608,7 @@ async def verify_chapter(
     )
     return ChapterVerification(
         chapter_id,
-        sha256_file(audio),
+        await run_media(sha256_file, audio),
         analysis,
         defects,
     )

@@ -15,7 +15,7 @@ from yakbox._files import atomic_write_json, safe_child, sha256_file
 from yakbox.audiobook.backend import BackendSession, render_fingerprint
 from yakbox.audiobook.journal import file_lock
 from yakbox.audiobook.manifest import AudiobookManifest
-from yakbox.contracts import runtime_metadata, schema_uri
+from yakbox.contracts import is_schema_version, runtime_metadata, schema_uri
 from yakbox.direct_speech import profile_request, synthesize_text
 from yakbox.errors import ArtifactError, ValidationError
 from yakbox.fingerprints import media_tool_fingerprint
@@ -267,7 +267,7 @@ def _read_checkpoint(
     if (
         not isinstance(raw, dict)
         or raw.get("$schema") != schema_uri("batch-checkpoint")
-        or raw.get("schema_version") != 1
+        or not is_schema_version(raw.get("schema_version"))
         or raw.get("output") != item.path.name
     ):
         raise ArtifactError(f"Invalid batch checkpoint {item.checkpoint}")

@@ -442,7 +442,7 @@ modules:
           write_manifest: ''bool'' = False, label: ''str | None'' = None) -> ''ReleaseCheck'''
       diff_releases:
         kind: function
-        signature: '(left: ''Path'', right: ''Path'') -> ''ReleaseDiff'''
+        signature: '(left: ''Path'', right: ''Path'', *, legacy_m4b_bitrate: ''str | None'' = None) -> ''ReleaseDiff'''
       explain_synthesis_chunk:
         kind: function
         signature: '(manifest: ''AudiobookManifest'', *, chunk_id: ''str'', target_name:

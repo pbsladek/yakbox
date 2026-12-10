@@ -5,13 +5,18 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass
-from datetime import datetime, timedelta
 from enum import StrEnum
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import cast
 
 from yakbox._files import atomic_write_json, safe_child, sha256_file
-from yakbox.contracts import runtime_metadata, schema_uri, utc_timestamp
+from yakbox.contracts import (
+    is_schema_version,
+    is_timestamp,
+    runtime_metadata,
+    schema_uri,
+    utc_timestamp,
+)
 from yakbox.errors import ValidationError
 from yakbox.speech.analysis_fingerprints import semantic_fingerprint, text_fingerprint
 
@@ -529,7 +534,9 @@ def _require_schema(
     name: str,
     expected_fields: frozenset[str],
 ) -> None:
-    if raw.get("$schema") != schema_uri(name) or raw.get("schema_version") != 1:
+    if raw.get("$schema") != schema_uri(name) or not is_schema_version(
+        raw.get("schema_version")
+    ):
         raise ValidationError("Human review artifact schema identity is invalid")
     _require_exact_fields(raw, expected_fields, "Human review artifact")
     if not isinstance(raw.get("yakbox_version"), str) or not raw["yakbox_version"]:
@@ -588,12 +595,8 @@ def _validate_notes(notes: str) -> None:
 
 
 def _require_utc(value: str, label: str) -> None:
-    try:
-        parsed = datetime.fromisoformat(value)
-    except ValueError as error:
-        raise ValidationError(f"{label.capitalize()} is invalid") from error
-    if parsed.utcoffset() != timedelta(0):
-        raise ValidationError(f"{label.capitalize()} must be UTC")
+    if not is_timestamp(value):
+        raise ValidationError(f"{label.capitalize()} must be RFC 3339 UTC")
 
 
 def _require_sha256(value: str, label: str) -> None:
@@ -628,9 +631,12 @@ def _string(raw: dict[str, object], key: str, *, allow_empty: bool = False) -> s
 
 def _strings(raw: dict[str, object], key: str) -> tuple[str, ...]:
     values = _list(raw, key)
-    if any(not isinstance(item, str) for item in values):
-        raise ValidationError(f"Human review {key} must contain text")
-    return tuple(cast(list[str], values))
+    strings: list[str] = []
+    for item in values:
+        if not isinstance(item, str):
+            raise ValidationError(f"Human review {key} must contain text")
+        strings.append(item)
+    return tuple(strings)
 
 
 def _boolean(raw: dict[str, object], key: str) -> bool:

@@ -23,7 +23,7 @@ def test_quality_gates_are_configured() -> None:
     assert tool["ruff"]["lint"]["pylint"]["max-args"] <= 20
     assert tool["ruff"]["lint"]["pylint"]["max-positional-args"] <= 5
     assert tool["coverage"]["run"]["branch"] is True
-    assert tool["coverage"]["report"]["fail_under"] >= 85
+    assert tool["coverage"]["report"]["fail_under"] >= 93
 
     import_linter = tool["importlinter"]
     assert import_linter["root_package"] == "yakbox"

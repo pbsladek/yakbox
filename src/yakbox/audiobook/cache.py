@@ -15,6 +15,7 @@ from yakbox._files import atomic_write_json, safe_child, sha256_file
 from yakbox.audio.crop import wav_duration_seconds
 from yakbox.audio.master import copy_audio
 from yakbox.audiobook.journal import synthesis_cache_lock
+from yakbox.contracts import is_schema_version, is_string_dict
 from yakbox.errors import ArtifactError, BuildError
 from yakbox.fingerprints import backend_runtime_fingerprint
 from yakbox.speech.models import SpeechSynthesisRequest
@@ -263,8 +264,7 @@ def cache_miss_reason(
         if details is None:
             details = _entry_details(metadata)
         if (
-            type(details.get("schema_version")) is not int
-            or details.get("schema_version") != 1
+            not is_schema_version(details.get("schema_version"))
             or details.get("fingerprint") != fingerprint
             or details.get("size") != audio.stat().st_size
             or details.get("sha256") != sha256_file(audio)
@@ -290,7 +290,7 @@ def _entry_details(path: Path) -> dict[str, object]:
         value = json.loads(path.read_text(encoding="utf-8"))
     except OSError, UnicodeDecodeError, json.JSONDecodeError:
         return {}
-    return value if isinstance(value, dict) else {}
+    return value if is_string_dict(value) else {}
 
 
 def _request_string(value: dict[str, object], key: str) -> str | None:

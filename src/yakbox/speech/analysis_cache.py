@@ -15,10 +15,10 @@ from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import TypeVar, cast
+from typing import cast
 
 from yakbox._files import atomic_write_json, safe_child, sha256_bytes
-from yakbox.contracts import runtime_metadata
+from yakbox.contracts import is_schema_version, is_string_dict, runtime_metadata
 from yakbox.errors import ArtifactError, ValidationError
 from yakbox.speech.analysis_fingerprints import semantic_fingerprint
 from yakbox.speech.analysis_models import AlignmentPurpose, AudioSpan
@@ -27,7 +27,6 @@ ANALYSIS_CACHE_FORMAT_VERSION = 2
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _STAGE = re.compile(r"[a-z][a-z0-9-]{0,63}")
 _MAX_DIAGNOSTIC_LENGTH = 160
-_T = TypeVar("_T")
 
 
 @dataclass(frozen=True, slots=True)
@@ -164,10 +163,34 @@ class EvidenceCacheEntry:
 
     stage: str
     key: str
-    evidence: dict[str, object]
+    _evidence_json: str
     evidence_fingerprint: str
     dependencies: tuple[str, ...]
     created_at_unix_ns: int
+
+    def __init__(  # noqa: PLR0917 - preserve the existing positional constructor
+        self,
+        stage: str,
+        key: str,
+        evidence: dict[str, object],
+        evidence_fingerprint: str,
+        dependencies: tuple[str, ...],
+        created_at_unix_ns: int,
+    ) -> None:
+        object.__setattr__(self, "stage", stage)
+        object.__setattr__(self, "key", key)
+        object.__setattr__(self, "_evidence_json", json.dumps(evidence, sort_keys=True))
+        object.__setattr__(self, "evidence_fingerprint", evidence_fingerprint)
+        object.__setattr__(self, "dependencies", dependencies)
+        object.__setattr__(self, "created_at_unix_ns", created_at_unix_ns)
+
+    @property
+    def evidence(self) -> dict[str, object]:
+        """Return a detached JSON document so readers cannot invalidate its digest."""
+        value: object = json.loads(self._evidence_json)
+        if not is_string_dict(value):
+            raise ValueError("Cached evidence must be a JSON object")
+        return value
 
 
 @dataclass(frozen=True, slots=True)
@@ -271,6 +294,8 @@ class LayeredEvidenceCache:
             return None, CacheLookup(stage, key, CacheLookupState.MISS, "entry_missing")
         try:
             raw_value = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(raw_value, dict):
+                raise ValueError("cache entry must be an object")
             raw = cast(dict[str, object], raw_value)
             entry = self._parse_entry(stage, key, raw)
         except (
@@ -319,8 +344,9 @@ class LayeredEvidenceCache:
                         item, completed
                     )
                 )
-        result = await asyncio.shield(task)
-        return result, lookup
+        # Other waiters still need the producer if this caller cancels.
+        await asyncio.wait((task,))
+        return task.result(), lookup
 
     def store(
         self,
@@ -332,7 +358,7 @@ class LayeredEvidenceCache:
         validator: Callable[[Mapping[str, object]], object] | None = None,
     ) -> EvidenceCacheEntry:
         """Atomically store already-computed deterministic evidence."""
-        value = dict(evidence)
+        value = json.loads(json.dumps(dict(evidence)))
         if validator is not None:
             validator(value)
         evidence_fingerprint = semantic_fingerprint(
@@ -477,7 +503,9 @@ class LayeredEvidenceCache:
     def _parse_entry(
         self, stage: str, key: str, raw: dict[str, object]
     ) -> EvidenceCacheEntry:
-        if raw.get("cache_format_version") != ANALYSIS_CACHE_FORMAT_VERSION:
+        if not is_schema_version(
+            raw.get("cache_format_version"), ANALYSIS_CACHE_FORMAT_VERSION
+        ):
             raise ValueError("wrong cache version")
         if raw.get("stage") != stage or raw.get("key") != key:
             raise ValueError("cache identity mismatch")
@@ -491,7 +519,7 @@ class LayeredEvidenceCache:
         if (
             not isinstance(evidence, dict)
             or not isinstance(dependencies, list)
-            or not isinstance(created_at, int)
+            or type(created_at) is not int
             or not isinstance(fingerprint, str)
             or not _SHA256.fullmatch(fingerprint)
             or any(not isinstance(item, str) for item in dependencies)
@@ -528,7 +556,7 @@ class LayeredEvidenceCache:
         try:
             path.replace(quarantine)
         except OSError:
-            # Ignoring an unreadable entry is safe; quarantine is best effort.
+            # An unreadable entry stays a cache miss even if quarantine fails.
             return
 
     def _pinned_entries(self) -> set[tuple[str, str]]:
@@ -560,6 +588,9 @@ class LayeredEvidenceCache:
         identity: tuple[str, str],
         task: asyncio.Task[EvidenceCacheEntry],
     ) -> None:
+        if not task.cancelled():
+            # A producer can fail after its final waiter has left.
+            task.exception()
         if self._inflight.get(identity) is task:
             self._inflight.pop(identity, None)
 

@@ -15,7 +15,7 @@ from tests.support.model_files import (
 )
 
 from yakbox._files import sha256_file
-from yakbox.errors import ModelIntegrityError, ValidationError
+from yakbox.errors import BackendUnavailableError, ModelIntegrityError, ValidationError
 from yakbox.speech.model_registry import (
     ModelFileRecord,
     ModelRegistry,
@@ -220,3 +220,78 @@ def test_registry_rejects_unknown_licenses_and_non_hex_digests() -> None:
         )
     with pytest.raises(ValidationError, match="digest"):
         ModelFileRecord("model.bin", 1, "sha256", "z" * 64)
+
+
+@pytest.mark.parametrize("problem", ["missing", "wrong bytes", "nested code mapping"])
+def test_failed_snapshot_install_never_publishes_partial_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, problem: str
+) -> None:
+    snapshot = tmp_path / "snapshot"
+    snapshot.mkdir()
+    contents = (
+        b'{"layers":[{"auto_map":{"AutoModel":"custom.Model"}}]}'
+        if problem == "nested code mapping"
+        else b"{}"
+    )
+    if problem != "missing":
+        (snapshot / "config.json").write_bytes(
+            b"[]" if problem == "wrong bytes" else contents
+        )
+    root = tmp_path / "models"
+    registry = make_model_registry(root, "config.json", contents)
+    monkeypatch.setattr("yakbox.speech.model_registry._hub", lambda: _FakeHub(snapshot))
+    with pytest.raises(ModelIntegrityError, match="model"):
+        registry.install("whisper")
+    assert not list(root.iterdir())
+
+
+def test_model_snapshot_follows_neither_directory_nor_file_symlinks(
+    tmp_path: Path,
+) -> None:
+    registry = make_model_registry(tmp_path / "models", "config.json", b"{}")
+    target = tmp_path / "snapshot"
+    target.mkdir()
+    alias = tmp_path / "link"
+    alias.symlink_to(target, target_is_directory=True)
+    assert registry.verify_snapshot_directory("whisper", alias) == (
+        "model_path_symlink",
+    )
+    external = tmp_path / "external.json"
+    external.write_bytes(b"{}")
+    (target / "config.json").symlink_to(external)
+    assert registry.verify_snapshot_directory("whisper", target) == (
+        "model_symlink:config.json",
+        "missing_model_file:config.json",
+    )
+
+
+@pytest.mark.parametrize(
+    ("package_version", "expected_issue"),
+    [(None, "backend_package_unavailable"), ("999", "backend_package_unqualified")],
+)
+def test_model_status_reports_backend_and_conversion_issues_without_local_snapshot(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    package_version: str | None,
+    expected_issue: str,
+) -> None:
+    original = make_model_registry(tmp_path, "config.json", b"{}")
+    data = replace(
+        original.data,
+        models=(replace(original.record("whisper"), conversion_verified=False),),
+    )
+    registry = ModelRegistry(tmp_path, data=data)
+    monkeypatch.setattr(
+        "yakbox.speech.model_registry._package_version", lambda _name: package_version
+    )
+    report = registry.status("whisper").to_dict()
+    assert registry.engines() == ("whisper",)
+    assert data.fingerprint != original.data.fingerprint
+    assert report["local_path"] is None
+    assert report["issues"] == [
+        expected_issue,
+        "conversion_provenance_unverified",
+        "model_not_installed",
+    ]
+    with pytest.raises(BackendUnavailableError, match="not installed"):
+        registry.require_path("whisper")

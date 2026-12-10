@@ -71,7 +71,7 @@ def local_e2e(tmp_path_factory: pytest.TempPathFactory) -> LocalE2EResult:
     workspace = _prepare_workspace(tmp_path_factory)
     timeout = _bounded_timeout()
 
-    validate = _run_cli(workspace, timeout, "validate")
+    validate = _run_cli(workspace, timeout, "check")
     plan = _run_cli(workspace, timeout, "plan")
     profiles = _qa_profiles(workspace)
     profile_arguments = tuple(
@@ -81,7 +81,8 @@ def local_e2e(tmp_path_factory: pytest.TempPathFactory) -> LocalE2EResult:
         passage.id: _run_cli(
             workspace,
             timeout,
-            "audition",
+            "audio",
+            "compare",
             *profile_arguments,
             "--text-file",
             passage.text_file,

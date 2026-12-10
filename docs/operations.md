@@ -17,8 +17,8 @@ does not change the TOML or YAML format of the file that references it.
 
 ```console
 yakbox doctor
-yakbox doctor yakbox.toml --target default
-yakbox doctor yakbox.toml --backend chatterbox-local --deep
+yakbox doctor --manifest yakbox.toml --target default
+yakbox doctor --manifest yakbox.toml --backend chatterbox-local --deep
 yakbox --json doctor
 yakbox doctor --strict
 ```
@@ -27,6 +27,8 @@ The default is offline and read-only. It checks Python/package configuration,
 FFmpeg/FFprobe, workspace paths, source readability, free storage, locks, and
 atomic writes. `--deep` inspects local runtime/device readiness without loading
 a model. Doctor does not contact hosted speech services.
+Run it from a project or subdirectory to check the nearest manifest, or
+pass `--manifest` to check a different project.
 
 `--strict` also returns exit code 1 when a diagnostic has `warn` status. Skipped
 checks remain allowed. Without `--strict`, warnings retain exit code 0 when
@@ -59,17 +61,13 @@ yakbox init epub-book --source manuscript.epub
 ```
 
 Yakbox copies the UTF-8 files into `source/` and records that order in the
-manifest. Give the input files distinct names.
+manifest. Edit the project copies printed by `init`. Give the input files
+distinct names.
 
-Choose a backend when creating the project:
-
-```console
-yakbox init local-book --backend chatterbox-local
-```
-
-`--backend` accepts `fake` (the default) or `chatterbox-local`.
-The local starter uses CPU execution with one model process and one thread.
-Install the local dependencies separately using the
+New projects use local Chatterbox with automatic device selection and one
+production target. Run the `yakbox doctor` command printed by `init` to check
+your setup before building. Use `init --demo` for offline test audio.
+Install the local dependencies using the
 [installation guide](installing-and-releasing.md). For voice cloning, configure
 your authorized reference audio and its rights basis in the manifest.
 Creating a project does not load models or download anything.
@@ -85,7 +83,7 @@ DOCX and EPUB imports write editable Markdown under `source/`. DOCX heading
 styles, including styles based on Heading 1 or Heading 2, define chapter
 breaks. EPUB chapter breaks follow headings or spine documents. Yakbox imports
 the book title, author, and language when you leave those options unset.
-Check the generated chapter list with `yakbox chapters`. Images and page
+Check the generated chapter list with `yakbox project chapters`. Images and page
 layout stay in the original document.
 
 ## Queue builds
@@ -93,17 +91,23 @@ layout stay in the original document.
 Use one queue file for several books or editions.
 
 ```console
-yakbox queue --file ~/books/queue.json add /books/novel/yakbox.toml --target release
-yakbox queue --file ~/books/queue.json add /books/next/yakbox.toml --chapter 1-3
+yakbox queue --file ~/books/queue.json add --manifest /books/novel/yakbox.toml --target release
+yakbox queue --file ~/books/queue.json add --manifest /books/next/yakbox.toml --chapter 1-3
 yakbox queue --file ~/books/queue.json run
 ```
 
-From another terminal, use `queue list` to see completed chapters and
+Without `--file`, queue commands share the nearest project's
+`.yakbox/queue.json` from its root or subdirectories. Outside a project, the
+default is relative to the current directory. From another terminal, use
+`queue list` to see completed chapters and
 `queue pause` to stop after the active chapter. Use `queue resume` followed
 by `queue run` to continue. Use `queue list --estimate` to see a time range
 for the remaining work based on successful local runs and current reuse.
 An interrupted runner can restart with
 `queue run`, which verifies existing chapter artifacts before reusing them.
+In JSON output, `queue list --estimate` includes the total in `time_estimate`
+and per-job results in `job_time_estimates`. An invalid saved checkpoint causes
+queue operations to fail before updating the file.
 Before rendering, the queue checks storage for all pending chapters in the
 job. It reads build history once per job, locks the target, and shares one
 speech session across chapters. The lock and session close when the job
@@ -117,8 +121,8 @@ Add `--play` to open generated audio in the desktop's default audio player:
 
 ```console
 yakbox preview --text "A short listening check." --play
-yakbox audition --profile default --text "Compare this voice." --play
-yakbox audition --profile narrator --profile guest --text "Compare voices." --play
+yakbox audio compare --profile default --text "Compare this voice." --play
+yakbox audio compare --profile narrator --profile guest --text "Compare voices." --play
 ```
 
 The last command requires profiles named `narrator` and `guest`. Audition
@@ -133,14 +137,16 @@ Without `--play`, these commands only generate and report their artifacts.
 single JSON response. Launching a player does not approve a listening review
 or establish narration quality.
 
-To hear a scene with its planned speakers and spoken text, select one chapter
-and an inclusive source line range.
+Manuscript previews use the planned speaker routes. Select a chapter for its
+opening or add an inclusive source line range for a specific scene. If the
+first speech chunk exceeds 2,000 characters, the opening preview uses an
+excerpt from that chunk.
 
 ```console
 yakbox preview --chapter 1 --lines 80-110 --play
 ```
 
-The preview renders complete planned chunks that overlap those lines. It keeps
+With `--lines`, the preview renders complete planned chunks that overlap the range. It keeps
 pronunciation and dialogue-tag settings and writes a separate preview WAV.
 Select at most 2,000 spoken characters and 30 seconds of explicit pauses.
 The preview uses direct synthesis and leaves chapter mastering and QA to builds.
@@ -152,26 +158,27 @@ In another terminal, run:
 ```console
 yakbox status --watch
 yakbox status --target draft --watch
-yakbox status --watch --interval 5 --exit-when-done
+yakbox wait RUN_ID --json
+yakbox wait --next --interval 5
 ```
 
 By default, watch refreshes every two seconds until Ctrl+C, which exits with code
 130. It follows the most recently active run for the selected target and
 shows completed chapters and stages, reused stages, failures, and active
 chapter/stage pairs. It can display an in-progress build before `run.json`
-exists and wait for the first build in a new project. An unfinished run with
-no target lock is shown as `stopped`.
+exists and wait for the first build in a new project. An unfinished run shows as `stopped` once its process releases the journal
+lock, even while another operation uses the target.
 
 Builds, release snapshots, assembly, cleanup, and restore take an operating-system
 lock on both the target and its output directory. Give each target a separate
 output directory. If a process is killed, the kernel releases its locks and
 the next build can resume. Leave the lock files in place.
 
-Use `--interval SECONDS` to set a finite, positive refresh interval.
-`--exit-when-done` stops at the first terminal run snapshot, including a run
-that finished before watching began. It exits 0 for `complete` and 1 for
-`failed`, `cancelled`, `interrupted`, or `stopped`. With no run yet, it keeps
-waiting. These two options require `--watch`.
+Use `--interval SECONDS` to set the refresh interval. `wait RUN_ID` follows
+one run. `wait --next` ignores runs that existed when it started and follows
+the first new run it observes for the target. Both exit 0 for `complete` and
+1 for unsuccessful terminal states or a timeout. Set `--timeout SECONDS` to
+override the one-hour default. Add `--json` for the terminal state and counts.
 
 Watch mode is read-only. It ignores an incomplete final journal append until
 the next refresh and never repairs or truncates the journal. Complete corrupt
@@ -183,28 +190,25 @@ place; redirected output appends a plain snapshot at each refresh.
 
 ## Run history and artifact explanations
 
-Ordinary status returns saved `run.json` summaries for the selected target,
-newest modification time first, with run ID as the tie-breaker. Runs that
-have not written a summary appear only in watch mode. Limit history with:
+`status` shows the latest run and readiness of the current manuscript
+separately. It reports pending work even if the last run completed. If the
+current manuscript is missing or invalid, `status` still shows saved runs and
+managed artifacts. It exits with code 1 and includes `data.readiness_error` in
+JSON output. Use
+`--limit` to list more saved runs or `--watch` to follow live progress.
 
 ```console
-yakbox status --target default --latest
+yakbox status --target default
 yakbox status --timings
 yakbox --json status --target default --limit 5
 ```
 
-`--latest` is shorthand for one summary. It cannot be combined with `--limit`,
-and neither option can be combined with `--watch`. Filtering and limiting run
-history leave the target's artifact totals unchanged. JSON keeps the same
-`runs`, `managed_artifacts`, `managed_bytes`, and `unknown_files` fields.
-
-On a failed run, `--latest` shows the chapter and stage, the source lines when
+On a failed run, `status` shows the chapter and stage, the source lines when
 available, and a retry command with the saved profile, stage range, and
 resource limits. `--timings` shows elapsed time, time per stage, and the
 three slowest chapters from saved performance reports.
-It defaults to the latest run. Add `--limit 5` to compare recent runs.
 
-`yakbox explain --artifact VALUE` accepts a planned node ID or its output
+`yakbox project explain --artifact VALUE` accepts a planned node ID or its output
 path. An unmatched value returns a validation error instead of an empty
 successful result. Unknown target, profile, voice, and character names include
 close spelling suggestions when available.
@@ -250,7 +254,7 @@ After a failure or interruption, inspect the workspace and rerun the build:
 ```console
 yakbox status
 yakbox artifacts verify
-yakbox doctor yakbox.toml
+yakbox doctor --manifest yakbox.toml
 yakbox build
 ```
 
@@ -293,21 +297,19 @@ exit codes 0, 1, 2, and 130.
 Click completion can be installed for the current shell:
 
 ```console
-yakbox completion --shell bash > ~/.yakbox-complete.bash
-yakbox completion --shell zsh > ~/.yakbox-complete.zsh
-yakbox completion --shell fish > ~/.config/fish/completions/yakbox.fish
+yakbox setup completion --shell bash > ~/.yakbox-complete.bash
+yakbox setup completion --shell zsh > ~/.yakbox-complete.zsh
+yakbox setup completion --shell fish > ~/.config/fish/completions/yakbox.fish
 ```
 
 For Bash, source `~/.yakbox-complete.bash` in `~/.bashrc`; for Zsh, source
 `~/.yakbox-complete.zsh` in `~/.zshrc`. Bash completion requires Bash 4.4 or
 newer. Create the Fish destination directory first and restart the shell.
 Regenerate completion after upgrading command surfaces. The command prints
-the raw script without terminal formatting; `--json completion --shell zsh`
+the raw script without terminal formatting. `setup completion --shell zsh --json`
 instead returns the script and shell in the standard CLI envelope. The
 existing `_YAKBOX_COMPLETE=SHELL_source yakbox` interface remains available.
 
-For commands that accept an audiobook manifest, completion also suggests its
-target and profile names after `--target`, `--profile`, and `--profiles`.
-It reads the command's manifest argument, or `yakbox.toml` in the current
-directory. Missing or invalid manifests produce no name suggestions.
-Completion stays offline and does not load models.
+Completion suggests targets, profiles, and chapter IDs from the nearest
+project or the path passed to `--manifest`. Release commands also complete
+saved release IDs and `latest`. Completion runs offline without loading models.

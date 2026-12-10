@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 from jsonschema import Draft202012Validator
+from tests.support.documents import change_json_field
 
 from yakbox.errors import ValidationError
 from yakbox.schemas import load_schema
@@ -174,3 +175,29 @@ def test_partition_loader_rejects_changed_assignment(tmp_path: Path) -> None:
             inventory=inventory,
             transcripts=approved,
         )
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("schema_version", True),
+        ("assignments", {}),
+        ("assignments.0", {}),
+        ("assignments.0.partition", "unknown"),
+        ("assignments.0.voice", False),
+        ("assignments.0.source_window_id", "unknown"),
+        ("minimum_held_out_clusters", False),
+        ("partition_seed_fingerprint", "bad"),
+        ("held_out_cluster_count", 0),
+    ],
+)
+def test_frozen_split_rejects_unbound_assignments(
+    tmp_path: Path, field: str, value: object
+) -> None:
+    inventory, approved = _corpus()
+    partition = freeze_corpus_partition(inventory, approved, partition_seed="seed")
+    path = tmp_path / "partition.json"
+    write_frozen_corpus_partition(path, partition)
+    change_json_field(path, field, value)
+    with pytest.raises(ValidationError):
+        load_frozen_corpus_partition(path, inventory=inventory, transcripts=approved)

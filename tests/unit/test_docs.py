@@ -19,7 +19,7 @@ from yakbox.cli import main
         ("--help",),
         ("init", "--help"),
         ("plan", "--help"),
-        ("audition", "--help"),
+        ("audio", "compare", "--help"),
         ("build", "--help"),
         ("release", "check", "--help"),
         ("artifacts", "clean", "--help"),
@@ -72,8 +72,7 @@ def test_installation_pins_match_the_version_and_are_updated_by_release_please(
         versions = re.findall(r"\d+\.\d+\.\d+", block)
         assert versions and set(versions) == {version}
         for line in block.splitlines():
-            # The generic updater replaces one match per line and interprets
-            # wheel platform tags as SemVer prereleases. Keep both unambiguous.
+            # The updater matches once per line and reads wheel tags as prereleases.
             assert len(re.findall(r"\d+\.\d+\.\d+", line)) <= 1
             assert re.search(r"\d+\.\d+\.\d+-", line) is None
 
@@ -94,18 +93,18 @@ def test_every_packaged_example_validates_and_plans_every_target() -> None:
 
     assert len(manifests) == 6
     for manifest_path in manifests:
-        validated = runner.invoke(main, ["validate", str(manifest_path)])
+        validated = runner.invoke(main, ["check", "--manifest", str(manifest_path)])
         assert validated.exit_code == 0, f"{manifest_path}: {validated.output}"
         loaded = load_manifest(manifest_path)
         for target in loaded.targets:
             planned = runner.invoke(
                 main,
-                ["plan", str(manifest_path), "--target", target.name],
+                ["plan", "--manifest", str(manifest_path), "--target", target.name],
             )
             assert planned.exit_code == 0, (
                 f"{manifest_path} target {target.name}: {planned.output}"
             )
-            assert "nodes; plan" in planned.output
+            assert "Plan for" in planned.output
 
 
 def test_actions_are_commit_pinned_and_release_attests_artifacts() -> None:

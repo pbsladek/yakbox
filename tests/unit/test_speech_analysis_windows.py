@@ -131,3 +131,33 @@ def test_window_planner_refuses_unprojectable_long_short_utterance() -> None:
             spoken_text=spoken,
             segment_audio=audio,
         )
+
+
+@pytest.mark.parametrize(
+    "frames,expected",
+    [
+        ((("segment-0", 0, 20), ("segment-0", 20, 40)), "unique"),
+        ((("segment-0", 0, 20),), "exactly cover"),
+        ((("segment-0", 0, 30), ("segment-1", 20, 40)), "overlap"),
+        ((("segment-0", 0, 30), ("segment-1", 30, 101)), "coordinate|space"),
+    ],
+)
+def test_window_planner_rejects_inconsistent_audio_intervals(
+    frames: tuple[tuple[str, int, int], ...], expected: str
+) -> None:
+    spans = tuple(
+        SegmentAudioSpan(name, AudioSpan(SHA_B, start, end, 16000))
+        for name, start, end in frames
+    )
+    with pytest.raises(ValidationError, match=expected):
+        AnalysisWindowPlanner(WindowPlanningPolicy(1, 100, 10)).plan(
+            canonical=_canonical(100), spoken_text=_spoken((1, 1)), segment_audio=spans
+        )
+
+
+@pytest.mark.parametrize("args", [(2, 100, 10), (1, 0, 0), (1, 40, 30)])
+def test_window_policy_rejects_an_empty_owned_interval(
+    args: tuple[int, int, int],
+) -> None:
+    with pytest.raises(ValidationError):
+        WindowPlanningPolicy(*args)

@@ -155,7 +155,12 @@ def test_cli_rebuilds_a_report_with_a_redirected_sidecar(
     built_book_workspace: Path,
 ) -> None:
     runner = CliRunner()
-    arguments = ["--json", "build", str(built_book_workspace / "yakbox.toml")]
+    arguments = [
+        "--json",
+        "build",
+        "--manifest",
+        str(built_book_workspace / "yakbox.toml"),
+    ]
     report = next(
         (built_book_workspace / "build/yakbox/reports").glob("*.inspection.json")
     )
@@ -194,7 +199,7 @@ def writer(source, destination, **options):
     destination.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(source, destination)
 importlib.import_module("yakbox.audiobook.stages").master_wav = writer
-result = CliRunner().invoke(main, ["build", str(root / "yakbox.toml")])
+result = CliRunner().invoke(main, ["build", "--manifest", str(root / "yakbox.toml")])
 print(json.dumps({"exit_code": result.exit_code, "held_during_write": observed}))
 """
     completed = run_command(

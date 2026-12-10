@@ -3,9 +3,9 @@
 ## Backend selection
 
 ```console
-yakbox backends list
-yakbox backends capabilities fake
-yakbox backends capabilities chatterbox-local
+yakbox setup backends list
+yakbox setup backends capabilities fake
+yakbox setup backends capabilities chatterbox-local
 ```
 
 `fake` produces deterministic test audio. `chatterbox-local` generates speech
@@ -22,20 +22,25 @@ shorter semantic parts. It publishes the joined output only if every part
 finishes within the limit.
 
 Chatterbox synthesis and voice conversion write PCM16 WAV. The CLI can encode
-standalone speech as MP3 with `tts --format mp3`. Audiobook builds encode
+standalone speech as MP3 with `audio speak --format mp3`. Audiobook builds encode
 delivery MP3s in their separate FFmpeg stage. A voice-conversion
 request without a reference uses the model's default voice, even after an
 earlier request used a custom reference.
 
+`audio speak --out sample.mp3` selects MP3 from the file extension. An explicit
+`--format` must match the extension when one is present.
+`audio speak --profile NAME` uses the current project's nearest manifest.
+Pass `--manifest` to use a profile from another project.
+
 ```console
-yakbox tts "A short test." \
+yakbox audio speak "A short test." \
   --backend chatterbox-local --voice narrator --out short.wav
-yakbox vc input.wav \
+yakbox audio convert input.wav \
   --backend chatterbox-local --voice narrator --out converted.wav
-yakbox batch lines.csv \
+yakbox audio batch lines.csv \
   --backend chatterbox-local --voice narrator --out-dir local-output
-yakbox verify short.wav
-yakbox models
+yakbox audio verify short.wav
+yakbox setup models chatterbox status
 ```
 
 On Apple Silicon, original and PyTorch Turbo Chatterbox use the MPS backend
@@ -61,9 +66,9 @@ and license together. Use real files in the archive.
 ```console
 hf download ResembleAI/chatterbox --revision FULL_40_CHARACTER_COMMIT \
   --local-dir models/chatterbox-original
-yakbox models --record models/chatterbox-original --variant original \
+yakbox setup models chatterbox record models/chatterbox-original --variant original \
   --repository ResembleAI/chatterbox --revision FULL_40_CHARACTER_COMMIT
-yakbox models --verify models/chatterbox-original --variant original
+yakbox setup models chatterbox verify models/chatterbox-original --variant original
 ```
 
 Recording writes a file inventory and fingerprint to
@@ -97,7 +102,7 @@ model_fingerprint = "COPY_THE_RECORDED_64_HEX_FINGERPRINT"
 After verifying a snapshot, print a profile you can paste into the manifest.
 
 ```console
-yakbox models --verify models/chatterbox-original --variant original \
+yakbox setup models chatterbox verify models/chatterbox-original --variant original \
   --profile-snippet archived
 ```
 
@@ -128,15 +133,15 @@ for setup, inspection, and review.
 Text-taking commands accept one of a positional value, a file, or stdin:
 
 ```console
-yakbox tts "One line." --backend fake --out one.wav
-yakbox tts --text-file passage.txt --backend fake --out passage.wav
-printf 'Piped text.' | yakbox tts --text-file - --backend fake --out pipe.wav
+yakbox audio speak "One line." --backend fake --out one.wav
+yakbox audio speak --text-file passage.txt --backend fake --out passage.wav
+printf 'Piped text.' | yakbox audio speak --text-file - --backend fake --out pipe.wav
 ```
 
 Use an audiobook's voice profile and pronunciations for a standalone line.
 
 ```console
-yakbox tts "A short announcement." --manifest yakbox.toml --profile default \
+yakbox audio speak "A short announcement." --manifest yakbox.toml --profile default \
   --format mp3 --out announcement.mp3
 ```
 
@@ -151,7 +156,7 @@ the speech. Such clips can run longer than the requested tempo would imply.
 For a one-off clone, pass a recording you have permission to use.
 
 ```console
-yakbox tts "A short announcement." --reference-audio authorized-voice.wav
+yakbox audio speak "A short announcement." --reference-audio authorized-voice.wav
 ```
 
 A direct reference selects local Chatterbox by default. For a manifest
@@ -160,7 +165,7 @@ profile, set its logical voice's reference in the manifest.
 Pass `--seed N` to set the Chatterbox sampling seed for a standalone line.
 Use the same model, text, device, and generation settings when rerendering.
 
-`yakbox batch` runs local synthesis sequentially. It validates every input
+`yakbox audio batch` runs local synthesis sequentially. It validates every input
 record before writing audio. CSV requires a unique `text` header, and YAML
 requires text values to be strings. Quote YAML text that resembles a number,
 boolean, or date. Empty batches and structured records with blank text fail
@@ -200,7 +205,7 @@ chapter-scale work.
 Join standalone PCM WAV clips in playback order.
 
 ```console
-yakbox join intro.wav narration.wav credits.wav --out episode.wav
+yakbox audio join intro.wav narration.wav credits.wav --out episode.wav
 ```
 
 Yakbox fades the join edges. It converts mixed PCM formats to the first
@@ -209,7 +214,7 @@ clip's sample rate with FFmpeg and preserves the source files.
 To prepare a reference excerpt, select a time range in a PCM WAV.
 
 ```console
-yakbox clip recording.wav --start 01:20 --end 01:40 --out reference.wav
+yakbox audio clip recording.wav --start 01:20 --end 01:40 --out reference.wav
 ```
 
 Use seconds, `MM:SS`, or `HH:MM:SS`, with optional fractional seconds.
@@ -221,7 +226,7 @@ Yakbox limits each fade to half the clip.
 ## Audition matrices
 
 ```console
-yakbox audition --profile local \
+yakbox audio compare --profile local \
   --text "A brief comparison." \
   --matrix cfg_weight=0.4,0.6 \
   --matrix exaggeration=0.3,0.5

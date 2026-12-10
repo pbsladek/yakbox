@@ -3,8 +3,10 @@ from __future__ import annotations
 from dataclasses import replace
 from pathlib import Path
 
+import pytest
 from jsonschema import Draft202012Validator
 
+from yakbox.errors import ValidationError
 from yakbox.schemas import load_schema
 from yakbox.speech.analysis_cutover import (
     CutoverEvidence,
@@ -287,3 +289,21 @@ def test_cutover_fingerprint_is_independent_of_input_order() -> None:
     )
 
     assert _readiness(values).fingerprint == _readiness(reordered).fingerprint
+
+
+@pytest.mark.parametrize(
+    "field,value,message",
+    [
+        ("language", "fr", "English"),
+        ("corpus_fingerprint", "bad", "SHA-256"),
+        ("execution_class_fingerprints", (), "execution"),
+        ("reviewer_disposition_fingerprint", None, "reviewer"),
+        ("thresholds", _evidence()[1].thresholds * 2, "unique"),
+    ],
+)
+def test_calibration_rejects_unbound_authority(
+    field: str, value: object, message: str
+) -> None:
+    record = _evidence()[1]
+    with pytest.raises(ValidationError, match=message):
+        replace(record, **{field: value})

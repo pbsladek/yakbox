@@ -19,7 +19,7 @@ def build_aligner(
         policy.prompt_sensitivity if prompt_sensitivity is None else prompt_sensitivity
     )
     if manifest.runtime.enabled:
-        from yakbox.local_runtime import (  # noqa: PLC0415 - optional backend
+        from yakbox.local_runtime import (  # noqa: PLC0415 - load only for managed alignment
             LocalRuntimeOptions,
             PersistentMlxWhisperAligner,
         )

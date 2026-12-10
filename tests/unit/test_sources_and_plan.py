@@ -28,6 +28,7 @@ from yakbox.audiobook.sources import (
     normalize_sources,
     plan_text_chunks,
 )
+from yakbox.contracts import schema_uri
 from yakbox.errors import BuildError, ValidationError
 
 
@@ -1312,3 +1313,121 @@ async def test_build_refuses_changed_reference_after_planning(tmp_path: Path) ->
     with pytest.raises(BuildError, match="inputs changed"):
         await execute_prepared(prepared, dry_run=False, resume=False, progress=None)
     assert not prepared.nodes[0].output.exists()
+
+
+@pytest.mark.parametrize(
+    "old,new",
+    [
+        ("schema_version = 1", "schema_version = 2"),
+        ("schema_version = 1", "schema_version = 1\nextra = 1"),
+        ("[[routes]]", "[[routes]]\nother = true"),
+        ('source = "story.md"', "source = false"),
+        ('source = "story.md"', 'source = "unknown.md"'),
+        ('speaker = "ada"', 'speaker = "bad name"'),
+        ("line = 3", "line = true"),
+        ('status = "approved"', 'status = "unknown"'),
+        ('status = "approved"', 'status = "approved"\nenabled = 1'),
+    ],
+)
+def test_dialogue_routes_require_declared_sources_and_valid_speaker_assignments(
+    tmp_path: Path, old: str, new: str
+) -> None:
+    source = tmp_path / "story.md"
+    source.write_text("# First\n\nHello.\n")
+    route = tmp_path / "routes.toml"
+    template = (
+        f'"$schema" = "{schema_uri("dialogue-routes")}"\n'
+        'schema_version = 1\n[[routes]]\nsource = "story.md"\n'
+        'line = 3\nspeaker = "ada"\nstatus = "approved"'
+    )
+    route.write_text(template.replace(old, new))
+    with pytest.raises(ValidationError):
+        normalize_sources((source,), dialogue_routes=route)
+
+
+@pytest.mark.parametrize(
+    "old,new",
+    [
+        ("schema_version = 1", "schema_version = true"),
+        ("[[terms]]", "[[terms]]\nunknown = 2"),
+        ('written = "short"', "written = true"),
+        ('spoken = "brief"', 'spoken = ""'),
+        ("enabled = true", "enabled = 1"),
+        ("enabled = true", 'enabled = true\npriority = "first"'),
+        ("enabled = true", 'enabled = true\ncase = "unknown"'),
+        ("enabled = true", 'enabled = true\nmatch = "unknown"'),
+    ],
+)
+def test_normalization_rejects_invalid_pronunciation_rules(
+    book_workspace: Path, old: str, new: str
+) -> None:
+    path = book_workspace / "pronunciations.toml"
+    path.write_text(path.read_text().replace(old, new))
+    with pytest.raises(ValidationError):
+        normalize_sources((book_workspace / "source/book.md",), pronunciations=path)
+
+
+@pytest.mark.parametrize(
+    "source,message",
+    [
+        ("<!-- just a comment -->", "No speakable content"),
+        ("<!-- yakbox:audio:cue invalid -->", "invalid audio cue"),
+        (
+            "<!-- yakbox:speech:speaker name=mara -->\n\n"
+            "<!-- yakbox:speech:speaker name=wren -->\n\nHello.",
+            "unused directive",
+        ),
+        (
+            "<!-- yakbox:speech:exclude:start -->\n<!-- yakbox:speech:only:start -->",
+            "nested or overlapping",
+        ),
+        ("<!-- yakbox:speech:only:end -->", "unmatched speech directive"),
+        (
+            "<!-- yakbox:speech:only:start -->\n<!-- yakbox:speech:pause ms=12 -->",
+            "pause cannot appear",
+        ),
+        ("<!-- yakbox:speech:pause ms=999999 -->", "pause must be between"),
+    ],
+)
+def test_manuscript_normalization_reports_invalid_directive_at_source(
+    tmp_path: Path, source: str, message: str
+) -> None:
+    path = tmp_path / "book.md"
+    path.write_text(source)
+    with pytest.raises(ValidationError, match=message):
+        normalize_sources((path,))
+
+
+def test_normalization_reports_unreadable_text_and_invalid_tag_policy(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "story.md"
+    path.write_bytes(b"\xff")
+    with pytest.raises(ValidationError, match=r"story\.md"):
+        normalize_sources((path,))
+    with pytest.raises(ValidationError, match="expressive_tag_handling"):
+        normalize_sources((path,), expressive_tag_handling="unknown")
+
+
+@pytest.mark.parametrize(
+    "content,message",
+    [
+        ("schema_version=1\nother=true", "Unknown pronunciation keys"),
+        ("schema_version=1\nterms=1", "records"),
+        ("schema_version=1\nterms=[1]", "must be a table"),
+        (
+            "schema_version=1\n"
+            + '[[terms]]\nstatus="approved"\nwritten="sea"\nspoken="see"\n' * 2,
+            "duplicates",
+        ),
+    ],
+)
+def test_invalid_pronunciation_files_prevent_partial_application(
+    tmp_path: Path, content: str, message: str
+) -> None:
+    path = tmp_path / "book.md"
+    path.write_text("Sea.")
+    rules = tmp_path / "pronunciations.toml"
+    rules.write_text(content)
+    with pytest.raises(ValidationError, match=message):
+        normalize_sources((path,), pronunciations=rules)

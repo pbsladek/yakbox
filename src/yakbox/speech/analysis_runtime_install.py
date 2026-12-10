@@ -15,7 +15,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from importlib.resources import files
 from pathlib import Path
-from typing import cast
+from typing import Protocol, cast
 
 from yakbox._files import (
     atomic_write_bytes,
@@ -23,7 +23,7 @@ from yakbox._files import (
     safe_child,
     sha256_bytes,
 )
-from yakbox.contracts import runtime_metadata
+from yakbox.contracts import is_schema_version, runtime_metadata
 from yakbox.errors import (
     BackendUnavailableError,
     ModelIntegrityError,
@@ -125,7 +125,18 @@ class AnalysisRuntimeReport:
         }
 
 
-type CommandRunner = Callable[..., subprocess.CompletedProcess[bytes]]
+class CommandRunner(Protocol):
+    def __call__(
+        self,
+        arguments: list[str],
+        /,
+        *,
+        check: bool,
+        capture_output: bool,
+        env: Mapping[str, str],
+        timeout: int,
+        input: bytes | None = None,
+    ) -> subprocess.CompletedProcess[bytes]: ...
 
 
 class AnalysisRuntimeInstaller:
@@ -405,7 +416,7 @@ def load_runtime_project(family: str) -> RuntimeProject:
     lockfile = root.joinpath("uv.lock").read_bytes()
     raw = tomllib.loads(runtime_toml.decode())
     if (
-        raw.get("schema_version") != 1
+        not is_schema_version(raw.get("schema_version"))
         or raw.get("family") != family
         or raw.get("python") != "3.14"
         or raw.get("worker_artifact") != "analysis-worker.pyz"
