@@ -1,9 +1,9 @@
 # Use uv --overrides to apply the reviewed pins for optional Chatterbox installs.
 brotli==1.2.1
 # SecretStorage permits releases affected by GHSA-g6cj-pr64-35w5.
-cryptography==50.0.2
+cryptography==51.0.1
 diffusers==0.43.0
-filelock==4.3.2
+filelock==4.3.3
 gradio==6.32.0
 numpy==2.4.6
 onnx==1.23.2
