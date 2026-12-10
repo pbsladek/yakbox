@@ -32,8 +32,7 @@ from yakbox.whisper_models import require_model_path
 
 _AUTHORITY_CACHE_MAXIMUM_BYTES = 1_000_000
 _AUTHORITY_CACHE_ENTRIES = 8
-# MLX Whisper shares its model holder and sampling RNG across aligner instances.
-# A caller deadline can expire while a native decode is still running.
+# A timed-out MLX decode can still use the shared model and sampling RNG.
 _WHISPER_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mlx-whisper")
 
 
@@ -187,7 +186,6 @@ class MlxWhisperAligner:
         clip: tuple[float, float] | None,
     ) -> AlignmentResult:
         module = self._load_module()
-        # All recognition passes can reuse the same decoded audio.
         audio_input: object = str(audio)
         if getattr(module, "__name__", None) == "mlx_whisper":
             loader = importlib.import_module("mlx_whisper.audio")

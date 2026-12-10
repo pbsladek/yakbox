@@ -646,9 +646,9 @@ def _typographic_tokens(
 
 
 def _edit_distance(left: tuple[str, ...], right: tuple[str, ...]) -> int:
-    previous = list(range(len(right) + 1))
+    previous: list[int] = list(range(len(right) + 1))
     for left_index, left_token in enumerate(left, start=1):
-        current = [left_index]
+        current: list[int] = [left_index]
         for right_index, right_token in enumerate(right, start=1):
             current.append(
                 min(

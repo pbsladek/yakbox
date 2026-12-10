@@ -20,15 +20,22 @@ def main() -> None:
     git = shutil.which("git")
     if git is None:
         raise SystemExit("Git is required to resolve the merged release")
-    result = subprocess.run(  # noqa: S603 - validated Git revision and fixed path
+    tree = subprocess.run(  # noqa: S603 - validated commit and fixed manifest path
+        [git, "ls-tree", "--name-only", f"{previous}^{{commit}}", "--", manifest],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=True,
+    )
+    if not tree.stdout.strip():
+        return
+    result = subprocess.run(  # noqa: S603 - validated commit and fixed manifest path
         [git, "show", f"{previous}:{manifest}"],
         capture_output=True,
         text=True,
         timeout=10,
-        check=False,
+        check=True,
     )
-    if result.returncode:
-        return  # Initial manifest adoption does not publish a historical version.
     version = json.loads(Path(manifest).read_text())["."]
     old_version = json.loads(result.stdout)["."]
     if version == old_version:

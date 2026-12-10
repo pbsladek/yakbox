@@ -4,12 +4,37 @@
   "title": "Yakbox persistent audiobook build queue",
   "type": "object",
   "required": ["$schema", "schema_version", "yakbox_version", "timestamp", "paused", "jobs"],
+  "$defs": {
+    "time_estimate": {
+      "type": "object",
+      "required": ["lower_seconds", "upper_seconds", "sample_runs", "missing_stages"],
+      "properties": {
+        "lower_seconds": {"type": ["number", "null"], "minimum": 0},
+        "upper_seconds": {"type": ["number", "null"], "minimum": 0},
+        "sample_runs": {"type": "integer", "minimum": 0},
+        "missing_stages": {"type": "array", "uniqueItems": true, "items": {"type": "string"}}
+      },
+      "additionalProperties": false
+    }
+  },
   "properties": {
     "$schema": {"const": "https://yakbox.dev/schemas/audiobook-build-queue-v1.schema.json"},
     "schema_version": {"const": 1},
     "yakbox_version": {"type": "string"},
     "timestamp": {"type": "string", "format": "date-time"},
     "paused": {"type": "boolean"},
+    "queue_file": {"type": "string", "minLength": 1},
+    "time_estimate": {"$ref": "#/$defs/time_estimate"},
+    "job_time_estimates": {"type": "array", "items": {
+      "type": "object", "required": ["id"],
+      "properties": {
+        "id": {"type": "string"},
+        "estimate": {"$ref": "#/$defs/time_estimate"},
+        "error": {"type": "string"}
+      },
+      "oneOf": [{"required": ["estimate"]}, {"required": ["error"]}],
+      "additionalProperties": false
+    }},
     "jobs": {
       "type": "array",
       "items": {

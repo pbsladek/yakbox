@@ -5,6 +5,7 @@ import json
 import re
 from collections.abc import Iterator
 from dataclasses import asdict, dataclass, field, replace
+from difflib import get_close_matches
 from enum import StrEnum
 from pathlib import Path
 
@@ -323,7 +324,7 @@ def plan_audiobook(
         else _primary_profile(manifest, target.profile, profile_override)
     )
     chapters, chapter_keys = (
-        _select_chapters(document.chapters, chapter_selector),
+        select_chapters(document.chapters, chapter_selector),
         _stable_chapter_keys(document, workspace=manifest.root),
     )
     attribution_findings = (
@@ -1043,31 +1044,31 @@ def shard_plan(plan: BuildPlan, count: int) -> tuple[tuple[PlanNode, ...], ...]:
     )
 
 
-def _select_chapters(
-    chapters: tuple[Chapter, ...], selector: str | None, *, strict: bool = False
+def select_chapters(
+    chapters: tuple[Chapter, ...], selector: str | None
 ) -> tuple[Chapter, ...]:
     if selector is None:
         return chapters
-    terms = tuple(term.strip() for term in selector.split(","))
-    if not any(terms):
-        raise ValueError("Chapter selector must not be empty")
     selected: set[str] = set()
-    for term in terms:
-        if not term and not strict:
-            continue
+    for raw_term in selector.split(","):
+        term = raw_term.strip()
         if not term:
             raise ValueError("Chapter selector contains an empty term")
-        matches = _match_chapter_term(chapters, term, strict=strict)
-        if strict and not matches:
-            raise ValueError(f"No chapter matches {term!r}")
+        matches = _match_chapter_term(chapters, term)
+        if not matches:
+            options = get_close_matches(term, [chapter.id for chapter in chapters], n=3)
+            hint = (
+                f" Try {', '.join(options)}."
+                if options
+                else " Run yakbox project chapters."
+            )
+            raise ValueError(f"No chapter matches {term!r}.{hint}")
         selected.update(chapter.id for chapter in matches)
-    if not selected:
-        raise ValueError(f"No chapter matches {selector!r}")
     return tuple(chapter for chapter in chapters if chapter.id in selected)
 
 
 def _match_chapter_term(
-    chapters: tuple[Chapter, ...], term: str, *, strict: bool
+    chapters: tuple[Chapter, ...], term: str
 ) -> tuple[Chapter, ...]:
     if match := re.fullmatch(r"(\d+)-(\d+)", term):
         start, end = (int(value) for value in match.groups())
@@ -1076,7 +1077,7 @@ def _match_chapter_term(
         matches = tuple(
             chapter for chapter in chapters if start <= chapter.order <= end
         )
-        if strict and len(matches) != end - start + 1:
+        if len(matches) != end - start + 1:
             raise ValueError(f"Chapter range includes unavailable chapters: {term}")
         return matches
     if term.isdecimal():

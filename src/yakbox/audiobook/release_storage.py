@@ -10,7 +10,7 @@ from pathlib import Path
 
 from yakbox._clone import clone_file
 from yakbox._files import atomic_output_path, safe_child, sha256_file
-from yakbox.contracts import schema_uri
+from yakbox.contracts import is_schema_version, is_string_dict, schema_uri
 from yakbox.errors import ArtifactError
 
 
@@ -51,7 +51,7 @@ def _clone_verified(candidates: tuple[Path, ...], staging: Path, digest: str) ->
             if sha256_file(staging) == digest:
                 return True
         elif staging.exists():
-            # An unsupported ioctl may create an empty staging inode.
+            # A failed clone can leave an empty staging file.
             staging.unlink()
     return False
 
@@ -89,9 +89,9 @@ def _read_snapshot(path: Path) -> dict[str, object] | None:
     except OSError, ValueError:
         return None
     if (
-        not isinstance(value, dict)
+        not is_string_dict(value)
         or value.get("$schema") != schema_uri("audiobook-release")
-        or value.get("schema_version") != 1
+        or not is_schema_version(value.get("schema_version"))
         or value.get("release_id") != path.parent.name
     ):
         return None

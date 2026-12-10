@@ -6,28 +6,19 @@ import wave
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, cast
+from typing import override
 
 import pytest
-from click.testing import CliRunner
 from tests.schema_helpers import validate_contract
+from tests.support.cli import invoke_json
 
 from yakbox._clone import clone_file
 from yakbox._files import sha256_file
 from yakbox.audio import inspect_audio
 from yakbox.audio.pcm import decode_pcm
 from yakbox.audiobook import backend, release_storage
-from yakbox.cli import main
 from yakbox.speech import SpeechArtifact, SpeechSynthesisRequest, TextToSpeechService
 from yakbox.speech.services import FakeSpeechService
-
-
-def _invoke(*args: str, expect: int = 0) -> dict[str, Any]:
-    result = CliRunner().invoke(main, ["--json", *args])
-    assert result.exit_code == expect, result.output or result.exception
-    payload = json.loads(result.output)
-    validate_contract("cli-output", payload)
-    return cast(dict[str, Any], payload.get("error", payload.get("data")))
 
 
 def _voice_test_manifest(book_workspace: Path) -> Path:
@@ -60,8 +51,8 @@ profile = "mara"
 
 def test_role_mix_preserves_raw_audio_and_stereo_delivery(book_workspace: Path) -> None:
     manifest = _voice_test_manifest(book_workspace)
-    args = ("build", str(manifest))
-    _invoke(*args)
+    args = ("build", "--manifest", str(manifest))
+    invoke_json(*args)
     base = book_workspace / "build/yakbox"
     first_raw = base / "raw/first.wav"
     before = sha256_file(first_raw)
@@ -74,10 +65,10 @@ treble_db = -3
 pan = 1
 """)
     validate_contract("audiobook-manifest", tomllib.loads(manifest.read_text()))
-    result = _invoke(*args, "--cache-only", "--publish")
-    assert "first:synthesize" in result["reused_nodes"]
-    assert "second:synthesize" in result["reused_nodes"]
-    assert "first:master" not in result["reused_nodes"]
+    result = invoke_json("release", "publish", "--build", *args[1:], "--cache-only")
+    assert "first:synthesize" in result["build"]["reused_nodes"]
+    assert "second:synthesize" in result["build"]["reused_nodes"]
+    assert "first:master" not in result["build"]["reused_nodes"]
     assert sha256_file(first_raw) == before
     for chapter in ("first", "second"):
         for path in (
@@ -97,7 +88,14 @@ pan = 1
     assert max(map(abs, samples[1::2])) > max(map(abs, samples[::2])) * 500
 
     snapshot = Path(result["release_manifest"])
-    m4b = _invoke("assemble", str(manifest), "--release", snapshot.parent.name)
+    m4b = invoke_json(
+        "release",
+        "assemble",
+        "--manifest",
+        str(manifest),
+        "--release",
+        snapshot.parent.name,
+    )
     assert inspect_audio(Path(m4b["path"])).channels == 2
 
 
@@ -109,7 +107,11 @@ def test_release_uses_prior_verified_extents_and_keeps_snapshots_independent(
     if not clone_file(probe, other):
         pytest.skip("This filesystem does not support file cloning")
     manifest = str(book_workspace / "yakbox.toml")
-    first = Path(_invoke("build", manifest, "--publish")["release_manifest"])
+    first = Path(
+        invoke_json("release", "publish", "--build", "--manifest", manifest)[
+            "release_manifest"
+        ]
+    )
     sources: list[Path] = []
     native_clone = release_storage.clone_file
 
@@ -119,7 +121,7 @@ def test_release_uses_prior_verified_extents_and_keeps_snapshots_independent(
 
     monkeypatch.setattr(release_storage, "clone_file", traced_clone)
     second = Path(
-        _invoke("release", "check", manifest, "--write-manifest")["release_manifest"]
+        invoke_json("release", "publish", "--manifest", manifest)["release_manifest"]
     )
     second_record = json.loads(second.read_bytes())
     validate_contract("audiobook-release", second_record)
@@ -136,7 +138,7 @@ def test_release_uses_prior_verified_extents_and_keeps_snapshots_independent(
     clone.write_bytes(b"Modified snapshot")
     assert sha256_file(original) == digest
     third = Path(
-        _invoke("release", "check", manifest, "--write-manifest")["release_manifest"]
+        invoke_json("release", "publish", "--manifest", manifest)["release_manifest"]
     )
     assert sha256_file(third.parent / "wav/0001-chapter-one.wav") == digest
 
@@ -148,9 +150,13 @@ def test_release_falls_back_to_a_verified_copy(
         release_storage, "clone_file", lambda _source, _destination: False
     )
     path = Path(
-        _invoke("build", str(book_workspace / "yakbox.toml"), "--publish")[
-            "release_manifest"
-        ]
+        invoke_json(
+            "release",
+            "publish",
+            "--build",
+            "--manifest",
+            str(book_workspace / "yakbox.toml"),
+        )["release_manifest"]
     )
     document = json.loads(path.read_bytes())
     assert document["storage"]["shared_audio_bytes"] == 0
@@ -169,10 +175,12 @@ def test_eta_uses_recent_successful_work_and_current_cache_for_build_and_queue(
     manifest = book_workspace / "yakbox.toml"
     with manifest.open("a", encoding="utf-8") as stream:
         stream.write('\nthrough_stage = "master"\n')
-    cold = _invoke("plan", str(manifest))["preflight"]["time_estimate"]
+    cold = invoke_json("plan", "--manifest", str(manifest))["preflight"][
+        "time_estimate"
+    ]
     assert cold["upper_seconds"] is None
     assert "speech generation" in cold["missing_stages"]
-    baseline = _invoke("build", str(manifest))
+    baseline = invoke_json("build", "--manifest", str(manifest))
     history = book_workspace / ".yakbox/runs" / baseline["run_id"] / "performance.json"
     report = json.loads(history.read_bytes())
     report["node_seconds"] = {
@@ -180,13 +188,15 @@ def test_eta_uses_recent_successful_work_and_current_cache_for_build_and_queue(
         "0001-chapter-one:master": 2.0,
     }
     history.write_text(json.dumps(report))
-    warm = _invoke("build", str(manifest), "--dry-run")["preflight"]["time_estimate"]
+    warm = invoke_json("plan", "--manifest", str(manifest))["preflight"][
+        "time_estimate"
+    ]
     assert warm["upper_seconds"] == 0
     source = book_workspace / "source/book.md"
     source.write_text(
         source.read_text().replace("A very short opening.", "A different opening.")
     )
-    predicted = _invoke("build", str(manifest), "--dry-run")["preflight"][
+    predicted = invoke_json("plan", "--manifest", str(manifest))["preflight"][
         "time_estimate"
     ]
     assert predicted["sample_runs"] == 1
@@ -195,12 +205,14 @@ def test_eta_uses_recent_successful_work_and_current_cache_for_build_and_queue(
     assert predicted["upper_seconds"] == pytest.approx(8.1)
     queue = book_workspace / "queue.json"
     args = ("queue", "--file", str(queue))
-    _invoke(*args, "add", str(manifest))
-    queued = _invoke(*args, "list", "--estimate")
+    invoke_json(*args, "add", "--manifest", str(manifest))
+    queued = invoke_json(*args, "list", "--estimate")
     assert queued["time_estimate"] == predicted
     assert queued["job_time_estimates"][0]["estimate"] == predicted
-    _invoke(*args, "run")
-    assert _invoke(*args, "list", "--estimate")["time_estimate"]["upper_seconds"] == 0
+    invoke_json(*args, "run")
+    assert (
+        invoke_json(*args, "list", "--estimate")["time_estimate"]["upper_seconds"] == 0
+    )
 
 
 def test_spoken_locale_flows_into_synthesis_and_reuses_unaffected_chapters(
@@ -209,6 +221,7 @@ def test_spoken_locale_flows_into_synthesis_and_reuses_unaffected_chapters(
     seen: list[str] = []
 
     class ReadAloud(FakeSpeechService):
+        @override
         async def synthesize_to_file(
             self,
             request: SpeechSynthesisRequest,
@@ -235,13 +248,13 @@ def test_spoken_locale_flows_into_synthesis_and_reuses_unaffected_chapters(
         "# Closing {#last}\n\nThe train left."
     )
     source.write_text(original)
-    args = ("build", str(manifest), "--through", "synthesize")
-    _invoke(*args)
+    args = ("build", "--manifest", str(manifest), "--through", "synthesize")
+    invoke_json(*args)
     assert any("£1.20" in item for item in seen)
     seen.clear()
     with manifest.open("a", encoding="utf-8") as stream:
         stream.write('\nspoken_locale = "en-GB"\n')
-    output = _invoke(*args)
+    output = invoke_json(*args)
     assert "last:synthesize" in output["reused_nodes"]
     assert seen == ["Doctor Vale paid one pound and twenty pence for two kilograms."]
     assert source.read_text() == original

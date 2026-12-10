@@ -11,6 +11,7 @@ import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
+from yakbox.contracts import is_string_dict
 from yakbox.release_preflight import ReleasePreflightError
 
 type Runner = Callable[[tuple[str, ...]], str]
@@ -28,7 +29,7 @@ class _ReleasePR:
 
 
 def _mapping(value: object) -> dict[str, object]:
-    if not isinstance(value, dict) or not all(isinstance(key, str) for key in value):
+    if not is_string_dict(value):
         raise ReleasePreflightError("GitHub returned an invalid release response")
     return value
 
@@ -221,7 +222,6 @@ class _GitHub:
         raise ReleasePreflightError("Timed out waiting for the release merge queue")
 
     def manifest_version(self, commit: str) -> str:
-        # gh api requires the repository in the endpoint.
         output = self.runner(
             (
                 self.executable,

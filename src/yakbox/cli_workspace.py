@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import re
+import shlex
 import string
 from collections.abc import Callable
 from dataclasses import replace
@@ -25,6 +27,7 @@ from yakbox.errors import ValidationError, YakboxError
 
 def register_workspace_commands(
     main: click.Group,
+    setup: click.Group,
     *,
     emit: Callable[[dict[str, object], str], None],
     fail: Callable[[Exception], NoReturn],
@@ -40,10 +43,9 @@ def register_workspace_commands(
     )
     @click.option("--language", default="en", help="Set the book language metadata.")
     @click.option(
-        "--backend",
-        type=click.Choice(["fake", "chatterbox-local"]),
-        default="fake",
-        help="Configure the starter profile for this speech backend.",
+        "--demo",
+        is_flag=True,
+        help="Create an offline demo with the fake speech backend.",
     )
     @click.option(
         "--source",
@@ -57,13 +59,13 @@ def register_workspace_commands(
         is_flag=True,
         help="Create opening and closing credits from book metadata.",
     )
-    def init_command(  # noqa: PLR0917 - Click injects one parameter per CLI option.
+    def init_command(  # noqa: PLR0917 - Click supplies the callback parameters
         directory: Path,
         title: str,
         author: str,
         narrator: str,
         language: str,
-        backend: str,
+        demo: bool,
         sources: tuple[Path, ...],
         credits: bool,
     ) -> None:
@@ -82,7 +84,7 @@ def register_workspace_commands(
                 BookMetadata(
                     title=title, author=author, narrator=narrator, language=language
                 ),
-                _starter_profile(backend),
+                demo=demo,
                 sources=sources,
                 credits=credits,
                 file_metadata=frozenset(
@@ -94,16 +96,35 @@ def register_workspace_commands(
             )
         except (YakboxError, OSError) as error:
             fail(error)
+        backend = "fake" if demo else "chatterbox-local"
+        next_command = (
+            ("yakbox", "check", "--manifest", str(manifest))
+            if demo
+            else ("yakbox", "doctor", "--manifest", str(manifest), "--deep")
+        )
+        source_paths = "\n".join(f"  {path}" for path in copied)
+        message = (
+            f"Created {manifest}\n"
+            f"Editable manuscript files\n{source_paths}\n"
+            f"Next command · {shlex.join(next_command)}"
+        )
+        if not demo and importlib.util.find_spec("chatterbox") is None:
+            message += (
+                "\nInstall Yakbox with the local extra to enable Chatterbox. "
+                "Run yakbox doctor before building."
+            )
         emit(
             {
                 "manifest": str(manifest),
                 "source": str(copied[0]),
                 "sources": [str(path) for path in copied],
+                "backend": backend,
+                "next_argv": list(next_command),
             },
-            f"Created {manifest}",
+            message,
         )
 
-    @main.command("completion")
+    @setup.command("completion")
     @click.option(
         "--shell",
         type=click.Choice(["bash", "zsh", "fish"]),
@@ -115,7 +136,7 @@ def register_workspace_commands(
         completion = get_completion_class(shell)
         if completion is None:
             raise click.BadParameter("unsupported shell", param_hint="--shell")
-        # The script may target another machine; do not probe the local shell.
+        # The target shell may be installed on a different machine.
         script = ShellComplete.source(
             completion(main, {}, "yakbox", "_YAKBOX_COMPLETE")
         )
@@ -129,8 +150,8 @@ def register_workspace_commands(
 def _initialize_workspace(
     directory: Path,
     book: BookMetadata,
-    profile: str,
     *,
+    demo: bool,
     sources: tuple[Path, ...] = (),
     credits: bool = False,
     file_metadata: frozenset[str] = frozenset(),
@@ -160,6 +181,8 @@ def _initialize_workspace(
     source_list = ", ".join(
         _toml_string(path.relative_to(root).as_posix()) for path in paths
     )
+    profile = _starter_profile(demo)
+    demo_targets = _DEMO_TARGETS if demo else ""
     template = f""""$schema" = "https://yakbox.dev/schemas/audiobook-manifest-v1.schema.json"
 schema_version = 1
 sources = [{source_list}]
@@ -189,27 +212,7 @@ m4b = false
 provider_concurrency = 5
 media_concurrency = 2
 
-[targets.draft]
-extends = "default"
-output_root = "build/yakbox-draft"
-chunk_chars = 1200
-mastering = false
-through_stage = "synthesize"
-
-[targets.proof]
-extends = "default"
-output_root = "build/yakbox-proof"
-mastering = false
-
-[targets.release]
-extends = "default"
-output_root = "build/yakbox-release"
-m4b = true
-quality_min_lufs = -23.0
-quality_max_lufs = -16.0
-quality_max_true_peak_dbfs = -1.0
-quality_max_leading_silence_seconds = 2.0
-quality_max_trailing_silence_seconds = 2.0
+{demo_targets}
 
 [repairs]
 mode = "context"
@@ -336,17 +339,38 @@ def _credit_text(value: str) -> str:
     return re.sub(pattern, lambda match: chr(92) + match[0], " ".join(value.split()))
 
 
-def _starter_profile(backend: str) -> str:
-    settings = [f"backend = {_toml_string(backend)}", 'voice = "narrator"']
-    if backend == "fake":
-        settings.append("sample_rate = 16000")
-    elif backend == "chatterbox-local":
-        settings.extend(
-            ('device = "cpu"', "max_processes = 1", "threads_per_process = 1")
-        )
-    return "\n".join(settings)
+_DEMO_TARGETS = """[targets.draft]
+extends = "default"
+output_root = "build/yakbox-draft"
+chunk_chars = 1200
+mastering = false
+through_stage = "synthesize"
+
+[targets.proof]
+extends = "default"
+output_root = "build/yakbox-proof"
+mastering = false
+
+[targets.release]
+extends = "default"
+output_root = "build/yakbox-release"
+m4b = true
+quality_min_lufs = -23.0
+quality_max_lufs = -16.0
+quality_max_true_peak_dbfs = -1.0
+quality_max_leading_silence_seconds = 2.0
+quality_max_trailing_silence_seconds = 2.0"""
+
+
+def _starter_profile(demo: bool) -> str:
+    if demo:
+        return 'backend = "fake"\nvoice = "narrator"\nsample_rate = 16000'
+    return (
+        'backend = "chatterbox-local"\nvoice = "narrator"\ndevice = "auto"\n'
+        "max_processes = 1\nthreads_per_process = 1"
+    )
 
 
 def _toml_string(value: str) -> str:
-    # TOML requires Unicode scalar values and escapes for DEL as well as C0.
+    # TOML also requires escaping DEL, which JSON leaves untouched.
     return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")

@@ -36,17 +36,17 @@ FFmpeg and FFprobe are required to master, encode, inspect, and assemble audio.
 ## Build an audiobook
 
 ```console
-yakbox init my-book
+yakbox init my-book --demo
 cd my-book
-yakbox validate
+yakbox check
 yakbox plan
 yakbox build
-yakbox release check --write-manifest
+yakbox release publish
 ```
 
-The starter project uses the offline fake backend to exercise the build. For
-narration, install the local extra and start with
-`yakbox init my-book --backend chatterbox-local`. Use reference recordings
+The demo uses the offline fake backend to exercise the build. For narration,
+install the local extra and run `yakbox init my-book --source manuscript.docx`.
+Use reference recordings
 you have permission to use. The bundled examples include voice provenance and
 checksums. See the [third-party notices](THIRD_PARTY_NOTICES.md).
 

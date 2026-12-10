@@ -20,7 +20,7 @@ from yakbox._files import (
     safe_child,
     sha256_file,
 )
-from yakbox.contracts import runtime_metadata
+from yakbox.contracts import is_schema_version, is_timestamp, runtime_metadata
 from yakbox.errors import ArtifactError, ValidationError
 from yakbox.speech.analysis_corpus_sources import (
     LicensedVoiceSource,
@@ -153,16 +153,24 @@ def download_corpus_source_archives(
         trust_env=False,
     )
     try:
-        archives = tuple(
-            _download_source(source, output_root=output_root, client=active_client)
-            for source in sources
-        )
+        archives = []
+        remaining = _MAXIMUM_TOTAL_BYTES
+        for source in sources:
+            if remaining <= 0:
+                raise ArtifactError(
+                    "Qualification source archives exceed the total size limit"
+                )
+            archive = _download_source(
+                source,
+                output_root=output_root,
+                client=active_client,
+                limit=min(remaining, _MAXIMUM_SOURCE_BYTES),
+            )
+            remaining -= archive.size_bytes
+            archives.append(archive)
     finally:
         if owned_client:
             active_client.close()
-    total = sum(item.size_bytes for item in archives)
-    if total > _MAXIMUM_TOTAL_BYTES:
-        raise ArtifactError("Qualification source archives exceed the total size limit")
     return CorpusSourceArchiveInventory(
         sha256_file(voice_registry),
         tuple(sorted(archives, key=lambda item: item.voice)),
@@ -190,9 +198,9 @@ def load_corpus_source_archive_inventory(
         raise ValidationError("Corpus source archive inventory fields are invalid")
     if (
         raw.get("$schema") != _SCHEMA
-        or raw.get("schema_version") != 1
+        or not is_schema_version(raw.get("schema_version"))
         or not isinstance(raw.get("yakbox_version"), str)
-        or not isinstance(raw.get("timestamp"), str)
+        or not is_timestamp(raw.get("timestamp"))
     ):
         raise ValidationError("Corpus source archive inventory metadata is invalid")
     archives_raw = raw.get("archives")
@@ -245,17 +253,19 @@ def _download_source(
     *,
     output_root: Path,
     client: httpx.Client,
+    limit: int,
 ) -> CorpusSourceArchive:
     suffix = PurePosixPath(urlparse(source.source_url).path).suffix.casefold()
     if suffix not in _ALLOWED_SUFFIXES:
         raise ValidationError("Qualification source URL has an unsupported audio type")
     relative = Path("archives") / f"{source.source_digest}{suffix}"
-    destination = output_root / relative
+    destination = safe_child(output_root, output_root / relative.parent) / relative.name
     if destination.is_symlink():
         raise ArtifactError("Qualification source archive cannot be a symlink")
     if destination.exists():
         if (
             not destination.is_file()
+            or not 0 < destination.stat().st_size <= limit
             or sha256_file(destination) != source.source_digest
         ):
             raise ArtifactError("Existing qualification source archive differs")
@@ -265,9 +275,10 @@ def _download_source(
             _source_urls(source.source_url),
             destination,
             expected_digest=source.source_digest,
+            limit=limit,
         )
     size = destination.stat().st_size
-    if not 0 < size <= _MAXIMUM_SOURCE_BYTES:
+    if not 0 < size <= limit:
         raise ArtifactError("Qualification source archive exceeds the size limit")
     return CorpusSourceArchive(
         source.voice,
@@ -287,6 +298,7 @@ def _download_file(
     destination: Path,
     *,
     expected_digest: str,
+    limit: int,
 ) -> None:
     last_error: Exception | None = None
     for url in urls:
@@ -296,6 +308,7 @@ def _download_file(
                 url,
                 destination,
                 expected_digest=expected_digest,
+                limit=limit,
             )
         except (httpx.HTTPError, OSError, ValueError) as error:
             last_error = error
@@ -310,24 +323,27 @@ def _download_url(
     destination: Path,
     *,
     expected_digest: str,
+    limit: int,
 ) -> None:
     with client.stream("GET", url) as response:
         response.raise_for_status()
         if response.url.scheme != "https":
             raise ArtifactError("Qualification source redirect is not HTTPS")
         declared = response.headers.get("content-length")
-        if declared is not None and int(declared) > _MAXIMUM_SOURCE_BYTES:
+        if declared is not None and int(declared) > limit:
             raise ArtifactError("Qualification source archive exceeds the size limit")
         with atomic_output_path(destination) as temporary:
             size = 0
             with temporary.open("wb") as stream:
                 for chunk in response.iter_bytes(_CHUNK_BYTES):
                     size += len(chunk)
-                    if size > _MAXIMUM_SOURCE_BYTES:
+                    if size > limit:
                         raise ArtifactError(
                             "Qualification source archive exceeds the size limit"
                         )
                     stream.write(chunk)
+            if size == 0:
+                raise ArtifactError("Qualification source archive is empty")
             if sha256_file(temporary) != expected_digest:
                 raise ArtifactError("Downloaded qualification source digest differs")
 

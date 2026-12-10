@@ -114,7 +114,7 @@ def require_phoneme_model_path(model: str, revision: str | None) -> Path:
     if status.local_path is None:
         raise BackendUnavailableError(
             f"Phoneme model is not installed: {model}@{revision or 'unpinned'}; "
-            "run yakbox whisper phoneme-models install"
+            "run yakbox setup models phonemes install"
         )
     if not status.verified:
         raise BackendUnavailableError(

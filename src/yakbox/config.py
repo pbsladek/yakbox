@@ -7,6 +7,7 @@ import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
+from yakbox._files import read_toml
 from yakbox.errors import ConfigurationError
 
 
@@ -27,7 +28,7 @@ def load_config(path: Path | None = None) -> YakboxConfig:
     raw: dict[str, object] = {}
     if source.exists():
         try:
-            raw = tomllib.loads(source.read_text(encoding="utf-8"))
+            raw = read_toml(source)
         except (OSError, tomllib.TOMLDecodeError) as error:
             raise ConfigurationError(
                 f"Cannot read configuration {source}: {error}"

@@ -12,7 +12,7 @@ from tests.schema_helpers import validate_contract
 
 from yakbox._files import atomic_write_json
 from yakbox.audiobook import load_manifest, normalize_sources, plan_audiobook
-from yakbox.audiobook.journal import RunJournal, target_lock
+from yakbox.audiobook.journal import RunJournal, file_lock, target_lock
 from yakbox.audiobook.manifest import ChatterboxOptions, FakeOptions
 from yakbox.cli import main
 from yakbox.cli_status import watch_status
@@ -31,7 +31,9 @@ def test_init_backend_produces_a_valid_profile_without_loading_or_contacting_it(
         raise AssertionError("Initialization must not start a backend")
 
     workspace = tmp_path / "book"
-    arguments = ["--json", "init", str(workspace), "--backend", backend]
+    arguments = ["--json", "init", str(workspace)]
+    if backend == "fake":
+        arguments.append("--demo")
     title, author = "A book 📖", "Author 𐐀"
     arguments.extend(["--title", title, "--author", author])
     with monkeypatch.context() as initialization:
@@ -51,9 +53,13 @@ def test_init_backend_produces_a_valid_profile_without_loading_or_contacting_it(
         assert profile.options.sample_rate == 16000
     else:
         assert isinstance(profile.options, ChatterboxOptions)
-        assert profile.options.device == "cpu"
+        assert profile.options.device == "auto"
+        assert [target.name for target in manifest.targets] == ["default"]
         assert profile.options.max_processes == profile.options.threads_per_process == 1
-    assert CliRunner().invoke(main, ["validate", str(manifest.path)]).exit_code == 0
+    assert (
+        CliRunner().invoke(main, ["check", "--manifest", str(manifest.path)]).exit_code
+        == 0
+    )
 
 
 @pytest.mark.parametrize(
@@ -74,13 +80,11 @@ def test_init_rejects_invalid_backend_options_before_creating_files(
     assert result.exit_code == 2
     payload = json.loads(result.output)
     validate_contract("cli-output", payload)
-    assert payload["error"]["code"] == (
-        "unknown_option" if "--voice-uuid" in options else "invalid_argument"
-    )
+    assert payload["error"]["code"] == "unknown_option"
     assert not workspace.exists()
 
 
-@pytest.mark.parametrize("command", ["preview", "audition"])
+@pytest.mark.parametrize("command", ["preview", "audio compare"])
 @pytest.mark.parametrize("play", [False, True])
 @pytest.mark.parametrize("machine", [False, True])
 def test_play_is_explicit_and_preserves_normal_artifact_output(
@@ -91,7 +95,7 @@ def test_play_is_explicit_and_preserves_normal_artifact_output(
     machine: bool,
 ) -> None:
     manifest = book_workspace / "yakbox.toml"
-    if command == "audition":
+    if command == "audio compare":
         with manifest.open("a") as stream:
             stream.write('\n[profiles.other]\nbackend = "fake"\nvoice = "narrator"\n')
     opened: list[Path] = []
@@ -102,21 +106,29 @@ def test_play_is_explicit_and_preserves_normal_artifact_output(
 
     monkeypatch.setattr("yakbox.cli.play_audio", open_audio)
     arguments = ["--json"] if machine else []
-    arguments.extend([command, str(manifest), "--text", "A short listening check."])
-    if command == "audition":
+    arguments.extend(
+        [
+            *command.split(),
+            "--manifest",
+            str(manifest),
+            "--text",
+            "A short listening check.",
+        ]
+    )
+    if command == "audio compare":
         arguments.extend(["--profile", "default", "--profile", "other"])
     if play:
         arguments.append("--play")
     result = CliRunner().invoke(main, arguments)
     assert result.exit_code == 0, result.output
-    count = 2 if command == "audition" else 1
+    count = 2 if command == "audio compare" else 1
     assert len(opened) == (count if play else 0)
     if machine:
         payload = json.loads(result.output)
         validate_contract("cli-output", payload)
         records = (
             payload["data"]["artifacts"]
-            if command == "audition"
+            if command == "audio compare"
             else [payload["data"]["artifact"]]
         )
         assert len(records) == count
@@ -128,7 +140,7 @@ def test_play_is_explicit_and_preserves_normal_artifact_output(
         assert all(path.name in result.output for path in opened)
 
 
-@pytest.mark.parametrize("command", ["preview", "audition"])
+@pytest.mark.parametrize("command", ["preview", "audio compare"])
 def test_player_failure_returns_a_structured_error_and_keeps_generated_audio(
     book_workspace: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -143,13 +155,14 @@ def test_player_failure_returns_a_structured_error_and_keeps_generated_audio(
     monkeypatch.setattr("yakbox.cli.play_audio", fail)
     arguments = [
         "--json",
-        command,
+        *command.split(),
+        "--manifest",
         str(book_workspace / "yakbox.toml"),
         "--text",
         "A sample.",
         "--play",
     ]
-    if command == "audition":
+    if command == "audio compare":
         arguments.extend(["--profile", "default"])
     result = CliRunner().invoke(main, arguments)
     assert result.exit_code == 1
@@ -159,7 +172,7 @@ def test_player_failure_returns_a_structured_error_and_keeps_generated_audio(
     assert len(opened) == 1 and opened[0].is_file()
 
 
-@pytest.mark.parametrize("command", ["preview", "audition"])
+@pytest.mark.parametrize("command", ["preview", "audio compare"])
 def test_cli_keeps_player_diagnostics_outside_json(
     book_workspace: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -185,13 +198,14 @@ def test_cli_keeps_player_diagnostics_outside_json(
     monkeypatch.setattr("yakbox.playback.subprocess.run", launch)
     arguments = [
         "--json",
-        command,
+        *command.split(),
+        "--manifest",
         str(book_workspace / "yakbox.toml"),
         "--text",
         "A sample.",
         "--play",
     ]
-    if command == "audition":
+    if command == "audio compare":
         arguments.extend(["--profile", "default"])
     result = CliRunner().invoke(main, arguments)
     assert result.exit_code == 0, result.output
@@ -201,17 +215,17 @@ def test_cli_keeps_player_diagnostics_outside_json(
     assert len(calls) == 1
 
 
-def _active_run(workspace: Path) -> RunJournal:
+def _active_run(workspace: Path, run_id: str = "live-run") -> RunJournal:
     manifest = load_manifest(workspace / "yakbox.toml")
     plan = plan_audiobook(manifest, normalize_sources(manifest.sources))
-    directory = workspace / ".yakbox/runs/live-run"
+    directory = workspace / ".yakbox/runs" / run_id
     directory.mkdir(parents=True)
     node = plan.nodes[0]
     atomic_write_json(
         directory / "plan.json",
         {**plan.to_dict(root=workspace), "execution": {"node_ids": [node.id]}},
     )
-    journal = RunJournal(directory / "journal.ndjson", "live-run")
+    journal = RunJournal(directory / "journal.ndjson", run_id)
     journal.append("run_started")
     journal.append("node_started", node_id=node.id)
     return journal
@@ -236,9 +250,10 @@ def test_watch_refreshes_active_and_completed_journal_progress_and_ctrl_c_exits_
             raise KeyboardInterrupt
 
     monkeypatch.setattr("yakbox.cli_status.time.sleep", refresh)
-    with target_lock(book_workspace / ".yakbox", "default"):
+    with file_lock(journal.path):
         result = CliRunner().invoke(
-            main, ["status", str(book_workspace / "yakbox.toml"), "--watch"]
+            main,
+            ["status", "--manifest", str(book_workspace / "yakbox.toml"), "--watch"],
         )
     assert result.exit_code == 130, result.output
     assert "State: running" in result.output
@@ -260,7 +275,7 @@ def test_watch_waits_for_the_first_build_without_creating_files(
 
     monkeypatch.setattr("yakbox.cli_status.time.sleep", interrupt)
     result = CliRunner().invoke(
-        main, ["status", str(book_workspace / "yakbox.toml"), "--watch"]
+        main, ["status", "--manifest", str(book_workspace / "yakbox.toml"), "--watch"]
     )
     assert result.exit_code == 130
     assert "Waiting for a build" in result.output
@@ -271,7 +286,7 @@ def test_watch_refreshes_interactive_terminal_display(
     book_workspace: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _active_run(book_workspace)
+    journal = _active_run(book_workspace)
     output = io.StringIO()
     console = Console(file=output, force_terminal=True, color_system=None, width=120)
 
@@ -280,7 +295,7 @@ def test_watch_refreshes_interactive_terminal_display(
 
     monkeypatch.setattr("yakbox.cli_status.time.sleep", interrupt)
     with (
-        target_lock(book_workspace / ".yakbox", "default"),
+        file_lock(journal.path),
         pytest.raises(KeyboardInterrupt),
     ):
         watch_status(book_workspace, "default", console)
@@ -293,7 +308,7 @@ def test_watch_rejects_incompatible_output_modes_before_reading_a_manifest(
     flag: str,
 ) -> None:
     result = CliRunner().invoke(
-        main, [flag, "status", "/missing/yakbox.toml", "--watch"]
+        main, [flag, "status", "--manifest", "/missing/yakbox.toml", "--watch"]
     )
     assert result.exit_code == 2
     assert "--watch cannot be combined" in result.output
@@ -305,13 +320,15 @@ def test_watch_rejects_incompatible_output_modes_before_reading_a_manifest(
 
 def test_plain_status_preserves_its_single_json_document(book_workspace: Path) -> None:
     result = CliRunner().invoke(
-        main, ["--json", "status", str(book_workspace / "yakbox.toml")]
+        main, ["--json", "status", "--manifest", str(book_workspace / "yakbox.toml")]
     )
     assert result.exit_code == 0, result.output
     payload = json.loads(result.output)
     validate_contract("cli-output", payload)
     assert payload["data"] == {
         "runs": [],
+        "current_run": None,
+        "readiness": "needs_build",
         "managed_artifacts": 0,
         "managed_bytes": 0,
         "unknown_files": [],
@@ -323,6 +340,7 @@ def test_watch_rejects_a_missing_target_before_polling(book_workspace: Path) -> 
         main,
         [
             "status",
+            "--manifest",
             str(book_workspace / "yakbox.toml"),
             "--target",
             "missing",
@@ -342,7 +360,7 @@ def test_watch_stops_on_journal_corruption_without_repairing_it(
         stream.write(b"invalid record\n")
     original = journal.path.read_bytes()
     result = CliRunner().invoke(
-        main, ["status", str(book_workspace / "yakbox.toml"), "--watch"]
+        main, ["status", "--manifest", str(book_workspace / "yakbox.toml"), "--watch"]
     )
     assert result.exit_code == 1
     assert "Corrupt journal record" in result.output
@@ -361,7 +379,7 @@ def test_unlocked_stopped_run_is_not_displayed_as_currently_running(
 
     monkeypatch.setattr("yakbox.cli_status.time.sleep", interrupt)
     result = CliRunner().invoke(
-        main, ["status", str(book_workspace / "yakbox.toml"), "--watch"]
+        main, ["status", "--manifest", str(book_workspace / "yakbox.toml"), "--watch"]
     )
     assert result.exit_code == 130
     assert "State: stopped" in result.output
@@ -378,7 +396,7 @@ def test_unlocked_stopped_run_is_not_displayed_as_currently_running(
         (None, "stopped", 1),
     ],
 )
-def test_watch_can_exit_on_a_terminal_run(
+def test_wait_can_exit_on_a_terminal_run(
     book_workspace: Path,
     monkeypatch: pytest.MonkeyPatch,
     event: str | None,
@@ -395,17 +413,23 @@ def test_watch_can_exit_on_a_terminal_run(
     monkeypatch.setattr("yakbox.cli_status.time.sleep", unexpected_sleep)
     result = CliRunner().invoke(
         main,
-        ["status", str(book_workspace / "yakbox.toml"), "--watch", "--exit-when-done"],
+        [
+            "wait",
+            "--manifest",
+            str(book_workspace / "yakbox.toml"),
+            journal.path.parent.name,
+        ],
     )
     assert result.exit_code == exit_code, result.output
-    assert f"State: {state}" in result.output
+    assert f"Run live-run · {state}" in result.output
     assert not journal.path.with_name("run.json").exists()
 
 
-def test_watch_custom_interval_waits_for_first_run_then_exits(
+def test_wait_next_ignores_an_earlier_terminal_run(
     book_workspace: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    _active_run(book_workspace, "earlier-run").append("run_complete")
     sleeps: list[float] = []
 
     def start_and_finish(seconds: float) -> None:
@@ -418,22 +442,24 @@ def test_watch_custom_interval_waits_for_first_run_then_exits(
     result = CliRunner().invoke(
         main,
         [
-            "status",
+            "wait",
+            "--next",
+            "--manifest",
             str(book_workspace / "yakbox.toml"),
-            "--watch",
             "--interval",
             "0.25",
-            "--exit-when-done",
+            "--json",
         ],
     )
     assert result.exit_code == 0, result.output
     assert sleeps == [0.25]
-    assert "Waiting for a build" in result.output
-    assert "State: complete" in result.output
-    assert "Refreshing every 0.25 seconds" in result.output
+    payload = json.loads(result.stdout)
+    validate_contract("cli-output", payload)
+    assert payload["data"]["run_id"] == "live-run"
+    assert payload["data"]["state"] == "complete"
 
 
-def test_watch_exit_when_done_follows_running_build(
+def test_wait_follows_the_named_running_build(
     book_workspace: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -446,17 +472,60 @@ def test_watch_exit_when_done_follows_running_build(
         journal.append("run_complete")
 
     monkeypatch.setattr("yakbox.cli_status.time.sleep", finish)
-    with target_lock(book_workspace / ".yakbox", "default"):
+    with file_lock(journal.path):
         result = CliRunner().invoke(
             main,
             [
-                "status",
+                "wait",
+                "--manifest",
                 str(book_workspace / "yakbox.toml"),
-                "--watch",
-                "--exit-when-done",
+                journal.path.parent.name,
             ],
         )
     assert result.exit_code == 0, result.output
     assert sleeps == [2]
-    assert "State: running" in result.output
-    assert "State: complete" in result.output
+    assert "Run live-run · complete" in result.output
+
+
+def test_json_option_value_preserves_human_usage_errors() -> None:
+    result = CliRunner().invoke(
+        main, ["queue", "--file", "--json", "list", "--invalid"]
+    )
+    assert result.exit_code == 2
+    assert result.stdout == ""
+    assert "--invalid" in result.stderr
+
+
+def test_missing_runtime_returns_schema_valid_failure_and_exit_code(
+    tmp_path: Path,
+) -> None:
+    result = CliRunner().invoke(
+        main,
+        ["setup", "runtime", "verify", "whisper", "--root", str(tmp_path), "--json"],
+    )
+    assert result.exit_code == 1, result.output
+    payload = json.loads(result.stdout)
+    validate_contract("cli-output", payload)
+    assert payload["exit_code"] == result.exit_code
+    assert payload["status"] == "partial_failure"
+
+
+def test_wait_returns_stopped_while_target_is_busy(book_workspace: Path) -> None:
+    journal = _active_run(book_workspace)
+    with target_lock(book_workspace / ".yakbox", "default"):
+        result = CliRunner().invoke(
+            main,
+            [
+                "wait",
+                journal.run_id,
+                "--manifest",
+                str(book_workspace / "yakbox.toml"),
+                "--timeout",
+                "0.1",
+                "--json",
+            ],
+        )
+    assert result.exit_code == 1, result.output
+    payload = json.loads(result.stdout)
+    validate_contract("cli-output", payload)
+    assert payload["data"]["state"] == "stopped"

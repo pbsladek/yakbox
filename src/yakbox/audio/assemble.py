@@ -190,7 +190,7 @@ def _write_concat_list(
                     ]
                 )
             else:
-                # FFconcat reads one file per line, so stage inputs under safe names.
+                # Generated names keep path newlines out of the FFconcat list.
                 chapter = destination.with_name(f"chapter-{index}.audio")
                 chapter.symlink_to(item.path)
             stream.write(f"file '{chapter.name}'\n")

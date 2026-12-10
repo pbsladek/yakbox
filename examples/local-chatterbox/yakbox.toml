@@ -557,8 +557,7 @@ expressive_tag_handling = "context"
 retain_first_attribution_per_scene = false
 
 [whisper_qa]
-# Enable after installing the pinned Whisper model. A passing managed report
-# is then required before MP3 encoding and release publication.
+# Enabling verification requires the pinned Whisper model and gates MP3 encoding.
 chapter_verification = false
 cache_enabled = true
 cache_directory = ".yakbox/cache/whisper"
@@ -573,8 +572,7 @@ phoneme_timeout_seconds = 180.0
 minimum_phoneme_confidence = 0.2
 
 [short_utterances]
-# Existing behavior is the default. Change to "context_extract" after installing
-# yakbox[alignment] on an Apple Silicon Mac.
+# The "context_extract" strategy requires yakbox[alignment] on Apple Silicon.
 strategy = "direct"
 maximum_words = 3
 candidate_count = 5
@@ -591,7 +589,7 @@ hallucination_silence_threshold = 0.8
 automatic_join_inspection = true
 join_inspection_window_seconds = 1.5
 alignment_timeout_seconds = 180.0
-# Add only reviewed ASR spelling variants for invented names, for example:
+# List only reviewed transcription variants for invented names.
 # alignment_aliases = { liora = ["leora"] }
 minimum_alignment_confidence = 0.5
 minimum_extracted_confidence = 0.2

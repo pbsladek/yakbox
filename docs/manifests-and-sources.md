@@ -348,7 +348,7 @@ renaming or moving it.
 The suffix is omitted from the chapter title and spoken text. IDs must be
 unique across the book, start with a lowercase ASCII letter, and contain up
 to 80 lowercase ASCII letters, digits, hyphens, or underscores. Use the ID
-with `--chapter`. Run `yakbox chapters` to see IDs and source line ranges.
+with `--chapter`. Run `yakbox project chapters` to see IDs and source line ranges.
 If you add one to an existing chapter, the first build uses
 the new identity.
 
@@ -473,7 +473,7 @@ retain_first_attribution_per_scene = false
 ```
 
 ```console
-yakbox dialogue routes suggest yakbox.toml
+yakbox project dialogue routes suggest --manifest yakbox.toml
 ```
 
 The generated TOML records the source-relative path, paragraph start line,
@@ -482,7 +482,7 @@ status to `approved` or `rejected`; suggested routes deliberately fail builds.
 Then validate exact line matching and declared speakers:
 
 ```console
-yakbox dialogue routes check yakbox.toml
+yakbox project dialogue routes check --manifest yakbox.toml
 ```
 
 Approved routes behave like one-shot inline speaker directives. Yakbox rejects
@@ -493,7 +493,7 @@ paragraphs.
 Before synthesis, write a local, explicit-text transformation report:
 
 ```console
-yakbox dialogue preview yakbox.toml --output dialogue-preview.json
+yakbox project dialogue preview --manifest yakbox.toml --out dialogue-preview.json
 ```
 
 The versioned report shows every routed paragraph, final spoken spans, speakers,
@@ -501,7 +501,7 @@ and stripped tags. It intentionally contains manuscript text, stays inside the
 workspace, and will not overwrite an existing file unless `--force` is passed.
 
 Attribution assistance is advisory and never rewrites the manuscript. In
-`warn` mode, `validate` and `plan` report quoted paragraphs that still use the
+`warn` mode, `check` and `plan` report quoted paragraphs that still use the
 narrator (including dialogue after an action beat and dialogue in guillemets),
 very short routed turns, and adjacent characters that share one voice after
 per-turn profile overrides. Route suggestions match written character names
@@ -511,7 +511,7 @@ keeping it inside a fuller attributed turn usually gives the model enough
 context for a natural read.
 
 Directives are paired, validated with source locations, and bounded by
-`source.max_pause_ms`. `yakbox validate` and `yakbox plan` perform no model
+`source.max_pause_ms`. `yakbox check` and `yakbox plan` perform no model
 load or network operation.
 
 ## Pronunciations
@@ -535,7 +535,7 @@ notes = "Auditioned in the selected narrator voice."
 
 Only enabled, approved entries are applied. Replacement is deterministic and
 non-recursive. A source or pronunciation change invalidates only dependent
-nodes. Explicit `yakbox audition --text/--text-file` and `yakbox preview`
+nodes. Explicit `yakbox audio compare --text/--text-file` and `yakbox preview`
 samples apply the same manifest lexicon as chapter-derived samples and
 production builds, so a voice comparison does not silently bypass a tested
 pronunciation.
@@ -543,9 +543,9 @@ pronunciation.
 Audit the lexicon before a paid or long local render:
 
 ```console
-yakbox pronunciations audit
-yakbox pronunciations audit --fail-unused
-yakbox pronunciations audit --term Weyland
+yakbox project pronunciations audit
+yakbox project pronunciations audit --fail-unused
+yakbox project pronunciations audit --term Weyland
 ```
 
 The report identifies applied rules, unused approved rules, priority-shadowed
@@ -595,7 +595,7 @@ authenticated loopback process scoped to the manifest directory. It lazily
 loads each model, forwards each chapter batch to its synthesis worker in order,
 keeps up to the configured number of voice-conditioning
 states, stops after the idle timeout, and can stop after a request if the
-configured memory ceiling is exceeded. In `yakbox --json runtimes status`,
+configured memory ceiling is exceeded. In `yakbox --json setup runtime status`,
 `memory_usage_bytes` measures the current combined memory of the runtime and
 its synthesis worker. On macOS it uses physical footprint, which includes
 Metal allocations. On Linux it uses resident memory. The limit is checked at
@@ -607,9 +607,9 @@ including the terminating newline. Larger messages are rejected; the limit
 applies to the complete batch rather than to each speech chunk.
 
 ```console
-yakbox runtimes start yakbox.toml
-yakbox runtimes status yakbox.toml
-yakbox runtimes stop yakbox.toml
+yakbox setup runtime start --manifest yakbox.toml
+yakbox setup runtime status --manifest yakbox.toml
+yakbox setup runtime stop --manifest yakbox.toml
 ```
 
 The endpoint token is stored mode `0600` under `.yakbox/runtime/`; status output

@@ -11,12 +11,14 @@ from tempfile import TemporaryDirectory
 
 from yakbox._files import atomic_write_bytes
 from yakbox.audio.crop import wav_duration_seconds
+from yakbox.audiobook.delivery import (
+    export_destination,
+    publish_export,
+    select_audio,
+    verify_export_digest,
+)
 from yakbox.audiobook.manifest import find_target, load_release_targets
 from yakbox.audiobook.release_export import (
-    _export_destination,
-    _publish_export,
-    _select_audio,
-    _verify_export_digest,
     load_snapshot,
     snapshot_audio,
 )
@@ -70,14 +72,14 @@ async def export_transcripts(
     snapshot, raw = load_snapshot(target.output_root, target.name, release_id)
     masters = snapshot_audio(raw, target.output_root, snapshot, "wav")
     files = (
-        _select_audio(masters, raw.get("chapters"), options.chapter)
-        if options.chapter
+        select_audio(masters, raw.get("chapters"), options.chapter)
+        if options.chapter is not None
         else masters
     )
     for path, digest in files:
-        _verify_export_digest(path, digest)
+        verify_export_digest(path, digest)
     language = _snapshot_language(raw.get("book"))
-    destination = _export_destination(targets, destination)
+    destination = export_destination(targets, destination)
     revision = options.revision
     if revision is None and options.model == DEFAULT_WHISPER_MODEL:
         revision = DEFAULT_WHISPER_REVISION
@@ -94,14 +96,14 @@ async def export_transcripts(
         folder = Path(work)
         for path, digest in files:
             captions = await _recognize_chapter(aligner, path, language)
-            _verify_export_digest(path, digest)
+            verify_export_digest(path, digest)
             for output_format in formats:
                 name = f"{path.stem}.{output_format}"
                 atomic_write_bytes(
                     folder / name, _serialize_captions(captions, output_format)
                 )
                 names.append(name)
-        _publish_export(folder, destination)
+        publish_export(folder, destination)
     return TranscriptExport(destination, tuple(names), aligner.fingerprint)
 
 

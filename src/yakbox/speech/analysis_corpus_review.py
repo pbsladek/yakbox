@@ -22,6 +22,19 @@ _MAXIMUM_REVIEWER_LABEL_BYTES = 4_096
 _MAXIMUM_TRANSCRIPT_BYTES = 65_536
 
 
+class _Arguments(argparse.Namespace):
+    authoring: Path
+    inventory: Path
+    audio_root: Path
+    command: str
+    output: Path
+    audio_prefix: str
+    source_window_id: str
+    reviewer_label_file: Path
+    accepted_text_file: Path | None
+    expected_authoring_digest: str | None
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Review qualification transcripts without editing JSON"
@@ -54,7 +67,7 @@ def _parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Run one bounded transcript-review operation."""
-    arguments = _parser().parse_args(argv)
+    arguments = _parser().parse_args(argv, namespace=_Arguments())
     try:
         inventory = load_corpus_source_inventory(
             arguments.inventory,

@@ -64,8 +64,7 @@ def test_history_filters_target_before_applying_limit(
 @pytest.mark.parametrize(
     ("options", "expected"),
     [
-        ([], ["new", "old"]),
-        (["--latest"], ["new"]),
+        ([], ["new"]),
         (["--limit", "2"], ["new", "old"]),
         (["--target", "draft", "--limit", "1"], ["other"]),
     ],
@@ -74,13 +73,15 @@ def test_cli_status_limits_target_history_and_preserves_inventory(
     history: Path, options: list[str], expected: list[str]
 ) -> None:
     result = CliRunner().invoke(
-        main, ["--json", "status", str(history / "yakbox.toml"), *options]
+        main, ["--json", "status", "--manifest", str(history / "yakbox.toml"), *options]
     )
     assert result.exit_code == 0, result.output
     payload = json.loads(result.output)
     validate_contract("cli-output", payload)
     assert [summary["run_id"] for summary in payload["data"].pop("runs")] == expected
     assert payload["data"] == {
+        "current_run": None,
+        "readiness": "needs_build",
         "managed_artifacts": 0,
         "managed_bytes": 0,
         "unknown_files": [],
@@ -127,7 +128,7 @@ def test_invalid_history_returns_bounded_cli_error(
     path = history / ".yakbox/runs/new/run.json"
     path.write_bytes(content)
     result = CliRunner().invoke(
-        main, ["--json", "status", str(history / "yakbox.toml")]
+        main, ["--json", "status", "--manifest", str(history / "yakbox.toml")]
     )
     assert result.exit_code == 1, result.output
     payload = json.loads(result.output)

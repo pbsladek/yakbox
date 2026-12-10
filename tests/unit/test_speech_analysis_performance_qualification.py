@@ -2,8 +2,10 @@ from __future__ import annotations
 
 from dataclasses import replace
 
+import pytest
 from jsonschema import Draft202012Validator
 
+from yakbox.errors import ValidationError
 from yakbox.schemas import load_schema
 from yakbox.speech.analysis_performance_qualification import (
     BenchmarkCacheState,
@@ -178,3 +180,37 @@ def test_missing_warmup_or_measured_runs_cannot_claim_coverage() -> None:
 
     assert qualification.coverage_complete is False
     assert qualification.passed is False
+
+
+@pytest.mark.parametrize(
+    "field,value,message",
+    [
+        ("observation_id", "invalid id", "identity"),
+        ("audio_seconds", 0, "measurement"),
+        ("speech_analysis_seconds", float("nan"), "measurement"),
+        ("model_loads", (EngineLoadCount("whisper", 1),) * 2, "unique"),
+        ("delivery_verification_mode", DeliveryVerificationMode.NOT_APPLICABLE, "mode"),
+    ],
+)
+def test_performance_observations_reject_invalid_measurements(
+    field: str, value: object, message: str
+) -> None:
+    record = _observations()[0]
+    with pytest.raises(ValidationError, match=message):
+        replace(record, **{field: value})
+
+
+@pytest.mark.parametrize(
+    "field,value,message",
+    [
+        ("minimum_p95_runs", 1, "limits"),
+        ("required_cache_states", (), "coverage"),
+        ("p95_workflows", (), "coverage"),
+    ],
+)
+def test_performance_protocol_requires_adequate_samples(
+    field: str, value: object, message: str
+) -> None:
+    record = load_default_performance_protocol()
+    with pytest.raises(ValidationError, match=message):
+        replace(record, **{field: value})

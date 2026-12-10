@@ -231,7 +231,9 @@ async def _whisper_checks(
                 else "Pinned Whisper model is not ready"
             ),
             detail=", ".join(status.issues) or str(status.local_path),
-            action=(None if status.verified else "Run: yakbox whisper models install"),
+            action=(
+                None if status.verified else "Run: yakbox setup models whisper install"
+            ),
             evidence={
                 "model": model,
                 "revision": revision,
@@ -348,7 +350,7 @@ async def _whisper_deep(model: str, revision: str | None) -> Diagnostic:
             severity=DiagnosticSeverity.ERROR,
             summary="Whisper deep runtime smoke test failed",
             detail=_redact(str(error)),
-            action="Run yakbox whisper models verify, then inspect the local runtime",
+            action="Run yakbox setup models whisper verify and check the runtime",
             elapsed_seconds=time.monotonic() - started,
         )
 

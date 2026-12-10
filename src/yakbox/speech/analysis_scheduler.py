@@ -296,7 +296,7 @@ class BatchCompletion:
 
     @property
     def semantic_fingerprint(self) -> str:
-        # Timing, memory, and cache state are observability—not decision identity.
+        # Timing, memory use, and cache hits can change on an identical retry.
         return semantic_fingerprint(
             "analysis-batch-completion-v1",
             {
@@ -523,7 +523,11 @@ class _CompletionAccumulator:
     operation: BatchOperation
     completed: dict[int, BatchCompletion] = field(default_factory=dict)
 
-    def add(self, completion: BatchCompletion) -> bool:
+    async def record(
+        self,
+        completion: BatchCompletion,
+        commit: Callable[[BatchCompletion], Awaitable[None]],
+    ) -> None:
         expected = {item.index: item for item in self.operation.items}.get(
             completion.index
         )
@@ -535,16 +539,24 @@ class _CompletionAccumulator:
             raise WorkerProtocolError("Analysis batch completion identity is invalid")
         prior = self.completed.get(completion.index)
         if prior is None:
+            if completion.terminal_status is OperationTerminalStatus.COMPLETED:
+                await commit(completion)
             self.completed[completion.index] = completion
-            return True
+            return
         if prior.semantic_fingerprint != completion.semantic_fingerprint:
             raise WorkerProtocolError(
                 "Analysis batch completion conflicts with prior evidence"
             )
-        return False
 
     def ordered(self) -> tuple[BatchCompletion, ...]:
         return tuple(self.completed[index] for index in sorted(self.completed))
+
+
+@dataclass(slots=True)
+class _RecoveryCounts:
+    restarts: int = 0
+    soft_cancellations: int = 0
+    forced_terminations: int = 0
 
 
 class AnalysisSupervisor:
@@ -573,44 +585,26 @@ class AnalysisSupervisor:
 
     async def execute(self, operation: BatchOperation) -> SupervisedBatchResult:
         accumulator = _CompletionAccumulator(operation)
-        restarts = soft_cancellations = forced_terminations = 0
-        worker = await self._verified_worker()
-        while True:
-            remaining_items = _remaining_items(operation, accumulator)
-            if not remaining_items:
-                break
+        recovery = _RecoveryCounts()
+        terminal = OperationTerminalStatus.WORKER_CRASHED
+        while remaining_items := _remaining_items(operation, accumulator):
             current = _remaining_operation(operation, remaining_items)
             try:
-                await self._execute_attempt(worker, current, accumulator)
+                await self._execute_attempt(current, accumulator, recovery)
                 break
-            except asyncio.CancelledError:
-                cleanup = asyncio.create_task(self._cancel_timed_out(worker, operation))
-                try:
-                    await asyncio.shield(cleanup)
-                except asyncio.CancelledError:
-                    await cleanup
-                raise
             except TimeoutError:
-                soft_cancellations += 1
-                forced_terminations += await self._cancel_timed_out(worker, operation)
+                terminal = OperationTerminalStatus.TIMED_OUT
                 break
             except EOFError, BrokenPipeError:
-                await worker.terminate()
-                if restarts >= self._maximum_restarts:
+                if recovery.restarts >= self._maximum_restarts:
                     break
-                restarts += 1
-                worker = await self._verified_worker()
-        terminal = (
-            OperationTerminalStatus.TIMED_OUT
-            if soft_cancellations
-            else OperationTerminalStatus.WORKER_CRASHED
-        )
+                recovery.restarts += 1
         result = SupervisedBatchResult(
             operation.operation_id,
             _terminal_completions(operation, accumulator, terminal),
-            restarts,
-            soft_cancellations,
-            forced_terminations,
+            recovery.restarts,
+            recovery.soft_cancellations,
+            recovery.forced_terminations,
         )
         if self._performance is not None:
             self._performance.record_batch(operation, result)
@@ -618,44 +612,62 @@ class AnalysisSupervisor:
 
     async def _execute_attempt(
         self,
-        worker: SupervisedWorker,
         operation: BatchOperation,
         accumulator: _CompletionAccumulator,
+        recovery: _RecoveryCounts,
     ) -> None:
         remaining = operation.remaining_seconds()
         if remaining <= 0:
             raise TimeoutError
-        async with self._accelerator_lease.hold(f"analysis:{operation.engine}"):
-            async with asyncio.timeout(remaining):
-                async for completion in worker.execute(operation):
+        async with asyncio.timeout(remaining):
+            async with self._accelerator_lease.hold(f"analysis:{operation.engine}"):
+                worker = await self._worker_factory()
+                try:
+                    self._planned_identity.validate(await worker.handshake())
                     if operation.remaining_seconds() <= 0:
                         raise TimeoutError
-                    if (
-                        accumulator.add(completion)
-                        and completion.terminal_status
-                        is OperationTerminalStatus.COMPLETED
-                    ):
-                        await self._commit(completion)
+                except BaseException:
+                    await worker.terminate()
+                    recovery.forced_terminations += 1
+                    raise
+                await self._run_verified(worker, operation, accumulator, recovery)
+
+    async def _run_verified(
+        self,
+        worker: SupervisedWorker,
+        operation: BatchOperation,
+        accumulator: _CompletionAccumulator,
+        recovery: _RecoveryCounts,
+    ) -> None:
+        try:
+            async for completion in worker.execute(operation):
+                if operation.remaining_seconds() <= 0:
+                    raise TimeoutError
+                await accumulator.record(completion, self._commit)
+        except asyncio.CancelledError, TimeoutError:
+            recovery.soft_cancellations += 1
+            cleanup = asyncio.create_task(self._cancel_timed_out(worker, operation))
+            try:
+                recovery.forced_terminations += await asyncio.shield(cleanup)
+            except asyncio.CancelledError:
+                await cleanup
+                raise
+            raise
+        except EOFError, BrokenPipeError:
+            await worker.terminate()
+            raise
 
     async def _cancel_timed_out(
         self, worker: SupervisedWorker, operation: BatchOperation
     ) -> int:
-        await worker.soft_cancel(operation.operation_id)
         try:
-            await asyncio.wait_for(worker.wait_idle(), timeout=self._grace)
+            async with asyncio.timeout(self._grace):
+                await worker.soft_cancel(operation.operation_id)
+                await worker.wait_idle()
         except TimeoutError:
             await worker.terminate()
             return 1
         return 0
-
-    async def _verified_worker(self) -> SupervisedWorker:
-        worker = await self._worker_factory()
-        try:
-            self._planned_identity.validate(await worker.handshake())
-        except Exception:
-            await worker.terminate()
-            raise
-        return worker
 
 
 def _remaining_items(
@@ -951,7 +963,7 @@ class ModelMajorRepairScheduler:
         stage_results: dict[str, dict[str, CandidateStageResult]] = {}
         parakeet = await self._stage("parakeet", survivors)
         stage_results["parakeet"] = parakeet
-        # Parakeet never filters the same baseline cohort required by Whisper.
+        # Whisper must check every survivor, even after a Parakeet mismatch.
         whisper = await self._stage("whisper", survivors)
         stage_results["whisper"] = whisper
         qwen_items = tuple(

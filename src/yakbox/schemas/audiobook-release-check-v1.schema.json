@@ -13,7 +13,20 @@
     "issues": {"type": "array", "items": {"type": "string"}},
     "master_wavs": {"type": "array", "items": {"type": "string"}},
     "delivery_mp3s": {"type": "array", "items": {"type": "string"}},
-    "release_manifest": {"type": ["string", "null"]}
+    "release_manifest": {"type": ["string", "null"]},
+    "release_id": {"type": "string", "minLength": 1},
+    "build": {
+      "type": "object",
+      "required": ["run_id", "status", "target", "artifacts", "reused_nodes", "failed_nodes"],
+      "properties": {
+        "run_id": {"type": "string", "minLength": 1},
+        "status": {"enum": ["complete", "failed"]},
+        "target": {"type": "string"},
+        "artifacts": {"type": "array", "items": {"type": "string"}},
+        "reused_nodes": {"type": "array", "items": {"type": "string"}},
+        "failed_nodes": {"type": "array", "items": {"type": "string"}}
+      }
+    }
   },
   "additionalProperties": false
 }

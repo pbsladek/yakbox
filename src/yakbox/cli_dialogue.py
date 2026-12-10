@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable
 from pathlib import Path
-from typing import NoReturn, Protocol
+from typing import NoReturn
 
 import click
 
@@ -17,47 +17,19 @@ from yakbox.audiobook.dialogue import (
     suggest_dialogue_routes,
 )
 from yakbox.audiobook.sources import normalize_manifest
+from yakbox.cli_callbacks import CommandCallbacks, Emit, callbacks
+from yakbox.cli_options import manifest_option
 from yakbox.errors import ValidationError, YakboxError
-
-
-class _Emit(Protocol):
-    def __call__(
-        self,
-        value: dict[str, object],
-        message: str,
-        *,
-        status: str = "ok",
-        exit_code: int = 0,
-    ) -> None: ...
-
-
-_emit_callback: _Emit | None = None
-_fail_callback: Callable[[Exception], NoReturn] | None = None
 
 
 def register_dialogue_commands(
     main: click.Group,
     *,
-    emit: _Emit,
+    emit: Emit,
     fail: Callable[[Exception], NoReturn],
 ) -> None:
     """Attach the predeclared reviewed-dialogue commands."""
-    global _emit_callback, _fail_callback  # noqa: PLW0603 - CLI composition root
-    _emit_callback = emit
-    _fail_callback = fail
-    main.add_command(dialogue_group)
-
-
-def _emit(value: dict[str, object], message: str) -> None:
-    if _emit_callback is None:
-        raise RuntimeError("Dialogue CLI commands were not registered")
-    _emit_callback(value, message)
-
-
-def _fail(error: Exception) -> NoReturn:
-    if _fail_callback is None:
-        raise RuntimeError("Dialogue CLI commands were not registered")
-    _fail_callback(error)
+    CommandCallbacks(emit, fail).register(main, dialogue_group)
 
 
 @click.group("dialogue")
@@ -71,9 +43,10 @@ def dialogue_routes_group() -> None:
 
 
 @dialogue_routes_group.command("suggest")
-@click.argument("manifest", type=click.Path(path_type=Path), default="yakbox.toml")
+@manifest_option
 @click.option(
-    "--output",
+    "--out",
+    "output",
     type=click.Path(path_type=Path),
     default="dialogue-routes.toml",
     show_default=True,
@@ -107,8 +80,8 @@ def dialogue_routes_suggest_command(
             ).encode(),
         )
     except (YakboxError, OSError, ValueError) as error:
-        _fail(error)
-    _emit(
+        callbacks().fail(error)
+    callbacks().emit(
         {
             "path": str(destination),
             "suggested_routes": len(suggestions.routes),
@@ -121,7 +94,7 @@ def dialogue_routes_suggest_command(
 
 
 @dialogue_routes_group.command("check")
-@click.argument("manifest", type=click.Path(path_type=Path), default="yakbox.toml")
+@manifest_option
 def dialogue_routes_check_command(manifest: Path) -> None:
     """Validate that every enabled sidecar route is approved and applicable."""
     try:
@@ -131,17 +104,18 @@ def dialogue_routes_check_command(manifest: Path) -> None:
         document = normalize_manifest(loaded)
         plan_audiobook(loaded, document)
     except YakboxError as error:
-        _fail(error)
-    _emit(
+        callbacks().fail(error)
+    callbacks().emit(
         {"path": str(loaded.dialogue.routes), "ready": True},
         f"Dialogue routes ready: {loaded.dialogue.routes}",
     )
 
 
 @dialogue_group.command("preview")
-@click.argument("manifest", type=click.Path(path_type=Path), default="yakbox.toml")
+@manifest_option
 @click.option(
-    "--output",
+    "--out",
+    "output",
     type=click.Path(path_type=Path),
     default="dialogue-preview.json",
     show_default=True,
@@ -168,8 +142,8 @@ def dialogue_preview_command(manifest: Path, output: Path, force: bool) -> None:
             overwrite=force,
         )
     except (YakboxError, OSError, ValueError) as error:
-        _fail(error)
-    _emit(
+        callbacks().fail(error)
+    callbacks().emit(
         {
             "path": str(destination),
             "paragraph_count": report["paragraph_count"],

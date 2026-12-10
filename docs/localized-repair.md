@@ -10,9 +10,9 @@ Start by finding the passage. You can select it by stable chunk ID, source line,
 or a unique text fragment:
 
 ```console
-yakbox repair plan yakbox.toml --chapter 0002 --line 81
-yakbox repair plan yakbox.toml --chunk-id 25da6c92c04a26a059d2d55b
-yakbox repair plan yakbox.toml --text "Micah Levi"
+yakbox repair plan --manifest yakbox.toml --chapter 0002 --line 81
+yakbox repair plan --manifest yakbox.toml --chunk-id 25da6c92c04a26a059d2d55b
+yakbox repair plan --manifest yakbox.toml --text "Micah Levi"
 ```
 
 The plan reports the source location, routed speaker and profile, number of
@@ -22,7 +22,7 @@ It doesn't load Chatterbox or write audio.
 Generate audition takes next:
 
 ```console
-yakbox repair generate yakbox.toml \
+yakbox repair generate --manifest yakbox.toml \
   --chunk-id 25da6c92c04a26a059d2d55b \
   --takes 8 \
   --minimum-passing 2
@@ -42,7 +42,7 @@ condition.
 After listening, approve one take:
 
 ```console
-yakbox repair approve 20260810T044921Z-f6f3aff7 yakbox.toml --take 2
+yakbox repair approve 20260810T044921Z-f6f3aff7 --manifest yakbox.toml --take 2
 ```
 
 Approval is explicit. Yakbox verifies the candidate digest and checks that the
@@ -62,10 +62,10 @@ digest, commits the complete set in one manifest write, and rebuilds the chapter
 once:
 
 ```console
-yakbox repair batch begin yakbox.toml
-yakbox repair batch approve BATCH_ID REPAIR_ID_1 yakbox.toml --take 2
-yakbox repair batch approve BATCH_ID REPAIR_ID_2 yakbox.toml --take 1
-yakbox repair batch finalize BATCH_ID yakbox.toml
+yakbox repair batch begin --manifest yakbox.toml
+yakbox repair batch approve BATCH_ID REPAIR_ID_1 --manifest yakbox.toml --take 2
+yakbox repair batch approve BATCH_ID REPAIR_ID_2 --manifest yakbox.toml --take 1
+yakbox repair batch finalize BATCH_ID --manifest yakbox.toml
 ```
 
 For several known locations, generate every audition under one warm model
@@ -83,9 +83,9 @@ repairs:
 ```
 
 ```console
-yakbox repair batch generate repairs.yaml yakbox.toml
-yakbox repair batch approve BATCH_ID REPAIR_ID yakbox.toml --take 2
-yakbox repair batch finalize BATCH_ID yakbox.toml
+yakbox repair batch generate repairs.yaml --manifest yakbox.toml
+yakbox repair batch approve BATCH_ID REPAIR_ID --manifest yakbox.toml --take 2
+yakbox repair batch finalize BATCH_ID --manifest yakbox.toml
 ```
 
 The generation result includes one `review.m3u` playlist. Requests are grouped
@@ -145,7 +145,7 @@ matches a candidate that previously passed those gates. Inspect the durable
 decision with:
 
 ```console
-yakbox repair cache why-miss REPAIR_ID yakbox.toml --take 1
+yakbox repair cache why-miss REPAIR_ID --manifest yakbox.toml --take 1
 ```
 
 Each event reports `content_match`, `metadata_missing`, `audio_missing`,
@@ -158,7 +158,7 @@ Every raw chapter build writes a frame timeline under
 working master with:
 
 ```console
-yakbox repair locate 0002-new-partner 03:17.420 yakbox.toml
+yakbox repair locate 0002-new-partner 03:17.420 --manifest yakbox.toml
 ```
 
 Use seconds, `MM:SS`, or `HH:MM:SS`, with optional fractional seconds.
@@ -191,17 +191,14 @@ repair, or chapter verification visible without exposing manuscript text.
 
 ## Understanding reuse
 
-Build preflight now reports synthesis work separately from chapter-level work:
-
-```text
-synthesize 1/77 chunk(s), inspect 2 affected join(s)
-```
+`yakbox plan` shows how many speech chunks need generation and which stages
+will run for each chapter. Its JSON output also reports affected joins.
 
 For a detailed cache decision, run:
 
 ```console
-yakbox artifacts cache why-miss CHUNK_ID yakbox.toml
-yakbox artifacts cache inspect FINGERPRINT yakbox.toml
+yakbox artifacts cache why-miss CHUNK_ID --manifest yakbox.toml
+yakbox artifacts cache inspect FINGERPRINT --manifest yakbox.toml
 ```
 
 The report uses hashes instead of manuscript text. It distinguishes missing or

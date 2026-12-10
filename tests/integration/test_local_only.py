@@ -36,6 +36,7 @@ def test_local_batch_reports_validation_failures_before_writing(
         main,
         [
             "--json",
+            "audio",
             "batch",
             str(script),
             "--backend",
@@ -83,7 +84,7 @@ def test_retired_manifest_profiles_fail_before_creating_state(
     )
     with pytest.raises(ValidationError, match=r"no longer supported.*chatterbox-local"):
         load_manifest(path)
-    result = CliRunner().invoke(main, ["--json", "build", str(path)])
+    result = CliRunner().invoke(main, ["--json", "build", "--manifest", str(path)])
     assert result.exit_code == 1, result.output
     payload = json.loads(result.output)
     validate_contract("cli-output", payload)
@@ -118,13 +119,30 @@ def test_retired_global_default_cannot_enable_hosted_tts(
     monkeypatch.setenv("YAKBOX_CONFIG", str(config))
     destination = tmp_path / "speech.wav"
     result = CliRunner().invoke(
-        main, ["--json", "tts", "hello", "--out", str(destination)]
+        main, ["--json", "audio", "speak", "hello", "--out", str(destination)]
     )
     assert result.exit_code == 1, result.output
     payload = json.loads(result.output)
     assert payload["error"]["code"] == "backend_unavailable"
     assert "retired-secret" not in result.output
     assert not destination.exists()
+
+
+def test_backend_environment_overrides_the_configured_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = tmp_path / "config.toml"
+    config.write_text('[defaults]\nbackend = "chatterbox-local"\n')
+    monkeypatch.setenv("YAKBOX_CONFIG", str(config))
+    assert load_config().default_backend == "chatterbox-local"
+    monkeypatch.setenv("YAKBOX_BACKEND", "fake")
+    output = tmp_path / "speech.wav"
+    result = CliRunner().invoke(
+        main, ["audio", "speak", "Hello.", "--out", str(output), "--json"]
+    )
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["data"]["backend"] == "fake"
+    assert output.is_file()
 
 
 @pytest.mark.usefixtures("no_provider_clients")
@@ -153,17 +171,19 @@ async def test_local_build_preserves_report_contracts_and_ignores_old_cloud_sett
 
 @pytest.mark.usefixtures("no_provider_clients")
 def test_cli_lists_only_local_synthesis_backends_and_keeps_whisper_commands() -> None:
-    result = CliRunner().invoke(main, ["--json", "backends", "list"])
+    result = CliRunner().invoke(main, ["--json", "setup", "backends", "list"])
     assert result.exit_code == 0, result.output
     payload = json.loads(result.output)
     assert {item["name"] for item in payload["data"]["backends"]} == {
         "fake",
         "chatterbox-local",
     }
-    help_result = CliRunner().invoke(main, ["whisper", "--help"])
+    help_result = CliRunner().invoke(main, ["audio", "analysis", "--help"])
     assert help_result.exit_code == 0
-    assert "models" in help_result.output
-    assert "inspect" in help_result.output
+    assert "transcribe" in help_result.output
+    models = CliRunner().invoke(main, ["setup", "models", "--help"])
+    assert models.exit_code == 0
+    assert "whisper" in models.output
 
 
 @pytest.mark.usefixtures("no_provider_clients")
@@ -183,9 +203,9 @@ async def test_doctor_reports_retired_backends_as_unavailable(backend: str) -> N
     "command",
     [
         ["build", "--max-provider-requests", "1"],
-        ["tts", "hello", "--max-estimated-spend", "1"],
+        ["audio", "speak", "hello", "--max-estimated-spend", "1"],
         ["preview", "--api-key", "unused"],
-        ["audition", "--api-key", "unused"],
+        ["audio", "compare", "--api-key", "unused"],
         ["doctor", "--network"],
     ],
 )

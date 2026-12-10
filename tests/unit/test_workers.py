@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
@@ -11,6 +13,7 @@ import pytest
 
 from yakbox.errors import BuildError, ValidationError
 from yakbox.local_runtime import _artifact_from_runtime
+from yakbox.speech import workers
 from yakbox.speech.accelerator import AcceleratorLease
 from yakbox.speech.artifact_codec import encode_artifact
 from yakbox.speech.models import AudioFormat, SpeechArtifact, SpeechSynthesisRequest
@@ -396,6 +399,7 @@ def test_worker_rejects_nonfinite_time_budgets(
         [{"event": "complete", "count": 1, "protocol_version": 0}],
     ],
 )
+@pytest.mark.asyncio
 async def test_desynchronized_protocol_discards_worker(
     tmp_path: Path, frames: list[dict[str, object]]
 ) -> None:
@@ -497,3 +501,171 @@ def test_synthesis_transports_reject_same_invalid_fields(
         assert decode(payload) == artifact
         with pytest.raises(BuildError, match=key):
             decode({**payload, key: value})
+
+
+@pytest.mark.parametrize(
+    ("raw", "message"),
+    [
+        ("{", "Invalid local worker request"),
+        ("[]", "Unsupported local worker request"),
+        ('{"schema_version":2}', "Unsupported local worker request"),
+        (
+            '{"schema_version":1,"operation":"other"}',
+            "Unsupported local worker operation",
+        ),
+        (
+            '{"schema_version":1,"operation":"synthesize_many","items":[]}',
+            "requires synthesis items",
+        ),
+    ],
+)
+def test_unusable_file_requests_are_rejected_by_worker_entry_point(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, raw: str, message: str
+) -> None:
+    path = tmp_path / "request.json"
+    path.write_text(raw)
+    result = tmp_path / "result.json"
+    monkeypatch.setattr(sys, "argv", ["worker", str(path), str(result)])
+    with pytest.raises(SystemExit, match=message):
+        workers.main()
+    assert not result.exists()
+
+
+@pytest.mark.parametrize(
+    ("item", "message"),
+    [
+        (False, "synthesis item"),
+        ({"voice": 3}, "fields are invalid"),
+        (
+            {"voice": "a", "text": "hi", "destination": "a.wav", "chatterbox": 1},
+            "options are invalid",
+        ),
+    ],
+)
+def test_worker_request_validates_every_synthesis_item(
+    tmp_path: Path, item: object, message: str
+) -> None:
+    path = tmp_path / "request.json"
+    path.write_text(
+        json.dumps(
+            {"schema_version": 1, "operation": "synthesize_many", "items": [item]}
+        )
+    )
+    with pytest.raises(ValidationError, match=message):
+        _read_request(path)
+
+
+@pytest.mark.parametrize(
+    ("line", "message"),
+    [
+        (b"\xff", "Invalid local worker"),
+        (b"[]", "Invalid local worker"),
+        (b'{"protocol_version":-1}', "Unsupported local worker"),
+        (b"", "killed"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_worker_output_rejects_incomplete_or_corrupt_frames(
+    line: bytes, message: str
+) -> None:
+    process = _SilentProcess()
+    process.stdout.content = line
+    process.returncode = -9
+    process.stdout.released.set()
+    with pytest.raises(BuildError, match=message):
+        await IsolatedLocalSpeechService()._read_response(
+            cast(asyncio.subprocess.Process, process)
+        )
+
+
+@pytest.mark.parametrize(
+    ("frame", "message", "keep_worker"),
+    [
+        (
+            {"event": "result", "index": 0, "item": 42},
+            "Invalid local worker item",
+            False,
+        ),
+        (
+            {"event": "error", "error_code": "synthesis_memory_exhausted"},
+            "out of memory",
+            False,
+        ),
+        ({"event": "error", "error": "test failure"}, "test failure", True),
+    ],
+)
+@pytest.mark.asyncio
+async def test_failed_synthesis_cleans_only_its_worker_partial(
+    tmp_path: Path,
+    frame: dict[str, object],
+    message: str,
+    keep_worker: bool,
+) -> None:
+    process = _SilentProcess()
+    process.stdout.content = json.dumps(
+        {"protocol_version": WORKER_PROTOCOL_VERSION, **frame}
+    ).encode()
+    process.stdout.released.set()
+    service = IsolatedLocalSpeechService()
+    service._process = cast(asyncio.subprocess.Process, process)
+    dest = tmp_path / "out.wav"
+    partial = tmp_path / f".{dest.name}.{process.pid}.first.part.wav"
+    partial.touch()
+    other = tmp_path / f".{dest.name}.9999.other.part.wav"
+    other.touch()
+    with pytest.raises(BuildError, match=message):
+        await service.synthesize_to_file(SpeechSynthesisRequest("Hi.", "a"), dest)
+    assert not partial.exists()
+    assert other.exists()
+    assert (service.worker_pid == process.pid) == keep_worker
+
+
+@pytest.mark.parametrize(
+    "failure", [TimeoutError, BrokenPipeError, asyncio.CancelledError]
+)
+@pytest.mark.asyncio
+async def test_interrupted_worker_send_discards_process_and_partial_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: type[BaseException]
+) -> None:
+    process = _SilentProcess()
+    monkeypatch.setattr(process.stdin, "drain", AsyncMock(side_effect=failure))
+    service = IsolatedLocalSpeechService()
+    service._process = cast(asyncio.subprocess.Process, process)
+    dest = tmp_path / "out.wav"
+    partial = tmp_path / f".{dest.name}.{process.pid}.writing.part"
+    partial.touch()
+    expected = (
+        asyncio.CancelledError if failure is asyncio.CancelledError else BuildError
+    )
+    with pytest.raises(expected):
+        await service.synthesize_to_file(SpeechSynthesisRequest("Hi.", "a"), dest)
+    assert process.terminated and service.worker_pid is None
+    assert not partial.exists()
+
+
+@pytest.mark.asyncio
+async def test_worker_empty_batch_stays_idle_and_incomplete_result_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = IsolatedLocalSpeechService()
+    run = AsyncMock(return_value=())
+    monkeypatch.setattr(service, "_run_worker", run)
+    assert await service.synthesize_many_to_files(()) == ()
+    run.assert_not_awaited()
+    with pytest.raises(BuildError, match="wrong result count"):
+        await service.synthesize_to_file(
+            SpeechSynthesisRequest("hi", "a"), tmp_path / "out.wav"
+        )
+
+
+def test_worker_launch_options_and_server_input_end(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with pytest.raises(ValidationError, match="cache size"):
+        IsolatedLocalSpeechService(conditioning_cache_size=0)
+    monkeypatch.setattr(sys, "argv", ["worker"])
+    with pytest.raises(SystemExit, match="usage"):
+        workers.main()
+    monkeypatch.setattr(sys, "argv", ["worker", "--serve", "cpu"])
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO()))
+    workers.main()

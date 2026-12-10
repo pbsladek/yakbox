@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from pathlib import Path
-from typing import NoReturn, Protocol
+from typing import NoReturn
 
 import click
 
+from yakbox.cli_callbacks import CommandCallbacks, Emit, callbacks
 from yakbox.contracts import runtime_metadata
 from yakbox.errors import YakboxError
 from yakbox.speech.analysis_migration import (
@@ -17,44 +18,14 @@ from yakbox.speech.analysis_migration import (
 )
 
 
-class _Emit(Protocol):
-    def __call__(
-        self,
-        value: dict[str, object],
-        message: str,
-        *,
-        status: str = "ok",
-        exit_code: int = 0,
-    ) -> None: ...
-
-
-_emit_callback: _Emit | None = None
-_fail_callback: Callable[[Exception], NoReturn] | None = None
-
-
 def register_migration_commands(
     main: click.Group,
     *,
-    emit: _Emit,
+    emit: Emit,
     fail: Callable[[Exception], NoReturn],
 ) -> None:
     """Attach guarded migration commands to the CLI composition root."""
-    global _emit_callback, _fail_callback  # noqa: PLW0603 - CLI composition root
-    _emit_callback = emit
-    _fail_callback = fail
-    main.add_command(migrate_group)
-
-
-def _emit(value: dict[str, object], message: str) -> None:
-    if _emit_callback is None:
-        raise RuntimeError("Migration CLI commands were not registered")
-    _emit_callback(value, message)
-
-
-def _fail(error: Exception) -> NoReturn:
-    if _fail_callback is None:
-        raise RuntimeError("Migration CLI commands were not registered")
-    _fail_callback(error)
+    CommandCallbacks(emit, fail).register(main, migrate_group)
 
 
 @click.group("migrate")
@@ -63,15 +34,17 @@ def migrate_group() -> None:
 
 
 @migrate_group.command("manifest")
-@click.argument(
-    "manifest",
+@click.option(
+    "--manifest",
     type=click.Path(path_type=Path, exists=True, dir_okay=False, readable=True),
     default="yakbox.toml",
+    help="Use this manifest. By default, look for yakbox.toml in parent directories.",
 )
 @click.option("--check", is_flag=True, help="Preview without modifying any file.")
 @click.option("--write", is_flag=True, help="Atomically write the migration.")
 @click.option(
-    "--destination",
+    "--out",
+    "destination",
     type=click.Path(path_type=Path),
     help="Write to a clean path instead of replacing MANIFEST with a backup.",
 )
@@ -93,11 +66,11 @@ def migrate_manifest_command(
     if check == write:
         raise click.UsageError("Choose exactly one of --check or --write")
     if check and (destination is not None or resolved_findings):
-        raise click.UsageError("--destination and --resolve require --write")
+        raise click.UsageError("--out and --resolve require --write")
     try:
         preview = preview_manifest_migration(manifest)
         if check:
-            _emit(
+            callbacks().emit(
                 _preview_report(preview),
                 _preview_message(preview),
             )
@@ -108,8 +81,8 @@ def migrate_manifest_command(
             resolved_finding_codes=resolved_findings,
         )
     except (YakboxError, OSError) as error:
-        _fail(error)
-    _emit(
+        callbacks().fail(error)
+    callbacks().emit(
         result.to_dict(),
         f"Migrated manifest version 1 to version 2: {result.manifest_path}",
     )

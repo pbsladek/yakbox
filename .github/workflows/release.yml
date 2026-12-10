@@ -116,6 +116,7 @@ jobs:
       - name: Test
         run: >-
           uv run pytest --quiet --tb=line --maxfail=10
+          -n 2 --dist=worksteal
           --durations=10
           --cov=yakbox --cov-branch
           --cov-report=xml:coverage.xml --junitxml=test-results.xml
@@ -146,6 +147,7 @@ jobs:
           test "$actual" = "$expected"
           .release-venv/bin/python tests/package_sdk_consumer.py
           .release-venv/bin/python tests/package_worker_consumer.py
+          .release-venv/bin/python -I tests/package_quickstart.py
 
   github-release:
     name: Publish GitHub release

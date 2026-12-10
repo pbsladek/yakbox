@@ -235,3 +235,56 @@ def test_plan_fingerprint_changes_for_source_mapping_rule_or_expected_words() ->
         )
         == 4
     )
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("segment_id", "", "identity"),
+        ("language", "de", "en only"),
+        ("display_text", "", "empty"),
+        ("display_text", "bad\0text", "null"),
+        ("display_text", "bad\ud800text", "Unicode"),
+        ("display_text", "!!!", "spoken tokens"),
+    ],
+)
+def test_invalid_source_cannot_become_an_authoritative_text_plan(
+    field: str, value: str, message: str
+) -> None:
+    stage_input = value if field == "display_text" and value == "!!!" else "a"
+    draft = SpokenTextSegmentDraft(
+        "s",
+        SourceTextSpan(SHA_A, 1, 0, 1, 1),
+        "a",
+        "speaker",
+        "voice",
+        "sentence",
+        (_stage(TextTransformKind.SYNTHESIS_IDENTITY, stage_input, ()),),
+        (_stage(TextTransformKind.LEXICAL_IDENTITY, stage_input, ()),),
+    )
+    with pytest.raises(ValidationError, match=message):
+        build_spoken_text_plan(
+            source_digest=SHA_A, segments=(replace(draft, **{field: value}),)
+        )
+
+
+def test_transform_requires_bounded_rewrites_nonempty_speech_and_valid_rule() -> None:
+    kind = TextTransformKind.SYNTHESIS_MARKDOWN_REMOVAL
+    with pytest.raises(ValidationError, match="bounds"):
+        TextRewrite(3, 2, "")
+    with pytest.raises(ValidationError, match="identity"):
+        transform_rule_fingerprint(kind, version=0, rule_identity="test")
+    with pytest.raises(ValidationError, match="version"):
+        replace(_stage(kind, "a", ()), version=0)
+    for rewrite, message in [
+        (TextRewrite(0, 1, ""), "empty speech"),
+        (TextRewrite(0, 2, "word"), "exceeds"),
+    ]:
+        with pytest.raises(ValidationError, match=message):
+            resolve_text_stages(
+                "a", (_stage(kind, "a", (rewrite,)),), stream="synthesis"
+            )
+    with pytest.raises(ValidationError, match="SHA-256"):
+        build_spoken_text_plan(source_digest="bad", segments=())
+    with pytest.raises(ValidationError, match="one segment"):
+        build_spoken_text_plan(source_digest=SHA_A, segments=())

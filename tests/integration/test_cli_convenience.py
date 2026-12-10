@@ -49,7 +49,7 @@ def test_init_custom_metadata_round_trips_and_validates(
     assert (
         tomllib.loads((workspace / "yakbox.toml").read_text())["book"]["title"] == title
     )
-    validated = CliRunner().invoke(main, ["validate", str(manifest.path)])
+    validated = CliRunner().invoke(main, ["check", "--manifest", str(manifest.path)])
     assert validated.exit_code == 0, validated.output
 
 
@@ -124,7 +124,8 @@ def test_artifact_list_filters_before_limit_without_changing_files(
     output = listed_artifacts.parent / "build" / "yakbox"
     before = {path: path.read_bytes() for path in output.iterdir()}
     result = CliRunner().invoke(
-        main, ["--json", "artifacts", "list", str(listed_artifacts), *options]
+        main,
+        ["--json", "artifacts", "list", "--manifest", str(listed_artifacts), *options],
     )
     assert result.exit_code == 0, result.output
     payload = json.loads(result.output)
@@ -195,15 +196,17 @@ def test_doctor_strict_policy_preserves_diagnostics_and_json_exit_code(
 @pytest.mark.parametrize("shell", ["bash", "zsh", "fish"])
 def test_completion_outputs_usable_raw_script_and_json(shell: str) -> None:
     runner = CliRunner()
-    raw = runner.invoke(main, ["completion", "--shell", shell], terminal_width=20)
+    raw = runner.invoke(
+        main, ["setup", "completion", "--shell", shell], terminal_width=20
+    )
     assert raw.exit_code == 0, raw.output
     assert f"{shell}_complete" in raw.output
     assert "_YAKBOX_COMPLETE" in raw.output
-    encoded = runner.invoke(main, ["--json", "completion", "--shell", shell])
+    encoded = runner.invoke(main, ["--json", "setup", "completion", "--shell", shell])
     assert encoded.exit_code == 0, encoded.output
     payload = json.loads(encoded.output)
     validate_contract("cli-output", payload)
-    assert payload["command"] == "completion"
+    assert payload["command"] == "setup completion"
     assert payload["data"]["shell"] == shell
     assert payload["data"]["script"] + "\n" == raw.output
     executable = shutil.which(shell)
@@ -217,14 +220,14 @@ def test_completion_outputs_usable_raw_script_and_json(shell: str) -> None:
             timeout=10,
         )
         assert syntax.returncode == 0, syntax.stderr
-    quiet = runner.invoke(main, ["--quiet", "completion", "--shell", shell])
+    quiet = runner.invoke(main, ["--quiet", "setup", "completion", "--shell", shell])
     assert quiet.exit_code == 0
     assert quiet.output == ""
 
 
 @pytest.mark.parametrize("arguments", [[], ["--shell", "unknown"]])
 def test_completion_requires_a_supported_shell(arguments: list[str]) -> None:
-    result = CliRunner().invoke(main, ["--json", "completion", *arguments])
+    result = CliRunner().invoke(main, ["--json", "setup", "completion", *arguments])
     assert result.exit_code == 2
     validate_contract("cli-output", json.loads(result.output))
 
@@ -236,7 +239,9 @@ def test_completion_generation_does_not_probe_the_installed_shell(
         raise AssertionError("Script generation must not invoke a local shell")
 
     monkeypatch.setattr("subprocess.run", reject_probe)
-    result = CliRunner().invoke(main, ["--json", "completion", "--shell", "bash"])
+    result = CliRunner().invoke(
+        main, ["--json", "setup", "completion", "--shell", "bash"]
+    )
     assert result.exit_code == 0, result.output
     payload = json.loads(result.stdout)
     validate_contract("cli-output", payload)

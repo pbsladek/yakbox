@@ -3,11 +3,13 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import queue
+import subprocess
+import sys
 import time
 from collections.abc import AsyncIterator
 from pathlib import Path
 from types import SimpleNamespace
-from typing import cast
+from typing import cast, override
 
 import pytest
 from tests.support.speech_analysis import (
@@ -44,6 +46,7 @@ from yakbox.speech.analysis_protocol import (
     WorkerSuccess,
     encode_worker_handshake,
     encode_worker_request,
+    parse_worker_handshake,
     parse_worker_response,
 )
 from yakbox.speech.analysis_runtime import (
@@ -440,21 +443,25 @@ class _BlockingSupervisorWorker(IsolatedAnalysisWorker):
         self.started = asyncio.Event()
         self.terminated = asyncio.Event()
 
+    @override
     async def _exchange(self, request: AnalysisWorkerRequest) -> AnalysisWorkerResponse:
         del request
         self.started.set()
         await self.terminated.wait()
         raise EOFError
 
+    @override
     async def _terminate(self) -> None:
         self.terminated.set()
 
 
 class _TerminatedSupervisorWorker(_BlockingSupervisorWorker):
+    @override
     async def _exchange(self, request: AnalysisWorkerRequest) -> AnalysisWorkerResponse:
         del request
         raise EOFError
 
+    @override
     async def _terminate(self) -> None:
         return
 
@@ -701,6 +708,7 @@ async def test_graceful_close_terminates_child_that_never_closes_its_pipe(
 
     async def successful_shutdown(
         _self: IsolatedAnalysisWorker,
+        _process: asyncio.subprocess.Process,
         request: AnalysisWorkerRequest,
     ) -> AnalysisWorkerResponse:
         return WorkerSuccess(request.request_id, None)
@@ -708,7 +716,7 @@ async def test_graceful_close_terminates_child_that_never_closes_its_pipe(
     monkeypatch.setattr(
         "yakbox.speech.analysis_runtime._GRACEFUL_SHUTDOWN_SECONDS", 0.001
     )
-    monkeypatch.setattr(IsolatedAnalysisWorker, "_exchange", successful_shutdown)
+    monkeypatch.setattr(IsolatedAnalysisWorker, "_exchange_on", successful_shutdown)
     worker = IsolatedAnalysisWorker(
         BUILT_IN_WORKERS["whisper"],
         audio_root=tmp_path / "audio",
@@ -763,3 +771,49 @@ def test_worker_environment_drops_credentials_proxies_indexes_and_python_paths(
         "PYTHONUNBUFFERED": "1",
         "TOKENIZERS_PARALLELISM": "false",
     }
+
+
+def test_worker_entrypoint_serves_lifecycle_over_standard_streams(
+    tmp_path: Path,
+) -> None:
+    requests = (
+        StatusWorkerRequest("initial"),
+        UnloadWorkerRequest("unload", "whisper"),
+        ShutdownWorkerRequest("shutdown"),
+    )
+    run = subprocess.run(  # noqa: S603 - fixed local worker command and arguments
+        [
+            sys.executable,
+            "-m",
+            "yakbox.speech.analysis_worker",
+            "--family",
+            "whisper",
+            "--audio-root",
+            str(tmp_path),
+            "--model-root",
+            str(tmp_path / "models"),
+            "--calibration-fingerprint",
+            SHA_A,
+            "--worker-artifact-digest",
+            SHA_B,
+            "--lock-digest",
+            SHA_C,
+            "--definition-fingerprint",
+            SHA_A,
+        ],
+        input=b"".join(encode_worker_request(request) + b"\n" for request in requests),
+        timeout=15,
+        capture_output=True,
+        check=True,
+    )
+    first, *results = run.stdout.splitlines()
+    handshake = parse_worker_handshake(first)
+    assert handshake.worker_artifact_fingerprint == SHA_B
+    assert handshake.environment_lock_fingerprint == SHA_C
+    initial, unload, shutdown = map(parse_worker_response, results)
+    assert isinstance(initial, WorkerSuccess)
+    assert isinstance(initial.result, WorkerStatus)
+    assert initial.result.family == "whisper"
+    assert initial.result.ready and initial.result.loaded_engines == ()
+    assert unload == WorkerSuccess("unload", None)
+    assert shutdown == WorkerSuccess("shutdown", None)

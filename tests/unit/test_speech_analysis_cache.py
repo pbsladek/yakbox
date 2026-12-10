@@ -350,3 +350,115 @@ def test_promotion_rejects_missing_evidence(tmp_path: Path) -> None:
     )
     with pytest.raises(ArtifactError, match="unavailable"):
         cache.promote_release(tmp_path / "output", snapshot)
+
+
+@pytest.mark.parametrize("document", ["null", "[]", "17", '"text"'])
+def test_non_object_cache_document_is_quarantined_and_replaceable(
+    tmp_path: Path, document: str
+) -> None:
+    cache = LayeredEvidenceCache(tmp_path)
+    key = _key("damaged")
+    path = tmp_path / "entries" / "consensus" / key[:2] / f"{key}.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(document)
+    entry, lookup = cache.lookup("consensus", key)
+    assert entry is None and lookup.state is CacheLookupState.QUARANTINED
+    assert (
+        tmp_path / "quarantine" / "consensus" / key[:2] / path.name
+    ).read_text() == document
+    fresh = cache.store(stage="consensus", key=key, evidence={"accepted": True})
+    restored, lookup = cache.lookup("consensus", key)
+    assert lookup.hit and restored == fresh
+
+
+def test_cached_evidence_owns_its_nested_values(tmp_path: Path) -> None:
+    cache = LayeredEvidenceCache(tmp_path)
+    tokens = ["first"]
+    entry = cache.store(stage="recognition", key=SHA_A, evidence={"tokens": tokens})
+    tokens.clear()
+    snapshot = entry.evidence
+    assert isinstance(snapshot["tokens"], list)
+    snapshot["tokens"].append("edited")
+    restored, lookup = cache.lookup("recognition", SHA_A)
+    assert lookup.hit and restored == entry
+    assert entry.evidence == {"tokens": ["first"]}
+
+
+@pytest.mark.asyncio
+async def test_cancelled_waiter_can_retry_after_the_detached_producer_fails(
+    tmp_path: Path,
+) -> None:
+    cache = LayeredEvidenceCache(tmp_path)
+    loop = asyncio.get_running_loop()
+    diagnostics = []
+    old_handler = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, context: diagnostics.append(context))
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def fail() -> dict[str, object]:
+        started.set()
+        await release.wait()
+        raise ValueError("unavailable")
+
+    async def recover() -> dict[str, object]:
+        return {"ready": True}
+
+    try:
+        waiter = asyncio.create_task(
+            cache.get_or_compute(
+                stage="recognition", key=SHA_A, dependencies=(), producer=fail
+            )
+        )
+        await started.wait()
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        # The surviving producer must deliver its failure to the next waiter.
+        second = asyncio.create_task(
+            cache.get_or_compute(
+                stage="recognition", key=SHA_A, dependencies=(), producer=recover
+            )
+        )
+        release.set()
+        with pytest.raises(ValueError, match="unavailable"):
+            await second
+        entry, lookup = await cache.get_or_compute(
+            stage="recognition", key=SHA_A, dependencies=(), producer=recover
+        )
+        assert not lookup.hit and entry.evidence == {"ready": True}
+        assert diagnostics == []
+    finally:
+        loop.set_exception_handler(old_handler)
+
+
+def test_cleanup_counts_corruption_and_keeps_only_valid_pins_and_recent_entries(
+    tmp_path: Path,
+) -> None:
+    cache = LayeredEvidenceCache(tmp_path)
+    assert cache.cleanup(older_than_unix_ns=0).inspected == 0
+    old = cache.store(stage="verification", key=SHA_A, evidence={"ok": True})
+    recent = cache.store(stage="verification", key=SHA_B, evidence={"ok": True})
+    for key in ("invalid-key", SHA_C):
+        path = tmp_path / "entries" / "verification" / key[:2] / f"{key}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{")
+    pins = tmp_path / "pins"
+    pins.mkdir(exist_ok=True)
+    for index, value in enumerate(
+        (
+            "not json",
+            "[]",
+            "{}",
+            json.dumps(
+                {"entries": [None, {}, {"stage": "verification", "key": SHA_A}]}
+            ),
+        )
+    ):
+        (pins / f"{index}.json").write_text(value)
+    result = cache.cleanup(older_than_unix_ns=recent.created_at_unix_ns)
+    assert result.inspected == 4
+    assert result.corrupt_ignored == 2
+    assert result.preserved_pinned == 1
+    assert result.preserved_recent == 1
+    assert result.removed == 0
+    assert cache.lookup("verification", SHA_A)[0] == old

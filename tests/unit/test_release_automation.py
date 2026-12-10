@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from yakbox.release_automation import _GitHub, automate_release, main
+from yakbox.release_automation import _GitHub, _pull_request, automate_release, main
 from yakbox.release_preflight import ReleasePreflightError
 
 ROOT = Path(__file__).parents[2]
@@ -360,6 +360,7 @@ def test_cli_reports_invalid_repository_without_dispatch(
     ("previous", "current", "project", "expected"),
     [
         (None, "0.2.1", "0.2.1", ""),
+        ("missing-commit", "0.2.2", "0.2.2", None),
         ("0.2.1", "0.2.1", "0.2.1", ""),
         ("0.2.1", "0.2.2", "0.2.2", "tag=v0.2.2\n"),
         ("0.2.1", "0.2.2", "0.2.1", None),
@@ -402,6 +403,8 @@ def test_merged_manifest_dispatch_is_bootstrap_safe_and_version_bound(
     commit = subprocess.check_output(  # noqa: S603 - fixed Git fixture command
         (git, "rev-parse", "HEAD"), cwd=tmp_path, text=True, timeout=10
     ).strip()
+    if previous == "missing-commit":
+        commit = "f" * 40
     manifest.write_text(json.dumps({".": current}))
     (tmp_path / "pyproject.toml").write_text(f'[project]\nversion = "{project}"\n')
     output = tmp_path / "outputs"
@@ -418,3 +421,130 @@ def test_merged_manifest_dispatch_is_bootstrap_safe_and_version_bound(
 
     assert (result.returncode == 0) is (expected is not None), result.stderr
     assert (output.read_text() if output.exists() else "") == (expected or "")
+
+
+@pytest.mark.parametrize(
+    ("output", "method", "message"),
+    [
+        ("{", "json", "invalid release JSON"),
+        ("[]", "manifest", "invalid release response"),
+        ("{", "manifest", "Invalid merged release manifest"),
+        ('{"." : "dev"}', "manifest", "Invalid merged release version"),
+        ("[{},{}]", "pending", "at most one pending"),
+        ("not-a-commit", "commit", "Cannot resolve"),
+        ("{}", "runs", "invalid workflow runs"),
+        ('[{"displayTitle":"wanted","status":"completed"}]', "runs", "invalid run ID"),
+    ],
+)
+def test_release_api_stops_on_ambiguous_or_malformed_responses(
+    output: str, method: str, message: str
+) -> None:
+    github = _GitHub("example/yakbox", "gh", lambda _args: output)
+    with pytest.raises(ReleasePreflightError, match=message):
+        if method == "json":
+            github.json("pr", "view")
+        elif method == "manifest":
+            github.manifest_version(HEAD)
+        elif method == "pending":
+            github.pending("main", "open")
+        elif method == "commit":
+            github._resolve_commit("main")
+        else:
+            github.wait_run("ci.yml", "wanted")
+
+
+def test_workflow_polling_waits_for_latest_matching_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ready = {
+        "displayTitle": "wanted",
+        "status": "completed",
+        "conclusion": "success",
+        "databaseId": 12,
+    }
+    pages = iter(
+        [[{**ready, "status": "in_progress"}, {**ready, "databaseId": 11}], [ready]]
+    )
+    sleeps: list[float] = []
+    monkeypatch.setattr("yakbox.release_automation.time.sleep", sleeps.append)
+    github = _GitHub("example/yakbox", "gh", lambda _cmd: json.dumps(next(pages)))
+    assert github.wait_run("ci.yml", "wanted") == 12
+    assert sleeps == [5]
+
+
+@pytest.mark.parametrize("outcome", ["closed", "changed", "timeout"])
+def test_merge_queue_reports_lost_or_stalled_release_pr(
+    monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    initial = FakeGitHub().pr()
+    observed = {
+        **initial,
+        "state": "CLOSED" if outcome == "closed" else "OPEN",
+        "headRefOid": MERGED if outcome == "changed" else HEAD,
+    }
+    replies = iter(["", json.dumps(observed)])
+    clock = iter([0, 1, 100000])
+    monkeypatch.setattr("yakbox.release_automation.time.monotonic", lambda: next(clock))
+    monkeypatch.setattr("yakbox.release_automation.time.sleep", lambda _: None)
+    github = _GitHub("example/yakbox", "gh", lambda _cmd: next(replies))
+    with pytest.raises(
+        ReleasePreflightError,
+        match="Timed out" if outcome == "timeout" else "changed or closed",
+    ):
+        github.merge(_pull_request(initial))
+
+
+@pytest.mark.parametrize(
+    ("runs", "bridges", "message"),
+    [
+        ({}, None, "invalid publication runs"),
+        ([{"displayTitle": "other"}], {}, "invalid publication handoffs"),
+    ],
+)
+def test_publication_handoff_rejects_malformed_history(
+    runs: object, bridges: object, message: str
+) -> None:
+    pages = iter([{".": "1.2.3"}, runs, bridges])
+    github = _GitHub("example/yakbox", "gh", lambda _cmd: json.dumps(next(pages)))
+    with pytest.raises(ReleasePreflightError, match=message):
+        github.publication_handoff(HEAD)
+
+
+def test_release_retry_requires_merge_and_propagates_ref_lookup_failures() -> None:
+    def unavailable(cmd: tuple[str, ...]) -> str:
+        if "/commits/" in cmd[2]:
+            raise ReleasePreflightError("HTTP 503")
+        return '{".":"1.2.3"}'
+
+    github = _GitHub("example/yakbox", "gh", unavailable)
+    with pytest.raises(ReleasePreflightError, match="require a merged"):
+        github.retry_publication("main", _pull_request(FakeGitHub().pr()))
+    with pytest.raises(ReleasePreflightError, match="HTTP 503"):
+        github.retry_publication("main", _pull_request(FakeGitHub().pr(merged=True)))
+
+
+@pytest.mark.parametrize(
+    ("case", "message"),
+    [
+        ("branch", "target main"),
+        ("preparation", "invalid preparation number"),
+        ("missing", "No release PR"),
+    ],
+)
+def test_automation_stops_before_ci_for_unprepared_release(
+    case: str, message: str
+) -> None:
+    fake = FakeGitHub()
+
+    def runner(cmd: tuple[str, ...]) -> str:
+        if "number" in cmd and case == "preparation":
+            return '{"number":false}'
+        if "state=open" in cmd and case == "missing":
+            return "[]"
+        return fake(cmd)
+
+    with pytest.raises(ReleasePreflightError, match=message):
+        automate_release(
+            "example/yakbox", "topic" if case == "branch" else "main", runner=runner
+        )
+    assert all(cmd[1:3] != ("pr", "merge") for cmd in fake.commands)

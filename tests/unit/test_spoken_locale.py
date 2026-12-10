@@ -76,3 +76,34 @@ def test_spoken_expansion_is_opt_in_and_validates_locale() -> None:
     assert expand_spoken_text("42 kg", None) == "42 kg"
     with pytest.raises(ValidationError, match="spoken_locale"):
         expand_spoken_text("42 kg", "en-INVALID")
+
+
+@pytest.mark.parametrize(
+    "locale,written,spoken",
+    [
+        ("en-GB", "1001", "one thousand and one"),
+        ("en-US", "100", "one hundred"),
+        ("en-US", "1905-01-01", "January first, nineteen oh five"),
+        ("en-US", "2001-01-01", "January first, two thousand one"),
+        ("en-US", "01/01/99", "01/01/99"),
+        ("en-US", "12,34", "12,34"),
+        ("en-US", "1234567890123456", "1234567890123456"),
+        ("en-US", "$2.123", "two point one two three dollars"),
+        ("es-ES", "100", "cien"),
+        ("es-ES", "21000000", "veintiún millones"),
+        ("es-ES", "1000001", "un millón uno"),
+        ("es-ES", "£21", "veintiuna libras"),
+        ("fr-FR", "£1", "une livre"),
+        ("fr-FR", "17", "dix-sept"),
+        ("fr-FR", "20", "vingt"),
+        ("fr-FR", "71", "soixante et onze"),
+        ("fr-FR", "80", "quatre-vingts"),
+        ("fr-FR", "81", "quatre-vingt-un"),
+        ("fr-FR", "80000", "quatre-vingt mille"),
+        ("fr-FR", "2000001", "deux millions un"),
+    ],
+)
+def test_spoken_locales_inflect_numbers_and_preserve_ambiguous_forms(
+    locale: str, written: str, spoken: str
+) -> None:
+    assert expand_spoken_text(written, locale) == spoken

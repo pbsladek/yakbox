@@ -5,12 +5,14 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, NoReturn, Protocol, cast
+from typing import NoReturn, cast
 
 import click
 
 from yakbox._files import atomic_write_json
 from yakbox.audiobook.sources import SpeechSegment, normalize_sources
+from yakbox.cli_callbacks import CommandCallbacks, Emit, callbacks
+from yakbox.cli_options import manifest_option
 from yakbox.errors import BackendUnavailableError, ValidationError, YakboxError
 from yakbox.phoneme_models import (
     DEFAULT_PHONEME_MODEL,
@@ -46,60 +48,25 @@ from yakbox.whisper_qa import (
 from yakbox.yaml_config import load_yaml
 
 
-class _Emit(Protocol):
-    def __call__(
-        self,
-        value: dict[str, object],
-        message: str,
-        *,
-        status: str = "ok",
-        exit_code: int = 0,
-    ) -> None: ...
-
-
-_emit_callback: _Emit | None = None
-_fail_callback: Callable[[Exception], NoReturn] | None = None
-
-
 def register_whisper_commands(
-    main: click.Group,
+    audio: click.Group,
+    models: click.Group,
     *,
-    emit: _Emit,
+    emit: Emit,
     fail: Callable[[Exception], NoReturn],
 ) -> None:
     """Attach the predeclared Whisper, short-test, and review commands."""
-    global _emit_callback, _fail_callback  # noqa: PLW0603 - one CLI composition root
-    _emit_callback = emit
-    _fail_callback = fail
-    main.add_command(whisper_group)
-    main.add_command(short_test_command)
-    main.add_command(short_review_group)
+    handlers = CommandCallbacks(emit, fail)
+    handlers.register(audio, whisper_group, short_test_command, short_review_group)
+    handlers.register(models, whisper_models_group, phoneme_models_group)
 
 
-def _emit(
-    value: dict[str, object],
-    message: str,
-    *,
-    status: str = "ok",
-    exit_code: int = 0,
-) -> None:
-    if _emit_callback is None:
-        raise RuntimeError("Whisper CLI commands were not registered")
-    _emit_callback(value, message, status=status, exit_code=exit_code)
-
-
-def _fail(error: Exception) -> NoReturn:
-    if _fail_callback is None:
-        raise RuntimeError("Whisper CLI commands were not registered")
-    _fail_callback(error)
-
-
-@click.group("whisper")
+@click.group("analysis")
 def whisper_group() -> None:
-    """Inspect audio and manage pinned local Whisper models."""
+    """Transcribe speech and check it against the manuscript."""
 
 
-@whisper_group.command("inspect")
+@whisper_group.command("transcribe")
 @click.argument(
     "audio",
     type=click.Path(path_type=Path, exists=True, dir_okay=False, readable=True),
@@ -135,7 +102,7 @@ def whisper_group() -> None:
     type=click.Path(path_type=Path),
     help="Write the versioned JSON inspection report.",
 )
-def whisper_inspect_command(  # noqa: PLR0917 - Click injects CLI parameters.
+def whisper_inspect_command(  # noqa: PLR0917 - Click supplies the callback parameters
     audio: Path,
     expected: str | None,
     language: str,
@@ -161,7 +128,7 @@ def whisper_inspect_command(  # noqa: PLR0917 - Click injects CLI parameters.
             )
         )
     except (YakboxError, OSError) as error:
-        _fail(error)
+        callbacks().fail(error)
     data = report.to_dict()
     if out is not None:
         atomic_write_json(out, data)
@@ -172,7 +139,7 @@ def whisper_inspect_command(  # noqa: PLR0917 - Click injects CLI parameters.
         f"words={len(report.result.tokens)}; "
         f"reasons={', '.join(report.reason_codes) or 'none'}"
     )
-    _emit(
+    callbacks().emit(
         data,
         summary,
         status="ok" if report.accepted else "partial_failure",
@@ -210,7 +177,7 @@ def whisper_inspect_command(  # noqa: PLR0917 - Click injects CLI parameters.
     type=click.Path(path_type=Path),
     help="Write the versioned targeted inspection report.",
 )
-def whisper_reinspect_command(  # noqa: PLR0917 - Click injects parameters.
+def whisper_reinspect_command(  # noqa: PLR0917 - Click supplies the callback parameters
     audio: Path,
     expected: str,
     start: float,
@@ -237,8 +204,8 @@ def whisper_reinspect_command(  # noqa: PLR0917 - Click injects parameters.
         if out is not None:
             atomic_write_json(out, data)
     except (YakboxError, OSError, ValueError) as error:
-        _fail(error)
-    _emit(
+        callbacks().fail(error)
+    callbacks().emit(
         data,
         f"{'PASS' if report.accepted else 'FAIL'}: {start:g}-{end:g}s; "
         f"reasons={', '.join(report.reason_codes) or 'none'}",
@@ -292,7 +259,7 @@ def whisper_reinspect_command(  # noqa: PLR0917 - Click injects parameters.
     help="Content-addressed local Whisper cache.",
 )
 @click.option("--no-cache", is_flag=True, help="Bypass the local Whisper cache.")
-def whisper_verify_manuscript_command(  # noqa: PLR0917 - Click boundary.
+def whisper_verify_manuscript_command(  # noqa: PLR0917 - Click supplies the callback parameters
     audio: Path,
     manuscript: Path,
     chapter: str | None,
@@ -336,8 +303,8 @@ def whisper_verify_manuscript_command(  # noqa: PLR0917 - Click boundary.
         if out is not None:
             atomic_write_json(out, data)
     except (YakboxError, OSError) as error:
-        _fail(error)
-    _emit(
+        callbacks().fail(error)
+    callbacks().emit(
         data,
         f"{'PASS' if report.accepted else 'FAIL'}: "
         f"{report.matched_token_count}/{report.expected_token_count} manuscript "
@@ -402,7 +369,7 @@ def whisper_verify_manuscript_command(  # noqa: PLR0917 - Click boundary.
     help="Content-addressed local Whisper cache.",
 )
 @click.option("--no-cache", is_flag=True, help="Bypass the local Whisper cache.")
-def whisper_inspect_joins_command(  # noqa: PLR0917 - Click boundary.
+def whisper_inspect_joins_command(  # noqa: PLR0917 - Click supplies the callback parameters
     audio: Path,
     spec: Path,
     window: float,
@@ -433,9 +400,9 @@ def whisper_inspect_joins_command(  # noqa: PLR0917 - Click boundary.
         if out is not None:
             atomic_write_json(out, data)
     except (YakboxError, OSError) as error:
-        _fail(error)
+        callbacks().fail(error)
     failed = sum(not item.accepted for item in report.joins)
-    _emit(
+    callbacks().emit(
         data,
         f"{'PASS' if report.accepted else 'FAIL'}: "
         f"{len(report.joins)} joins; failed={failed}",
@@ -518,7 +485,7 @@ def _load_join_spec(path: Path) -> tuple[JoinSpecification, ...]:
     help="Reject audio when any aligned phoneme falls below this confidence.",
 )
 @click.option("--out", type=click.Path(path_type=Path))
-def whisper_inspect_phonemes_command(  # noqa: PLR0917 - Click boundary.
+def whisper_inspect_phonemes_command(  # noqa: PLR0917 - Click supplies the callback parameters
     audio: Path,
     expected: str,
     language: str,
@@ -543,8 +510,8 @@ def whisper_inspect_phonemes_command(  # noqa: PLR0917 - Click boundary.
         if out is not None:
             atomic_write_json(out, data)
     except (YakboxError, OSError) as error:
-        _fail(error)
-    _emit(
+        callbacks().fail(error)
+    callbacks().emit(
         data,
         f"{'PASS' if report.accepted else 'FAIL'}: "
         f"{len(report.result.phonemes)} phonemes; "
@@ -576,12 +543,14 @@ def whisper_calibrate_command(corpus: Path, out: Path | None) -> None:
         if out is not None:
             atomic_write_json(out, report)
     except (YakboxError, OSError) as error:
-        _fail(error)
+        callbacks().fail(error)
     failed = bool(report["false_accepts"] or report["false_rejects"])
     token_accuracy = report["token_accuracy"]
     if not isinstance(token_accuracy, (int, float)):
-        _fail(ValidationError("Whisper calibration token accuracy is invalid"))
-    _emit(
+        callbacks().fail(
+            ValidationError("Whisper calibration token accuracy is invalid")
+        )
+    callbacks().emit(
         report,
         f"{report['case_count']} cases; false accepts={report['false_accepts']}; "
         f"false rejects={report['false_rejects']}; "
@@ -639,7 +608,7 @@ def whisper_calibrate_command(corpus: Path, out: Path | None) -> None:
     help="Content-addressed local Whisper cache.",
 )
 @click.option("--no-cache", is_flag=True, help="Bypass the local Whisper cache.")
-def whisper_qualify_voices_command(  # noqa: PLR0917 - Click boundary.
+def whisper_qualify_voices_command(  # noqa: PLR0917 - Click supplies the callback parameters
     audition_report: Path,
     expected_file: Path,
     baselines: tuple[str, ...],
@@ -668,9 +637,9 @@ def whisper_qualify_voices_command(  # noqa: PLR0917 - Click boundary.
         if out is not None:
             atomic_write_json(out, data)
     except (YakboxError, OSError, UnicodeDecodeError) as error:
-        _fail(error)
+        callbacks().fail(error)
     suspect = tuple(item.voice for item in report.voices if not item.accepted)
-    _emit(
+    callbacks().emit(
         data,
         f"{'PASS' if report.accepted else 'SUSPECT'}: "
         f"{len(report.voices) - len(suspect)}/{len(report.voices)} voices qualify; "
@@ -682,12 +651,12 @@ def whisper_qualify_voices_command(  # noqa: PLR0917 - Click boundary.
         raise click.exceptions.Exit(1)
 
 
-@whisper_group.group("models")
+@click.group("whisper")
 def whisper_models_group() -> None:
     """Install and verify models without surprise build-time downloads."""
 
 
-def _model_options(function: Any) -> Any:  # noqa: ANN401 - Click decorator
+def _model_options[**P, R](function: Callable[P, R]) -> Callable[P, R]:
     function = click.option(
         "--revision",
         default=DEFAULT_WHISPER_REVISION,
@@ -707,7 +676,7 @@ def _model_options(function: Any) -> Any:  # noqa: ANN401 - Click decorator
 def whisper_models_status_command(model: str, revision: str | None) -> None:
     """Show package, cache, size, and integrity state."""
     status = model_status(model, revision)
-    _emit(
+    callbacks().emit(
         status.to_dict(),
         f"{'verified' if status.verified else 'not ready'}: "
         f"{status.local_path or model} ({status.size_bytes / (1024**3):.2f} GiB; "
@@ -726,8 +695,8 @@ def whisper_models_install_command(model: str, revision: str | None) -> None:
     try:
         status = install_model(model, revision)
     except YakboxError as error:
-        _fail(error)
-    _emit(status.to_dict(), f"Installed and verified {status.local_path}")
+        callbacks().fail(error)
+    callbacks().emit(status.to_dict(), f"Installed and verified {status.local_path}")
 
 
 @whisper_models_group.command("verify")
@@ -735,7 +704,7 @@ def whisper_models_install_command(model: str, revision: str | None) -> None:
 def whisper_models_verify_command(model: str, revision: str | None) -> None:
     """Verify a cached model without network access."""
     status = model_status(model, revision)
-    _emit(
+    callbacks().emit(
         status.to_dict(),
         f"{'Verified' if status.verified else 'Invalid'} {status.local_path or model}",
         status="ok" if status.verified else "partial_failure",
@@ -751,16 +720,18 @@ def whisper_models_path_command(model: str, revision: str | None) -> None:
     """Print the resolved local snapshot path without downloading."""
     status = model_status(model, revision)
     if status.local_path is None:
-        _fail(BackendUnavailableError("Pinned Whisper model is not installed"))
-    _emit(status.to_dict(), str(status.local_path))
+        callbacks().fail(
+            BackendUnavailableError("Pinned Whisper model is not installed")
+        )
+    callbacks().emit(status.to_dict(), str(status.local_path))
 
 
-@whisper_group.group("phoneme-models")
+@click.group("phonemes")
 def phoneme_models_group() -> None:
     """Install and verify the pinned local phoneme acoustic model."""
 
 
-def _phoneme_model_options(function: Any) -> Any:  # noqa: ANN401 - Click decorator
+def _phoneme_model_options[**P, R](function: Callable[P, R]) -> Callable[P, R]:
     function = click.option(
         "--revision",
         default=DEFAULT_PHONEME_REVISION,
@@ -780,7 +751,7 @@ def _phoneme_model_options(function: Any) -> Any:  # noqa: ANN401 - Click decora
 def phoneme_models_status_command(model: str, revision: str | None) -> None:
     """Show local phoneme-model cache and integrity state."""
     status = phoneme_model_status(model, revision)
-    _emit(
+    callbacks().emit(
         status.to_dict(),
         f"{'verified' if status.verified else 'not ready'}: "
         f"{status.local_path or model}; {', '.join(status.issues) or 'no issues'}",
@@ -798,12 +769,12 @@ def phoneme_models_install_command(model: str, revision: str | None) -> None:
     try:
         status = install_phoneme_model(model, revision)
     except YakboxError as error:
-        _fail(error)
-    _emit(status.to_dict(), f"Installed and verified {status.local_path}")
+        callbacks().fail(error)
+    callbacks().emit(status.to_dict(), f"Installed and verified {status.local_path}")
 
 
 @click.command("short-test")
-@click.argument("manifest", type=click.Path(path_type=Path), default="yakbox.toml")
+@manifest_option
 @click.option("--profile", required=True, help="Manifest backend profile to test.")
 @click.option("--text", required=True, help="One- to three-word target text.")
 @click.option(
@@ -821,7 +792,7 @@ def phoneme_models_install_command(model: str, revision: str | None) -> None:
     show_default=True,
     help="Parent directory for the unique diagnostic run.",
 )
-def short_test_command(  # noqa: PLR0917 - Click injects CLI parameters.
+def short_test_command(  # noqa: PLR0917 - Click supplies the callback parameters
     manifest: Path,
     profile: str,
     text: str,
@@ -842,8 +813,8 @@ def short_test_command(  # noqa: PLR0917 - Click injects CLI parameters.
             )
         )
     except (YakboxError, OSError) as error:
-        _fail(error)
-    _emit(
+        callbacks().fail(error)
+    callbacks().emit(
         {"run_directory": str(result), "report": str(result / "report.json")},
         f"Short-utterance test package: {result}",
     )
@@ -859,7 +830,7 @@ def short_review_group() -> None:
 def short_review_list_command(root: Path) -> None:
     """List short-utterance QA reports beneath ROOT."""
     reviews = list_short_reviews(root)
-    _emit(
+    callbacks().emit(
         {"reviews": list(reviews)},
         "\n".join(
             f"{item['status']:10} {item['report']} -> {item['selected_audio']}"
@@ -879,29 +850,29 @@ def short_review_play_command(report: Path) -> None:
     try:
         audio = play_short_review(report)
     except YakboxError as error:
-        _fail(error)
-    _emit({"report": str(report), "audio": str(audio)}, f"Playing {audio}")
+        callbacks().fail(error)
+    callbacks().emit({"report": str(report), "audio": str(audio)}, f"Playing {audio}")
 
 
 def _review_decision(report: Path, notes: str, *, approved: bool) -> None:
     try:
         review = write_short_review(report, approved=approved, notes=notes)
     except (YakboxError, OSError) as error:
-        _fail(error)
-    _emit(
+        callbacks().fail(error)
+    callbacks().emit(
         {"review": str(review), "approved": approved},
         f"{'Approved' if approved else 'Rejected'} {report}",
     )
 
 
-def _review_report(function: Any) -> Any:  # noqa: ANN401 - Click decorator
+def _review_report[**P, R](function: Callable[P, R]) -> Callable[P, R]:
     return click.argument(
         "report",
         type=click.Path(path_type=Path, exists=True, dir_okay=False, readable=True),
     )(function)
 
 
-def _review_notes(function: Any) -> Any:  # noqa: ANN401 - Click decorator
+def _review_notes[**P, R](function: Callable[P, R]) -> Callable[P, R]:
     return click.option(
         "--notes",
         default="",

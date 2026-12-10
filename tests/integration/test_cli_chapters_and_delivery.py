@@ -9,22 +9,13 @@ from typing import Any, cast
 from zipfile import ZipFile
 
 import pytest
-from click.testing import CliRunner
 from tests.schema_helpers import validate_contract
+from tests.support.cli import invoke_json
 
 from yakbox._files import sha256_file
 from yakbox.audio import inspect_audio
 from yakbox.audio.processes import run_command
 from yakbox.audiobook import backend, synthesis
-from yakbox.cli import main
-
-
-def _invoke(*args: str, expect: int = 0) -> dict[str, Any]:
-    result = CliRunner().invoke(main, ["--json", *args])
-    assert result.exit_code == expect, result.output or result.exception
-    payload = json.loads(result.output)
-    validate_contract("cli-output", payload)
-    return cast(dict[str, Any], payload.get("error", payload.get("data")))
 
 
 def _unexpected_backend(*_args: object, **_kwargs: object) -> None:
@@ -39,7 +30,7 @@ def test_chapters_reports_selectable_ids_and_source_ranges(
         "# One {#opening}\n\nFirst paragraph.\n\n"
         "Second paragraph.\n\n## Two\n\nClosing paragraph.\n"
     )
-    result = _invoke("chapters", manifest)
+    result = invoke_json("project", "chapters", "--manifest", manifest)
     assert result["chapters"] == [
         {
             "order": 1,
@@ -59,10 +50,14 @@ def test_chapters_reports_selectable_ids_and_source_ranges(
         },
     ]
     assert (
-        _invoke("chapters", manifest, "--chapter", "opening")["chapters"]
+        invoke_json(
+            "project", "chapters", "--manifest", manifest, "--chapter", "opening"
+        )["chapters"]
         == (result["chapters"][:1])
     )
-    _invoke("chapters", manifest, "--chapter", "missing", expect=1)
+    invoke_json(
+        "project", "chapters", "--manifest", manifest, "--chapter", "missing", expect=1
+    )
     assert not (book_workspace / "build").exists()
     assert not (book_workspace / ".yakbox").exists()
 
@@ -72,7 +67,7 @@ def test_cache_only_reports_missing_chunks_before_rendering(
 ) -> None:
     manifest = str(book_workspace / "yakbox.toml")
     monkeypatch.setattr(backend, "open_speech_backend", _unexpected_backend)
-    result = _invoke("build", manifest, "--cache-only", expect=1)
+    result = invoke_json("build", "--manifest", manifest, "--cache-only", expect=1)
     assert "missing 2 speech chunk(s): 0001-chapter-one/" in result["message"]
     assert "A very short opening" not in result["message"]
     assert not (book_workspace / ".yakbox/runs").exists()
@@ -94,10 +89,11 @@ sample_rate = 24000
 profile = "alternate"
 output_root = "build/alternate"
 """)
-    _invoke("build", str(manifest), "--through", "synthesize")
+    invoke_json("build", "--manifest", str(manifest), "--through", "synthesize")
     monkeypatch.setattr(backend, "open_speech_backend", _unexpected_backend)
-    result = _invoke(
+    result = invoke_json(
         "build",
+        "--manifest",
         str(manifest),
         "--target",
         "default",
@@ -114,11 +110,11 @@ def test_cache_only_blocks_backend_when_a_cache_entry_disappears_after_preflight
     book_workspace: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     manifest = str(book_workspace / "yakbox.toml")
-    _invoke("build", manifest, "--through", "synthesize")
+    invoke_json("build", "--manifest", manifest, "--through", "synthesize")
     (book_workspace / "build/yakbox/raw/0001-chapter-one.wav").unlink()
     monkeypatch.setattr(backend, "open_speech_backend", _unexpected_backend)
     monkeypatch.setattr(synthesis, "_cached_chunk", lambda *_args: None)
-    result = _invoke("build", manifest, "--cache-only", expect=1)
+    result = invoke_json("build", "--manifest", manifest, "--cache-only", expect=1)
     assert "speech_cache_unavailable" in result["message"]
 
 
@@ -126,8 +122,8 @@ def test_chapter_silence_reuses_cached_speech_and_shifts_timeline(
     book_workspace: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     manifest = book_workspace / "yakbox.toml"
-    args = ("build", str(manifest), "--through", "synthesize")
-    _invoke(*args)
+    args = ("build", "--manifest", str(manifest), "--through", "synthesize")
+    invoke_json(*args)
     raw = book_workspace / "build/yakbox/raw/0001-chapter-one.wav"
     with wave.open(str(raw), "rb") as reader:
         initial = reader.readframes(reader.getnframes())
@@ -136,7 +132,7 @@ def test_chapter_silence_reuses_cached_speech_and_shifts_timeline(
         stream.write("\nchapter_lead_ms = 200\nchapter_tail_ms = 300\n")
     validate_contract("audiobook-manifest", tomllib.loads(manifest.read_text()))
     monkeypatch.setattr(backend, "open_speech_backend", _unexpected_backend)
-    _invoke(*args, "--cache-only")
+    invoke_json(*args, "--cache-only")
     with wave.open(str(raw), "rb") as reader:
         assert reader.readframes(reader.getnframes()) == (
             bytes(rate // 5 * width) + initial + bytes(rate * 3 // 10 * width)
@@ -161,8 +157,8 @@ def test_wav_bit_depth_reuses_raw_audio_and_preserves_sample_rate(
             f"mastering = {str(mastering).lower()}\nwav_bit_depth = 24",
         )
     )
-    args = ("build", str(manifest), "--through", "master")
-    _invoke(*args)
+    args = ("build", "--manifest", str(manifest), "--through", "master")
+    invoke_json(*args)
     output = book_workspace / "build/yakbox"
     raw = output / "raw/0001-chapter-one.wav"
     master = output / "mastered/0001-chapter-one.wav"
@@ -175,7 +171,7 @@ def test_wav_bit_depth_reuses_raw_audio_and_preserves_sample_rate(
         manifest.read_text().replace("wav_bit_depth = 24", "wav_bit_depth = 16")
     )
     monkeypatch.setattr(backend, "open_speech_backend", _unexpected_backend)
-    result = _invoke(*args, "--cache-only")
+    result = invoke_json(*args, "--cache-only")
     assert "0001-chapter-one:synthesize" in result["reused_nodes"]
     assert "0001-chapter-one:master" not in result["reused_nodes"]
     with wave.open(str(master), "rb") as reader:
@@ -206,7 +202,7 @@ def test_edition_credits_retag_delivery_and_reach_both_m4b_paths(
     book_workspace: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     manifest = book_workspace / "yakbox.toml"
-    _invoke("build", str(manifest))
+    invoke_json("build", "--manifest", str(manifest))
     monkeypatch.setattr(backend, "open_speech_backend", _unexpected_backend)
     with manifest.open("a", encoding="utf-8") as stream:
         stream.write(
@@ -214,11 +210,13 @@ def test_edition_credits_retag_delivery_and_reach_both_m4b_paths(
             'subtitle = "After Dark"\n'
             'narrator = "Ada Vale"\n'
         )
-    built = _invoke("build", str(manifest), "--cache-only", "--publish")
-    assert {"0001-chapter-one:synthesize", "0001-chapter-one:master"}.issubset(
-        built["reused_nodes"]
+    built = invoke_json(
+        "release", "publish", "--build", "--manifest", str(manifest), "--cache-only"
     )
-    assert "0001-chapter-one:encode_mp3" not in built["reused_nodes"]
+    assert {"0001-chapter-one:synthesize", "0001-chapter-one:master"}.issubset(
+        built["build"]["reused_nodes"]
+    )
+    assert "0001-chapter-one:encode_mp3" not in built["build"]["reused_nodes"]
     release = Path(built["release_manifest"])
     snapshot = json.loads(release.read_bytes())
     for key, expected in (
@@ -232,7 +230,9 @@ def test_edition_credits_retag_delivery_and_reach_both_m4b_paths(
     assert tags["composer"] == "Ada Vale"
     assert tags.get("TIT3", tags.get("subtitle")) == "After Dark"
     for command in ((), ("--release", snapshot["release_id"])):
-        assembly = _invoke("assemble", str(manifest), *command)
+        assembly = invoke_json(
+            "release", "assemble", "--manifest", str(manifest), *command
+        )
         tags = _tags(Path(assembly["path"]))
         assert tags["title"] == "Library Edition"
         assert tags["composer"] == "Ada Vale"
@@ -247,7 +247,15 @@ def archived_book(book_workspace: Path) -> tuple[Path, Path, dict[str, Any]]:
         "# The Night Train {#train}\n\nThe midnight departure.\n\n"
         "# Arrivals / Goodbyes {#arrivals}\n\nThe end of the line.\n"
     )
-    build = _invoke("build", str(manifest), "--publish", "--label", "Travel edition")
+    build = invoke_json(
+        "release",
+        "publish",
+        "--build",
+        "--manifest",
+        str(manifest),
+        "--label",
+        "Travel edition",
+    )
     release = Path(build["release_manifest"])
     return manifest, release, json.loads(release.read_bytes())
 
@@ -257,7 +265,7 @@ def test_release_list_reports_measured_runtime_and_archived_sizes(
 ) -> None:
     manifest, release, snapshot = archived_book
     validate_contract("audiobook-release", snapshot)
-    result = _invoke("release", "list", str(manifest))
+    result = invoke_json("release", "list", "--manifest", str(manifest))
     validate_contract("audiobook-release-list", result)
     listed = result["releases"][0]["statistics"]
     assert listed == snapshot["statistics"]
@@ -277,7 +285,10 @@ def test_release_list_reports_measured_runtime_and_archived_sizes(
     snapshot.pop("statistics")
     release.write_text(json.dumps(snapshot))
     assert (
-        _invoke("release", "list", str(manifest))["releases"][0]["statistics"] == listed
+        invoke_json("release", "list", "--manifest", str(manifest))["releases"][0][
+            "statistics"
+        ]
+        == listed
     )
 
 
@@ -288,8 +299,7 @@ def test_release_uses_archived_titles_in_filenames_playlists_and_checksums(
     manifest, release, snapshot = archived_book
     (manifest.parent / "source/book.md").unlink()
     destination = manifest.parent / ("delivery.zip" if archive else "delivery")
-    options = ("--zip",) if archive else ()
-    result = _invoke(
+    result = invoke_json(
         "release",
         "export",
         snapshot["release_id"],
@@ -301,10 +311,9 @@ def test_release_uses_archived_titles_in_filenames_playlists_and_checksums(
         "title",
         "--chapter",
         "train,arrivals",
-        "--to",
+        "--out",
         str(destination),
         "--playlist",
-        *options,
     )
     names = [
         f"02 - The Night Train.{audio_format}",
@@ -336,11 +345,19 @@ def test_batch_only_uses_ids_and_names_and_resumes_mp3_outputs(tmp_path: Path) -
         "main,Chapter text goes here.,chapter.wav\n"
         "close,Thank you for listening.,credits.wav\n"
     )
-    args = ("batch", str(script), "--backend", "fake", "--out-dir", str(output))
-    _invoke(*args, "--only", "does-not-exist", expect=1)
+    args = (
+        "audio",
+        "batch",
+        str(script),
+        "--backend",
+        "fake",
+        "--out-dir",
+        str(output),
+    )
+    invoke_json(*args, "--only", "does-not-exist", expect=1)
     assert not output.exists()
     pair = (*args, "--format", "mp3", "--only", "credits,welcome")
-    first = _invoke(*pair)
+    first = invoke_json(*pair)
     assert [Path(item["path"]).name for item in first["artifacts"]] == [
         "intro.mp3",
         "credits.mp3",
@@ -350,19 +367,19 @@ def test_batch_only_uses_ids_and_names_and_resumes_mp3_outputs(tmp_path: Path) -
         assert inspect_audio(output / filename).codec == "mp3"
     checkpoint = output / ".yakbox-batch/mp3/credits.json"
     validate_contract("batch-checkpoint", json.loads(checkpoint.read_bytes()))
-    assert _invoke(*pair, "--resume")["reused"] == 2
+    assert invoke_json(*pair, "--resume")["reused"] == 2
     intro = output / "intro.mp3"
     previous = intro.read_bytes(), intro.stat().st_mtime_ns
-    _invoke(*args, "--format", "mp3", "--only", "main", "--resume")
+    invoke_json(*args, "--format", "mp3", "--only", "main", "--resume")
     assert (intro.read_bytes(), intro.stat().st_mtime_ns) == previous
     assert inspect_audio(output / "chapter.mp3").codec == "mp3"
-    wave_result = _invoke(*args, "--only", "welcome", "--resume")
+    wave_result = invoke_json(*args, "--only", "welcome", "--resume")
     assert wave_result["reused"] == 0
     assert inspect_audio(output / "intro.wav").codec == "pcm_s16le"
-    assert _invoke(*pair, "--resume")["reused"] == 2
+    assert invoke_json(*pair, "--resume")["reused"] == 2
     credits = output / "credits.mp3"
     before_retry = credits.stat().st_mtime_ns
-    assert _invoke(*args, "--format", "mp3", "--only", "close")["reused"] == 0
+    assert invoke_json(*args, "--format", "mp3", "--only", "close")["reused"] == 0
     assert credits.stat().st_mtime_ns > before_retry
     assert (intro.read_bytes(), intro.stat().st_mtime_ns) == previous
 
@@ -373,7 +390,8 @@ def test_clip_fades_both_edges_in_place_in_the_new_timeline(tmp_path: Path) -> N
         writer.setparams((2, 2, 8000, 1600, "NONE", "not compressed"))
         writer.writeframes(struct.pack("<hh", 1234, -2345) * 1600)
     digest = sha256_file(source)
-    _invoke(
+    invoke_json(
+        "audio",
         "clip",
         str(source),
         "--start",

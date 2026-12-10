@@ -10,6 +10,16 @@ from pathlib import Path
 import click
 
 
+def manifest_option[**P, R](function: Callable[P, R]) -> Callable[P, R]:
+    """Use the nearest project manifest unless the caller supplies a path."""
+    return click.option(
+        "--manifest",
+        type=click.Path(path_type=Path, dir_okay=False),
+        default="yakbox.toml",
+        help="Use this manifest or discover yakbox.toml in parent directories.",
+    )(function)
+
+
 def text_file_option[**P, R](function: Callable[P, R]) -> Callable[P, R]:
     """Add the shared UTF-8 file-or-stdin text source option."""
     return click.option(
@@ -47,8 +57,7 @@ def audio_output_options[**P, R](
                 "--format",
                 "output_format",
                 type=click.Choice(["wav", "mp3"]),
-                default="wav",
-                help="Select the generated audio container format.",
+                help="Select the container. Defaults to the output extension or WAV.",
             )(decorated)
         return click.option(
             "--overwrite",
@@ -57,6 +66,37 @@ def audio_output_options[**P, R](
         )(decorated)
 
     return decorate
+
+
+def resolve_audio_output(
+    destination: Path,
+    output_format: str | None,
+    *,
+    allowed: tuple[str, ...] = ("wav", "mp3"),
+) -> tuple[Path, str]:
+    """Resolve the output container before writing any audio."""
+    suffix = destination.suffix.lower().lstrip(".")
+    uses_default = (
+        click.get_current_context().get_parameter_source("out")
+        is click.core.ParameterSource.DEFAULT
+    )
+    if suffix and suffix not in allowed:
+        raise click.BadParameter(
+            f"Expected a {', '.join(allowed)} file", param_hint="--out"
+        )
+    if (
+        output_format is not None
+        and suffix
+        and suffix != output_format
+        and not uses_default
+    ):
+        raise click.BadParameter(
+            "Output extension conflicts with --format", param_hint="--out"
+        )
+    selected = output_format or suffix or allowed[0]
+    if uses_default and suffix != selected:
+        destination = destination.with_suffix(f".{selected}")
+    return destination, selected
 
 
 def timestamp_seconds(value: str, *, parameter: str) -> float:
@@ -78,3 +118,29 @@ def timestamp_seconds(value: str, *, parameter: str) -> float:
     raise click.BadParameter(
         "Enter nonnegative seconds, MM:SS, or HH:MM:SS", param_hint=parameter
     )
+
+
+def requests_json(command: click.Command, arguments: list[str]) -> bool:
+    """Recognize the output flag even if Click stops at an earlier usage error."""
+    remaining = iter(arguments)
+    for argument in remaining:
+        if argument == "--":
+            break
+        if argument == "--json":
+            return True
+        option_name, separator, _ = argument.partition("=")
+        if option_name.startswith("-"):
+            option = next(
+                (
+                    p
+                    for p in command.params
+                    if isinstance(p, click.Option) and option_name in p.opts
+                ),
+                None,
+            )
+            if option and not option.is_flag and not option.count:
+                for _index in range(option.nargs - bool(separator)):
+                    next(remaining, None)
+        elif isinstance(command, click.Group):
+            command = command.commands.get(argument, command)
+    return False

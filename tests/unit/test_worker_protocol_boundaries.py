@@ -12,18 +12,26 @@ from yakbox.speech.analysis_protocol import (
     ForcedAlignmentBatchItem,
     ForcedAlignmentManyWorkerRequest,
     ForcedAlignmentWorkerRequest,
+    UnloadWorkerRequest,
     WorkerErrorCode,
     WorkerFailure,
     WorkerItemFailure,
     WorkerItemSuccess,
+    WorkerModelLoad,
     WorkerStatus,
     WorkerSuccess,
+    encode_worker_handshake,
     encode_worker_request,
     encode_worker_response,
+    parse_worker_handshake,
     parse_worker_request,
     parse_worker_response,
 )
-from yakbox.speech.analysis_scheduler import OperationMetrics, OperationTerminalStatus
+from yakbox.speech.analysis_scheduler import (
+    OperationMetrics,
+    OperationTerminalStatus,
+    build_worker_handshake,
+)
 
 SHA_A = "a" * 64
 SHA_B = "b" * 64
@@ -264,3 +272,121 @@ def test_forced_alignment_result_roundtrips_as_an_independently_committable_item
         OperationMetrics(16000, 16000, 100, 100, 0, False, 1),
     )
     assert parse_worker_response(encode_worker_response(item)) == item
+
+
+@pytest.mark.parametrize("payload", [b"", b"[]", b"not-json", b"\xff"])
+def test_frame_readers_reject_invalid_envelopes(payload: bytes) -> None:
+    for reader in (parse_worker_request, parse_worker_handshake, parse_worker_response):
+        with pytest.raises(WorkerProtocolError):
+            reader(payload)
+
+
+@pytest.mark.parametrize(
+    ("frame", "key", "value", "message"),
+    [
+        ("request", "protocol_version", -1, "version"),
+        ("request", "operation", "unknown", "operation"),
+        ("request", "request_id", "bad id", "request_id"),
+        ("request", "timeout_milliseconds", 0, "timeout"),
+        ("handshake", "event", "status", "handshake"),
+        ("failure", "code", "unknown", "code"),
+        ("failure", "retryable", 1, "retryable"),
+        ("failure", "terminal_status", "completed", "terminal"),
+        ("success", "terminal_status", "unknown", "terminal"),
+        ("success", "terminal_status", "invalid_result", "completed"),
+        ("success", "result_type", "unknown", "result type"),
+        ("success", "event", "ack", "event"),
+        ("success", "protocol_version", -1, "version"),
+        ("success", "result", {"unexpected": True}, "result type"),
+        ("item", "result_type", "unknown", "result type"),
+    ],
+)
+def test_worker_readers_reject_inconsistent_frames(
+    frame: str, key: str, value: object, message: str
+) -> None:
+    handshake = build_worker_handshake(
+        family="whisper",
+        engines=("whisper",),
+        worker_artifact_fingerprint=SHA_A,
+        environment_lock_fingerprint=SHA_B,
+        adapter_fingerprint=SHA_A,
+    )
+    frames = {
+        "request": (encode_worker_request(_request()), parse_worker_request),
+        "handshake": (encode_worker_handshake(handshake), parse_worker_handshake),
+        "failure": (
+            encode_worker_response(
+                WorkerFailure("req", WorkerErrorCode.TIMEOUT, "timeout", True)
+            ),
+            parse_worker_response,
+        ),
+        "success": (
+            encode_worker_response(WorkerSuccess("req", None)),
+            parse_worker_response,
+        ),
+        "item": (
+            encode_worker_response(
+                WorkerItemSuccess(
+                    "req",
+                    "batch",
+                    0,
+                    SHA_A,
+                    make_forced_alignment(),
+                    OperationMetrics(0, 0, 0, 0, None, False, 0),
+                )
+            ),
+            parse_worker_response,
+        ),
+    }
+    payload, parse = frames[frame]
+    raw = json.loads(payload)
+    raw[key] = value
+    with pytest.raises(WorkerProtocolError, match=message):
+        parse(json.dumps(raw).encode())
+
+
+def test_all_frame_writers_bound_encoded_bytes(monkeypatch: pytest.MonkeyPatch) -> None:
+    handshake = build_worker_handshake(
+        family="whisper",
+        engines=("whisper",),
+        worker_artifact_fingerprint=SHA_A,
+        environment_lock_fingerprint=SHA_B,
+        adapter_fingerprint=SHA_A,
+    )
+    monkeypatch.setattr("yakbox.speech.analysis_protocol.MAXIMUM_WORKER_FRAME_BYTES", 4)
+    with pytest.raises(WorkerProtocolError, match="too large"):
+        encode_worker_response(WorkerSuccess("req", None))
+    with pytest.raises(WorkerProtocolError, match="too large"):
+        encode_worker_request(_request())
+    with pytest.raises(WorkerProtocolError, match="too large"):
+        encode_worker_handshake(handshake)
+
+
+def test_unload_preserves_target_engine() -> None:
+    request = UnloadWorkerRequest("unload-1", "parakeet")
+    assert parse_worker_request(encode_worker_request(request)) == request
+
+
+@pytest.mark.parametrize("detail", ["é" * 257, "line\ranother"])
+def test_worker_failures_require_single_line_bounded_by_utf8_bytes(detail: str) -> None:
+    with pytest.raises(WorkerProtocolError, match="detail"):
+        WorkerFailure("req", WorkerErrorCode.TIMEOUT, detail, True)
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("family", "", "environment identity"),
+        ("environment_fingerprint", "a", "fingerprint"),
+        (
+            "model_loads",
+            (WorkerModelLoad("qwen", 1), WorkerModelLoad("qwen", 2)),
+            "stable",
+        ),
+    ],
+)
+def test_status_requires_useful_environment_and_unique_load_counts(
+    field: str, value: object, message: str
+) -> None:
+    with pytest.raises(WorkerProtocolError, match=message):
+        replace(_status(), **{field: value})

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import wave
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -281,3 +282,26 @@ def test_approved_take_requires_independent_recognition_and_forced_timing(
             SHA_C,
             verification,
         )
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("take", 0),
+        ("end_frame", 0),
+        ("base_audio_digest", "bad"),
+        ("recognition_engines", ("qwen", "qwen")),
+        ("recognition_engines", ("whisper",)),
+        ("replacement_digest", SHA_A),
+    ],
+)
+def test_replacement_requires_valid_interval_and_bound_verification(
+    tmp_path: Path, field: str, value: object
+) -> None:
+    base = tmp_path / "base.wav"
+    take = tmp_path / "take.wav"
+    _write_wav(base, frames=300, frequency=120)
+    _write_wav(take, frames=100, frequency=200)
+    approved = _approval("repair", base, take, start=5, end=105, chunk_id="first")
+    with pytest.raises(ValidationError):
+        replace(approved, **{field: value})

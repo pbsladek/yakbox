@@ -10,6 +10,7 @@ from typing import NoReturn
 
 import click
 
+from yakbox._files import safe_child
 from yakbox.audiobook.build import prepare_build
 from yakbox.audiobook.build_queue import (
     BuildQueue,
@@ -21,6 +22,8 @@ from yakbox.audiobook.build_queue import (
 )
 from yakbox.audiobook.manifest import load_manifest
 from yakbox.audiobook.time_estimate import BuildTimeEstimate
+from yakbox.cli_completion import discover_manifest
+from yakbox.cli_options import manifest_option
 from yakbox.errors import YakboxError, stable_error_code
 
 
@@ -34,14 +37,12 @@ def register_queue_commands(
     @click.option(
         "--file",
         type=click.Path(dir_okay=False, path_type=Path),
-        default=".yakbox/queue.json",
-        show_default=True,
-        help="Use this persistent queue file.",
+        help="Use this file instead of the project's .yakbox/queue.json.",
     )
     @click.pass_context
-    def queue(ctx: click.Context, file: Path) -> None:
+    def queue(ctx: click.Context, file: Path | None) -> None:
         """Queue and resume book builds one chapter at a time."""
-        ctx.meta["queue_file"] = file.resolve()
+        ctx.meta["queue_file"] = file
 
     def dispatch(operation: Callable[[Path], BuildQueue]) -> None:
         try:
@@ -50,9 +51,7 @@ def register_queue_commands(
             fail(error)
 
     @queue.command("add")
-    @click.argument(
-        "manifest", type=click.Path(exists=True, dir_okay=False, path_type=Path)
-    )
+    @manifest_option
     @click.option("--target", default="default", help="Build this named target.")
     @click.option("--chapter", help="Queue only these chapters.")
     def add(manifest: Path, target: str, chapter: str | None) -> None:
@@ -90,7 +89,11 @@ def register_queue_commands(
 
 
 def _queue_path() -> Path:
-    return Path(click.get_current_context().meta["queue_file"])
+    file = click.get_current_context().meta["queue_file"]
+    if file is not None:
+        return Path(file).expanduser().resolve()
+    root = discover_manifest(Path.cwd()).parent
+    return safe_child(root, root / ".yakbox" / "queue.json")
 
 
 def _show_queue(
@@ -103,13 +106,13 @@ def _show_queue(
         f"{job.id}  {job.status}  {job.target}  {job.manifest}" for job in state.jobs
     ]
     header = "Queue paused" if state.paused else "Queue ready"
-    data = state.to_dict()
+    data = {**state.to_dict(), "queue_file": str(_queue_path())}
     if estimate:
         estimates, total = _queue_estimates(state)
         data["job_time_estimates"] = estimates
         data["time_estimate"] = total.to_dict()
         rows.append(total.summary())
-    emit(data, "\n".join((header, *rows)))
+    emit(data, "\n".join((f"{header} · {_queue_path()}", *rows)))
 
 
 def _queue_estimates(

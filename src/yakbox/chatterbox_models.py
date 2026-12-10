@@ -5,13 +5,15 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-import tomllib
-from datetime import datetime, timedelta
 from pathlib import Path
-from typing import cast
 
-from yakbox._files import atomic_write_bytes, safe_child, sha256_file
-from yakbox.contracts import runtime_metadata, schema_uri
+from yakbox._files import atomic_write_bytes, read_toml, safe_child, sha256_file
+from yakbox.contracts import (
+    is_schema_version,
+    is_timestamp,
+    runtime_metadata,
+    schema_uri,
+)
 from yakbox.errors import ModelIntegrityError, ValidationError
 
 RECORD_NAME = "yakbox-chatterbox-model.toml"
@@ -67,7 +69,7 @@ def _files(root: Path) -> dict[str, Path]:
     files: dict[str, Path] = {}
     for path in sorted(root.rglob("*")):
         if ".cache" in path.relative_to(root).parts:
-            continue  # Hugging Face's local download bookkeeping is not model data.
+            continue  # Hub download metadata can change independently of the model.
         if path.is_symlink():
             raise ModelIntegrityError("Model snapshot must not contain symlinks")
         if not path.is_file() or path.name == RECORD_NAME:
@@ -173,17 +175,11 @@ def _validate_header(value: dict[str, object]) -> None:
     if (
         set(value) != required
         or value.get("$schema") != schema_uri("chatterbox-model")
-        or type(value.get("schema_version")) is not int
-        or value["schema_version"] != 1
+        or not is_schema_version(value.get("schema_version"))
     ):
         raise ModelIntegrityError("Unsupported Chatterbox snapshot record")
     version, timestamp = value.get("yakbox_version"), value.get("timestamp")
-    if (
-        not isinstance(version, str)
-        or not version
-        or not isinstance(timestamp, str)
-        or datetime.fromisoformat(timestamp).utcoffset() != timedelta(0)
-    ):
+    if not isinstance(version, str) or not version or not is_timestamp(timestamp):
         raise ModelIntegrityError("Invalid Chatterbox snapshot envelope")
 
 
@@ -207,6 +203,10 @@ def record_snapshot(
     root = directory.resolve()
     files = _files(root)
     _required(files, variant)
+    entries = [
+        {"path": name, "sha256": sha256_file(path), "size": path.stat().st_size}
+        for name, path in files.items()
+    ]
     value = {
         **runtime_metadata("chatterbox-model"),
         "variant": variant,
@@ -214,10 +214,7 @@ def record_snapshot(
         "revision": revision,
         "license": license_id,
         "source_url": f"https://huggingface.co/{repository}/tree/{revision}",
-        "files": [
-            {"path": name, "sha256": sha256_file(path), "size": path.stat().st_size}
-            for name, path in files.items()
-        ],
+        "files": entries,
     }
     value["fingerprint"] = _identity(value)
     text = (
@@ -228,7 +225,7 @@ def record_snapshot(
         )
         + "\n"
     )
-    for item in cast(list[dict[str, object]], value["files"]):
+    for item in entries:
         text += (
             "\n[[files]]\n"
             + "\n".join(f"{key} = {json.dumps(entry)}" for key, entry in item.items())
@@ -247,9 +244,7 @@ def verify_snapshot(
     """Verify every recorded file and its immutable identity before local loading."""
     root = directory.resolve()
     try:
-        value = tomllib.loads(
-            safe_child(root, root / RECORD_NAME).read_text(encoding="utf-8")
-        )
+        value = read_toml(safe_child(root, root / RECORD_NAME))
         _validate_header(value)
         revision = value.get("revision")
         repository = value.get("repository")

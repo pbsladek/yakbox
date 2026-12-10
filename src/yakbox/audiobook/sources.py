@@ -13,8 +13,9 @@ from typing import cast
 from markdown_it import MarkdownIt
 from markdown_it.token import Token
 
+from yakbox._files import read_toml
 from yakbox.audiobook.manifest import AudiobookManifest
-from yakbox.contracts import schema_uri
+from yakbox.contracts import is_schema_version, schema_uri
 from yakbox.errors import ValidationError
 from yakbox.speech.chunking import (
     CHATTERBOX_CHUNK_CHARACTERS,
@@ -640,8 +641,13 @@ def _heading_identity(heading: str) -> tuple[str, str | None]:
     match = re.fullmatch(r"(.*?)\s*\{#([^{}]*)\}", heading)
     if match is None:
         return heading, None
-    title, chapter_id = match.groups()
-    if not title or not re.fullmatch(r"[a-z][a-z0-9_-]{0,79}", chapter_id):
+    title, chapter_id = match.group(1), match.group(2)
+    if not (
+        isinstance(title, str)
+        and title
+        and isinstance(chapter_id, str)
+        and re.fullmatch(r"[a-z][a-z0-9_-]{0,79}", chapter_id)
+    ):
         raise ValidationError(
             "A chapter ID must start with a lowercase letter and use up to 80 "
             "lowercase letters, digits, underscores or hyphens"
@@ -1378,12 +1384,12 @@ def _load_pronunciations(path: Path | None) -> tuple[Pronunciation, ...]:
     if path is None:
         return ()
     try:
-        raw = tomllib.loads(path.read_text(encoding="utf-8"))
+        raw = read_toml(path)
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
         raise ValidationError(
             f"Cannot read pronunciation file {path}: {error}"
         ) from error
-    if type(raw.get("schema_version")) is not int or raw["schema_version"] != 1:
+    if not is_schema_version(raw.get("schema_version")):
         raise ValidationError("Pronunciation file requires schema_version = 1")
     unknown_root = set(raw) - {"schema_version", "terms"}
     if unknown_root:
@@ -1454,14 +1460,14 @@ def _load_dialogue_routes(
 
 def _read_dialogue_routes(path: Path) -> dict[str, object]:
     try:
-        raw = tomllib.loads(path.read_text(encoding="utf-8"))
+        raw = read_toml(path)
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
         raise ValidationError(f"Cannot read dialogue routes {path}: {error}") from error
     if raw.get("$schema") != schema_uri("dialogue-routes"):
         raise ValidationError(
             f'dialogue routes require "$schema" = "{schema_uri("dialogue-routes")}"'
         )
-    if type(raw.get("schema_version")) is not int or raw["schema_version"] != 1:
+    if not is_schema_version(raw.get("schema_version")):
         raise ValidationError("Dialogue routes require schema_version = 1")
     unknown = set(raw) - {"$schema", "schema_version", "routes"}
     if unknown:

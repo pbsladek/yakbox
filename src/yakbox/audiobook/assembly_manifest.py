@@ -45,7 +45,7 @@ class AssemblyChunk:
 
     def to_dict(self) -> dict[str, object]:
         """Serialize one timeline entry without including manuscript text."""
-        value = asdict(self)
+        value = asdict(self, dict_factory=dict[str, object])
         value["source"] = {
             "path": value.pop("source_path"),
             "start_line": value.pop("source_start_line"),
@@ -290,7 +290,7 @@ def refresh_reused_sources(
     try:
         timeline = _read_assembly_manifest(path)
     except ValidationError:
-        return  # Cached narration remains usable when diagnostics are unavailable.
+        return  # Invalid timeline metadata does not invalidate cached audio.
     if (
         timeline.get("raw_sha256") != raw_digest
         or timeline.get("synthesis_fingerprint") != fingerprint

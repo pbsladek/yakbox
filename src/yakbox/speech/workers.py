@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import TextIO, cast
 
 from yakbox._files import atomic_write_json
+from yakbox.contracts import is_schema_version, is_string_dict
 from yakbox.errors import BackendUnavailableError, BuildError, ValidationError
 from yakbox.speech.accelerator import AcceleratorLease, accelerator_operation
 from yakbox.speech.artifact_codec import decode_artifact as _artifact_from_result
@@ -373,7 +374,7 @@ class IsolatedLocalSpeechService:
             value = json.loads(line)
         except (UnicodeDecodeError, json.JSONDecodeError) as error:
             raise BuildError("Invalid local worker protocol response") from error
-        if not isinstance(value, dict):
+        if not is_string_dict(value):
             raise BuildError("Invalid local worker protocol response")
         if value.get("protocol_version") != WORKER_PROTOCOL_VERSION:
             raise BuildError("Unsupported local worker protocol response")
@@ -565,7 +566,7 @@ def _read_request(path: Path) -> LocalWorkerRequest:
 
 
 def _request_from_raw(raw: dict[str, object]) -> LocalWorkerRequest:
-    if raw.get("schema_version") != 1:
+    if not is_schema_version(raw.get("schema_version")):
         raise ValidationError("Unsupported local worker request")
     if raw.get("operation") != "synthesize_many":
         raise ValidationError("Unsupported local worker operation")
@@ -612,12 +613,17 @@ def _read_results(path: Path) -> tuple[dict[str, object], ...]:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as error:
         raise BuildError(f"Invalid local worker result: {error}") from error
-    if not isinstance(raw, dict) or raw.get("schema_version") != 1:
+    if not isinstance(raw, dict) or not is_schema_version(raw.get("schema_version")):
         raise BuildError("Unsupported local worker result")
     items = raw.get("items")
-    if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
+    if not isinstance(items, list):
         raise BuildError("Local worker result items are invalid")
-    return tuple(items)
+    result: list[dict[str, object]] = []
+    for item in items:
+        if not is_string_dict(item):
+            raise BuildError("Local worker result items are invalid")
+        result.append(item)
+    return tuple(result)
 
 
 def _int_or_none(value: object) -> int | None:

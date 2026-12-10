@@ -4,7 +4,10 @@ from collections.abc import Callable
 
 import pytest
 from jsonschema import Draft202012Validator, ValidationError
+from tests.schema_helpers import validate_contract
 
+from yakbox.audiobook.build_queue import BuildQueue
+from yakbox.contracts import runtime_metadata
 from yakbox.schemas import load_schema, schema_names
 
 
@@ -44,7 +47,7 @@ def test_cli_output_schema_rejects_contract_violations(
     mutation(value)
 
     with pytest.raises(ValidationError):
-        Draft202012Validator(load_schema("cli-output")).validate(value)
+        validate_contract("cli-output", value)
 
 
 def test_cli_error_shape_requires_stable_code_and_message() -> None:
@@ -60,7 +63,7 @@ def test_cli_error_shape_requires_stable_code_and_message() -> None:
     }
 
     with pytest.raises(ValidationError):
-        Draft202012Validator(load_schema("cli-output")).validate(value)
+        validate_contract("cli-output", value)
 
 
 @pytest.mark.parametrize(
@@ -73,10 +76,42 @@ def test_completion_schema_rejects_invalid_payloads(data: dict[str, object]) -> 
         "schema_version": 1,
         "yakbox_version": "0.2.2",
         "timestamp": "2026-10-14T00:00:00+00:00",
-        "command": "completion",
+        "command": "setup completion",
         "status": "ok",
         "exit_code": 0,
         "data": data,
     }
     with pytest.raises(ValidationError):
-        Draft202012Validator(load_schema("cli-output")).validate(value)
+        validate_contract("cli-output", value)
+
+
+def test_declared_payload_schema_checks_timestamps_inside_cli_output() -> None:
+    data = {**BuildQueue().to_dict(), "timestamp": "2026-12-06T12:34:56Z"}
+    envelope = {
+        **runtime_metadata("cli-output"),
+        "command": "queue list",
+        "status": "ok",
+        "exit_code": 0,
+        "data": data,
+    }
+    validate_contract("cli-output", envelope)
+    data["timestamp"] = "yesterday"
+    with pytest.raises(ValidationError, match="date-time"):
+        validate_contract("cli-output", envelope)
+
+
+def test_model_source_url_must_be_a_well_formed_uri() -> None:
+    model = {
+        **runtime_metadata("chatterbox-model"),
+        "variant": "original",
+        "repository": "org/model",
+        "revision": "a" * 40,
+        "license": "MIT",
+        "source_url": "https://huggingface.co/org/model",
+        "fingerprint": "b" * 64,
+        "files": [{"path": "model.safetensors", "size": 1, "sha256": "c" * 64}],
+    }
+    validate_contract("chatterbox-model", model)
+    model["source_url"] = "https://huggingface.co/org/bad path"
+    with pytest.raises(ValidationError, match="uri"):
+        validate_contract("chatterbox-model", model)

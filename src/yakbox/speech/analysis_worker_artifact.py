@@ -136,7 +136,7 @@ def _source_entries() -> dict[str, bytes]:
         f"yakbox/{name}": (package_root / name).read_bytes() for name in _WORKER_MODULES
     }
     entries["yakbox/__init__.py"] = (package_root / "__init__.py").read_bytes()
-    # Keep package initializers deliberately inert in the isolated artifact.
+    # The regular speech initializer imports modules outside the worker archive.
     entries["yakbox/speech/__init__.py"] = b'"""Isolated analysis worker."""\n'
     entries["__main__.py"] = _MAIN
     return entries

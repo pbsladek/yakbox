@@ -5,9 +5,9 @@ Build the project once, then edit only the text under `# Second Stop`:
 ```console
 yakbox build
 yakbox plan
-yakbox explain --chapter 0002
-yakbox build --dry-run --chapter 0002
-yakbox build --missing --max-chapters 1
+yakbox project explain --chapter 0002
+yakbox plan --chapter 0002
+yakbox build --select missing --limit 1
 ```
 
 Only the changed chapter and its dependent mastering, MP3, and inspection

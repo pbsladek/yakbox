@@ -23,6 +23,14 @@ Release PRs use Google's Apache-2.0-licensed
 pinned to the v5.0.0 commit. It runs in GitHub Actions; its source is not vendored
 or included as a Yakbox runtime dependency.
 
+Development type checks use the Apache-2.0 [types-regex stubs](https://pypi.org/project/types-regex/).
+
+Parallel test runs use the MIT-licensed [pytest-xdist](https://pypi.org/project/pytest-xdist/3.8.0/)
+and [execnet](https://pypi.org/project/execnet/2.1.2/).
+
+Contract tests use the MIT-licensed `rfc3339-validator`, `rfc3986-validator`,
+and `six` packages to validate timestamps and URIs.
+
 The release metadata checker uses Apache-2.0 Twine, Readme Renderer,
 Requests Toolbelt, `id`, and `rfc3986`, plus MIT `nh3`. These are development
 dependencies and are not vendored in Yakbox. Docutils is also used by the
@@ -95,7 +103,7 @@ use.
 The Apple Silicon `alignment` extra uses MIT-licensed MLX Whisper and OpenAI
 Whisper software. Its default model is `mlx-community/whisper-large-v3-turbo`,
 an MLX conversion of Whisper Large-v3-Turbo, pinned by immutable revision in the default
-manifest parser. `yakbox whisper models install` downloads model files to a
+manifest parser. `yakbox setup models whisper install` downloads model files to a
 user cache; builds never download them. They are not part of
 Yakbox distributions. Treat a custom model as a separate licensing review even
 when its loader code is MIT-licensed.

@@ -94,3 +94,62 @@ def test_loaded_attestation_rejects_unknown_fields_and_changed_fingerprint(
 
     with pytest.raises(ValidationError, match="fields"):
         load_independent_evidence(output)
+
+
+@pytest.mark.parametrize(
+    "xml,message",
+    [
+        ("<invalid", "Cannot read"),
+        ("<other/>", "root"),
+        ("<testsuites/>", "no test suites"),
+        ("<!DOCTYPE root><testsuite/>", "XML declarations"),
+        ('<testsuite tests="-1"/>', "negative"),
+        ('<testsuite tests="many"/>', "count is invalid"),
+    ],
+)
+def test_junit_attestation_rejects_malformed_input(
+    tmp_path: Path, xml: str, message: str
+) -> None:
+    report = tmp_path / "report.xml"
+    report.write_text(xml)
+    with pytest.raises(ValidationError, match=message):
+        attest_pytest_junit(
+            report,
+            kind=CutoverEvidenceKind.AUTOMATED_TESTS,
+            execution_class_fingerprint=SHA_A,
+            subjects=(EvidenceSubject("source.tree", SHA_B),),
+        )
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("schema_version", True),
+        ("timestamp", "yesterday"),
+        ("passed", 1),
+        ("subjects", [None]),
+        ("kind", "unknown"),
+        ("producer", False),
+        ("execution_class_fingerprint", "invalid"),
+        ("fingerprint", "f" * 64),
+        ("subjects", []),
+        ("issues", [42]),
+    ],
+)
+def test_stored_attestation_rejects_corrupt_evidence(
+    tmp_path: Path, field: str, value: object
+) -> None:
+    report = tmp_path / "report.xml"
+    _junit(report)
+    evidence = attest_pytest_junit(
+        report,
+        kind=CutoverEvidenceKind.AUTOMATED_TESTS,
+        execution_class_fingerprint=SHA_A,
+        subjects=(EvidenceSubject("source.tree", SHA_B),),
+    )
+    document = evidence.to_dict()
+    document[field] = value
+    path = tmp_path / "evidence.json"
+    path.write_text(json.dumps(document))
+    with pytest.raises(ValidationError):
+        load_independent_evidence(path)

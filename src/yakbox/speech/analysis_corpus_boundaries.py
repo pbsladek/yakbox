@@ -6,12 +6,16 @@ import json
 import re
 from collections import defaultdict
 from dataclasses import dataclass
-from datetime import datetime, timedelta
 from pathlib import Path
 from typing import cast
 
 from yakbox._files import atomic_write_json
-from yakbox.contracts import runtime_metadata, schema_uri
+from yakbox.contracts import (
+    is_schema_version,
+    is_timestamp,
+    runtime_metadata,
+    schema_uri,
+)
 from yakbox.errors import ValidationError
 from yakbox.speech.analysis_corpus_partition import (
     CorpusPartitionAssignment,
@@ -591,9 +595,9 @@ def _approved_authoring_metadata(
 ) -> bool:
     return (
         raw.get("$schema") == schema_uri("speech-corpus-boundary-authoring")
-        and raw.get("schema_version") == 1
+        and is_schema_version(raw.get("schema_version"))
         and isinstance(raw.get("yakbox_version"), str)
-        and _utc_timestamp(raw.get("timestamp"))
+        and is_timestamp(raw.get("timestamp"))
         and raw.get("review_status") == "approved"
         and raw.get("transcript_truth_fingerprint") == transcripts.fingerprint
         and raw.get("partition_fingerprint") == partition.fingerprint
@@ -682,16 +686,6 @@ def _integer(raw: dict[str, object], key: str) -> int:
     if not isinstance(value, int) or isinstance(value, bool):
         raise ValidationError(f"Corpus boundary {key} must be an integer")
     return value
-
-
-def _utc_timestamp(value: object) -> bool:
-    if not isinstance(value, str):
-        return False
-    try:
-        parsed = datetime.fromisoformat(value)
-    except ValueError:
-        return False
-    return parsed.utcoffset() == timedelta(0)
 
 
 def _require_sha256(value: str, label: str) -> None:

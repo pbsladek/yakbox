@@ -6,12 +6,11 @@ import wave
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, cast
 from zipfile import ZipFile
 
 import pytest
-from click.testing import CliRunner
 from tests.schema_helpers import validate_contract
+from tests.support.cli import invoke_json
 
 from yakbox.audiobook import backend, build, build_queue
 from yakbox.audiobook.backend import BuildSpeechSession
@@ -21,18 +20,9 @@ from yakbox.audiobook.build import (
     PreparedBuild,
     execute_prepared,
 )
-from yakbox.cli import main
 from yakbox.errors import BuildError
 from yakbox.speech import SpeechArtifact, TextToSpeechService
 from yakbox.speech.services import FakeSpeechService
-
-
-def _invoke(*args: str, expect: int = 0) -> dict[str, Any]:
-    result = CliRunner().invoke(main, ["--json", *args])
-    assert result.exit_code == expect, result.output or result.exception
-    payload = json.loads(result.output)
-    validate_contract("cli-output", payload)
-    return cast(dict[str, Any], payload.get("error", payload.get("data")))
 
 
 def _archive(path: Path, entries: dict[str, str]) -> None:
@@ -126,7 +116,9 @@ def test_init_imports_editable_chapters_and_book_metadata(
 ) -> None:
     manuscript = tmp_path / f"train.{kind}"
     (_epub if kind == "epub" else _docx)(manuscript)
-    created = _invoke("init", str(tmp_path / "book"), "--source", str(manuscript))
+    created = invoke_json(
+        "init", "--demo", str(tmp_path / "book"), "--source", str(manuscript)
+    )
     manifest = Path(created["manifest"])
     book = tomllib.loads(manifest.read_text())["book"]
     assert (book["title"], book["author"], book["language"]) == (
@@ -137,15 +129,19 @@ def test_init_imports_editable_chapters_and_book_metadata(
     editable = Path(created["source"])
     assert editable.suffix == ".md"
     assert "One fine morning" in editable.read_text().replace("\\.", ".")
-    initial = _invoke("chapters", str(manifest))["chapters"]
+    initial = invoke_json("project", "chapters", "--manifest", str(manifest))[
+        "chapters"
+    ]
     assert [chapter["title"] for chapter in initial] == ["Opening", "Arrival"]
     editable.write_text(editable.read_text().replace("# Opening ", "# New Opening "))
-    renamed = _invoke("chapters", str(manifest))["chapters"]
+    renamed = invoke_json("project", "chapters", "--manifest", str(manifest))[
+        "chapters"
+    ]
     assert renamed[0]["title"] == "New Opening"
     assert [chapter["id"] for chapter in initial] == [
         chapter["id"] for chapter in renamed
     ]
-    _invoke("build", str(manifest), "--through", "synthesize")
+    invoke_json("build", "--manifest", str(manifest), "--through", "synthesize")
 
 
 def test_init_rejects_external_epub_entities_before_writing(tmp_path: Path) -> None:
@@ -160,7 +156,9 @@ def test_init_rejects_external_epub_entities_before_writing(tmp_path: Path) -> N
         },
     )
     destination = tmp_path / "book"
-    failure = _invoke("init", str(destination), "--source", str(manuscript), expect=1)
+    failure = invoke_json(
+        "init", "--demo", str(destination), "--source", str(manuscript), expect=1
+    )
     assert "unsupported document type" in failure["message"]
     assert not destination.exists()
 
@@ -176,10 +174,10 @@ def test_persistent_queue_pauses_after_chapter_and_continues_from_disk(
     queue = book_workspace / "queue.json"
     manifest = book_workspace / "yakbox.toml"
     args = ("queue", "--file", str(queue))
-    _invoke(*args, "add", str(manifest))
-    other = _invoke("init", str(book_workspace / "next"))
-    _invoke(*args, "add", other["manifest"], "--chapter", "1")
-    execute = build_queue._execute_prepared_locked
+    invoke_json(*args, "add", "--manifest", str(manifest))
+    other = invoke_json("init", "--demo", str(book_workspace / "next"))
+    invoke_json(*args, "add", "--manifest", other["manifest"], "--chapter", "1")
+    execute = PreparedBuild.execute_locked
     observed: list[str] = []
     opens = 0
 
@@ -219,15 +217,15 @@ def test_persistent_queue_pauses_after_chapter_and_continues_from_disk(
             build_queue.pause_queue(queue)
         return result
 
-    monkeypatch.setattr(build_queue, "_execute_prepared_locked", pause_after_one)
-    first = _invoke(*args, "run")
+    monkeypatch.setattr(PreparedBuild, "execute_locked", pause_after_one)
+    first = invoke_json(*args, "run")
     validate_contract("audiobook-build-queue", json.loads(queue.read_bytes()))
     assert first["paused"] and first["jobs"][0]["completed_chapters"] == ["one"]
     assert first["jobs"][1]["status"] == "queued"
     assert observed == ["one"]
     assert opens == 1
-    _invoke(*args, "resume")
-    final = _invoke(*args, "run")
+    invoke_json(*args, "resume")
+    final = invoke_json(*args, "run")
     assert not final["paused"]
     assert [job["status"] for job in final["jobs"]] == ["complete", "complete"]
     assert final["jobs"][0]["completed_chapters"] == ["one", "two", "three"]
@@ -246,7 +244,9 @@ def test_epub_import_keeps_container_text_and_line_breaks(tmp_path: Path) -> Non
         "<p>First line.<br/>Second line.</p>Text after the paragraph.</body></html>"
     )
     _archive(manuscript, entries)
-    result = _invoke("init", str(tmp_path / "book"), "--source", str(manuscript))
+    result = invoke_json(
+        "init", "--demo", str(tmp_path / "book"), "--source", str(manuscript)
+    )
     text = Path(result["source"]).read_text().replace(r"\.", ".")
     assert "Prose in a container." in text
     assert "First line. Second line." in text
@@ -270,8 +270,12 @@ def test_docx_import_preserves_inherited_heading_styles(tmp_path: Path) -> None:
         'w:val="Heading1"', 'w:val="BookHeading"'
     )
     _archive(manuscript, entries)
-    result = _invoke("init", str(tmp_path / "book"), "--source", str(manuscript))
-    titles = _invoke("chapters", result["manifest"])["chapters"]
+    result = invoke_json(
+        "init", "--demo", str(tmp_path / "book"), "--source", str(manuscript)
+    )
+    titles = invoke_json("project", "chapters", "--manifest", result["manifest"])[
+        "chapters"
+    ]
     assert [chapter["title"] for chapter in titles] == ["Opening", "Arrival"]
 
 
@@ -295,10 +299,10 @@ def test_queue_checks_the_storage_budget_for_all_pending_chapters(
         intro.setparams((1, 2, 16_000, 80_000, "NONE", ""))
         intro.writeframes(bytes(160_000))
     args = ("queue", "--file", str(book_workspace / "queue.json"))
-    _invoke(*args, "add", str(manifest))
+    invoke_json(*args, "add", "--manifest", str(manifest))
 
-    assert "target storage budget" in _invoke(*args, "run", expect=1)["message"]
-    [job] = _invoke(*args, "list")["jobs"]
+    assert "target storage budget" in invoke_json(*args, "run", expect=1)["message"]
+    [job] = invoke_json(*args, "list")["jobs"]
     assert job["status"] == "failed"
     assert not job["completed_chapters"]
     assert not (book_workspace / "build/yakbox/raw").exists()
@@ -330,13 +334,13 @@ def test_queue_indexes_history_once_per_job(
 
     monkeypatch.setattr(build, "_load_json_object", count_reads)
     args = ("queue", "--file", str(book_workspace / "queue.json"))
-    _invoke(*args, "add", str(manifest))
-    [first] = _invoke(*args, "run")["jobs"]
+    invoke_json(*args, "add", "--manifest", str(manifest))
+    [first] = invoke_json(*args, "run")["jobs"]
     assert len(first["completed_chapters"]) == chapters
     assert reads == 0
 
-    _invoke(*args, "add", str(manifest))
-    _, second = _invoke(*args, "run")["jobs"]
+    invoke_json(*args, "add", "--manifest", str(manifest))
+    _, second = invoke_json(*args, "run")["jobs"]
     assert len(second["completed_chapters"]) == chapters
     assert 0 < reads <= chapters * 3
 
@@ -350,14 +354,27 @@ def test_queue_history_index_finds_a_failed_chapters_run(
     async def fail_synthesis(*_args: object, **_kwargs: object) -> SpeechArtifact:
         raise BuildError("injected failure")
 
-    _invoke(*args, "add", str(manifest))
+    invoke_json(*args, "add", "--manifest", str(manifest))
     with monkeypatch.context() as patched:
         patched.setattr(FakeSpeechService, "synthesize_to_file", fail_synthesis)
-        _invoke(*args, "run", expect=1)
+        invoke_json(*args, "run", expect=1)
     [attempt] = (book_workspace / ".yakbox/runs").iterdir()
 
-    _invoke(*args, "resume")
-    [job] = _invoke(*args, "run")["jobs"]
+    invoke_json(*args, "resume")
+    [job] = invoke_json(*args, "run")["jobs"]
     assert job["status"] == "complete"
     assert list(attempt.parent.iterdir()) == [attempt]
     assert json.loads((attempt / "run.json").read_bytes())["resumed"] is True
+
+
+def test_pause_refuses_to_overwrite_an_invalid_checkpoint(book_workspace: Path) -> None:
+    path = book_workspace / "queue.json"
+    args = ("queue", "--file", str(path))
+    invoke_json(*args, "add", "--manifest", str(book_workspace / "yakbox.toml"))
+    checkpoint = json.loads(path.read_bytes())
+    checkpoint["jobs"][0]["completed_chapters"] = ["first", "first"]
+    damaged = json.dumps(checkpoint).encode()
+    path.write_bytes(damaged)
+    error = invoke_json(*args, "pause", expect=1)
+    assert error["code"] == "validation_error"
+    assert path.read_bytes() == damaged

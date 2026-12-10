@@ -176,7 +176,7 @@ class IsolatedAnalysisWorker:
         self.calibration_fingerprint = calibration_fingerprint
         self.worker_artifact_digest = worker_artifact_digest
         self.lock_digest = lock_digest
-        # Resolving a venv symlink would discard its installed packages.
+        # Resolving the venv symlink would select the base interpreter.
         self.python_executable = (python_executable or Path(sys.executable)).absolute()
         self.worker_artifact_path = (
             worker_artifact_path.absolute()
@@ -185,6 +185,9 @@ class IsolatedAnalysisWorker:
         )
         self.environment = _offline_environment(environment or os.environ)
         self._process: asyncio.subprocess.Process | None = None
+        self._lifecycle_lock = asyncio.Lock()
+        self._startup: asyncio.Task[asyncio.subprocess.Process] | None = None
+        self._startup_waiters = 0
         self._request_lock = asyncio.Lock()
         self._write_lock = asyncio.Lock()
         self._idle = asyncio.Event()
@@ -425,36 +428,44 @@ class IsolatedAnalysisWorker:
         await self._idle.wait()
 
     async def close(self) -> None:
-        process = self._process
-        if process is None or process.returncode is not None:
-            await self._terminate()
-            return
-        if self._active_request_id is not None:
-            await self._terminate()
-            return
-        request = ShutdownWorkerRequest(f"shutdown-{self._generation}")
-        try:
-            response = await asyncio.wait_for(
-                self._exchange(request),
-                timeout=_GRACEFUL_SHUTDOWN_SECONDS,
-            )
-            if not isinstance(response, WorkerSuccess) or response.result is not None:
-                raise WorkerProtocolError(
-                    "Analysis worker graceful shutdown response is invalid"
-                )
-            await asyncio.wait_for(
-                process.wait(),
-                timeout=_GRACEFUL_SHUTDOWN_SECONDS,
-            )
-        except EOFError, BrokenPipeError, TimeoutError, WorkerProtocolError:
-            await self._terminate()
-            return
-        if self._process is process:
-            self._process = None
-            self._handshake = None
+        async with self._lifecycle_lock:
+            await self._cancel_startup()
+            process = self._process
+            if process is None:
+                return
+            if process.returncode is not None or self._active_request_id is not None:
+                if self._active_request_id is not None:
+                    self._cancelled_request_ids.add(self._active_request_id)
+                await self._reap_process()
+                return
+            try:
+                async with asyncio.timeout(_GRACEFUL_SHUTDOWN_SECONDS):
+                    request = ShutdownWorkerRequest(f"shutdown-{self._generation}")
+                    response = await self._exchange_on(process, request)
+                    if (
+                        not isinstance(response, WorkerSuccess)
+                        or response.result is not None
+                    ):
+                        raise WorkerProtocolError("Invalid shutdown response")
+                    await process.wait()
+            except (
+                EOFError,
+                BrokenPipeError,
+                ConnectionResetError,
+                TimeoutError,
+                WorkerProtocolError,
+            ):
+                pass
+            finally:
+                await self._reap_process()
 
     async def _exchange(self, request: AnalysisWorkerRequest) -> AnalysisWorkerResponse:
         process = await self._ensure_process()
+        return await self._exchange_on(process, request)
+
+    async def _exchange_on(
+        self, process: asyncio.subprocess.Process, request: AnalysisWorkerRequest
+    ) -> AnalysisWorkerResponse:
         if process.stdin is None or process.stdout is None:
             raise WorkerProtocolError("Analysis worker pipes are unavailable")
         async with self._write_lock:
@@ -491,9 +502,32 @@ class IsolatedAnalysisWorker:
         return parse_worker_response(frame[:-1])
 
     async def _ensure_process(self) -> asyncio.subprocess.Process:
-        process = self._process
-        if process is not None and process.returncode is None:
-            return process
+        async with self._lifecycle_lock:
+            startup = self._startup
+            if startup is None:
+                process = self._process
+                if process is not None and process.returncode is None:
+                    return process
+                startup = asyncio.create_task(self._start_process())
+                self._startup = startup
+                self._startup_waiters = 0
+            self._startup_waiters += 1
+        try:
+            return await asyncio.shield(startup)
+        finally:
+            async with self._lifecycle_lock:
+                if self._startup is startup:
+                    self._startup_waiters -= 1
+                    if self._startup_waiters == 0:
+                        await self._cancel_startup()
+
+    async def _cancel_startup(self) -> None:
+        startup, self._startup = self._startup, None
+        if startup is not None:
+            startup.cancel()
+            await asyncio.gather(startup, return_exceptions=True)
+
+    async def _start_process(self) -> asyncio.subprocess.Process:
         self.audio_root.mkdir(parents=True, exist_ok=True)
         self.model_root.mkdir(parents=True, exist_ok=True)
         worker_entrypoint = self._worker_entrypoint()
@@ -525,20 +559,25 @@ class IsolatedAnalysisWorker:
             limit=MAXIMUM_WORKER_FRAME_BYTES + 2,
         )
         self._generation += 1
-        if self._process.stdout is None:
-            await self._terminate()
+        try:
+            self._handshake = await self._read_handshake(self._process)
+            return self._process
+        except BaseException:
+            await self._reap_process()
+            raise
+
+    async def _read_handshake(
+        self, process: asyncio.subprocess.Process
+    ) -> WorkerHandshake:
+        if process.stdout is None:
             raise WorkerProtocolError("Analysis worker handshake pipe is unavailable")
         try:
-            frame = await self._process.stdout.readuntil(b"\n")
+            frame = await process.stdout.readuntil(b"\n")
             actual = parse_worker_handshake(frame[:-1])
         except (asyncio.IncompleteReadError, asyncio.LimitOverrunError) as error:
-            await self._terminate()
             raise WorkerProtocolError(
                 "Analysis worker handshake is incomplete"
             ) from error
-        except WorkerProtocolError:
-            await self._terminate()
-            raise
         planned = build_worker_handshake(
             family=self.definition.family,
             engines=self.definition.engines,
@@ -547,12 +586,10 @@ class IsolatedAnalysisWorker:
             adapter_fingerprint=self.definition.fingerprint,
         )
         if actual != planned:
-            await self._terminate()
             raise WorkerProtocolError(
                 "Analysis worker handshake differs from its planned identity"
             )
-        self._handshake = actual
-        return self._process
+        return actual
 
     def _worker_entrypoint(self) -> tuple[str, ...]:
         artifact = self.worker_artifact_path
@@ -567,6 +604,11 @@ class IsolatedAnalysisWorker:
         return (str(artifact),)
 
     async def _terminate(self) -> None:
+        async with self._lifecycle_lock:
+            await self._cancel_startup()
+            await self._reap_process()
+
+    async def _reap_process(self) -> None:
         process, self._process = self._process, None
         self._handshake = None
         if process is None or process.returncode is not None:

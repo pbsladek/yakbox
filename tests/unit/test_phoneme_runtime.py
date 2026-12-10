@@ -179,7 +179,10 @@ def test_phonemizer_refuses_empty_pronunciation(
         )
 
 
-@pytest.mark.parametrize("content", ["not-json", "[]", '{"a":"invalid"}'])
+@pytest.mark.parametrize(
+    "content",
+    ["not-json", "[]", '{"a":"invalid"}', '{"a":true}', '{"a":-1}', '{"a":0.5}'],
+)
 def test_phoneme_model_vocabulary_is_validated(tmp_path: Path, content: str) -> None:
     (tmp_path / "vocab.json").write_text(content)
     with pytest.raises(BackendUnavailableError, match="vocabulary is invalid"):

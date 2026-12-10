@@ -3,8 +3,10 @@ from __future__ import annotations
 import asyncio
 import time
 from collections.abc import AsyncIterator
+from contextlib import nullcontext
 from dataclasses import replace
-from typing import cast
+from typing import cast, override
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -475,10 +477,12 @@ async def test_unload_above_watermark_recycles_instead_of_false_eviction() -> No
 @pytest.mark.asyncio
 async def test_unload_uses_fresh_post_grace_memory_before_recording_eviction() -> None:
     class ReleasedWorker(_Worker):
+        @override
         async def unload(self, engine: str) -> MemoryWatermark:
             self.unloaded.append(engine)
             return MemoryWatermark(1_000, 1_000)
 
+        @override
         async def current_memory(self) -> MemoryWatermark:
             return MemoryWatermark(10, 10)
 
@@ -501,6 +505,7 @@ async def test_unload_uses_fresh_post_grace_memory_before_recording_eviction() -
 @pytest.mark.asyncio
 async def test_failed_post_unload_measurement_recycles_uncertain_worker() -> None:
     class UnmeasurableWorker(_Worker):
+        @override
         async def current_memory(self) -> MemoryWatermark:
             raise WorkerProtocolError("status unavailable")
 
@@ -589,7 +594,6 @@ async def test_model_major_round_preserves_authority_and_input_order() -> None:
     assert calls[0] == ("parakeet", ("clean", "disputed", "high-risk"))
     assert calls[1] == ("whisper", ("clean", "disputed", "high-risk"))
     assert calls[2] == ("qwen", ("disputed", "high-risk"))
-    # A Parakeet mismatch did not suppress required Whisper analysis.
     assert "whisper" in results[1].stages_run
     assert not results[1].accepted
     assert results[0].accepted
@@ -757,3 +761,149 @@ async def test_bounded_candidate_ranker_cannot_admit_rejected_take() -> None:
 
     with pytest.raises(WorkerProtocolError, match="outside the accepted cohort"):
         await search.run()
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("protocol_version", 0), ("worker_artifact_fingerprint", "unsigned")],
+)
+def test_handshake_refuses_unversioned_or_unsigned_workers(
+    field: str, value: object
+) -> None:
+    with pytest.raises(WorkerProtocolError, match="handshake"):
+        _handshake(**{field: value})
+    assert (
+        _handshake().fingerprint
+        != _handshake(worker_artifact_fingerprint=SHA_F).fingerprint
+    )
+
+
+def test_scheduler_refuses_ambiguous_indices_and_invalid_observability() -> None:
+    operation = _operation()
+    with pytest.raises(ValidationError, match="indices"):
+        replace(operation, items=operation.items[::-1])
+    with pytest.raises(ValidationError, match="timings"):
+        OperationStageTimings(inference_ns=-1)
+    for changes, message in [
+        ({"wall_time_ns": -1}, "negative"),
+        ({"cache_hit": True, "cache_miss_reason": "stale"}, "cache hit"),
+        ({"cache_miss_reason": "private/path"}, "reason"),
+    ]:
+        with pytest.raises(ValidationError, match=message):
+            replace(_metrics(), **changes)
+    collector = AnalysisPerformanceCollector()
+    with pytest.raises(ValidationError, match="negative"):
+        collector.record_lifecycle(engine="whisper", stage="unload", unloads=-1)
+    with pytest.raises(ValidationError, match="identity"):
+        collector.record_lifecycle(engine="whisper", stage="/private/path", unloads=1)
+    assert collector.to_dict() == {"engines": {}}
+
+
+def test_residency_rejects_negative_accounting_and_cross_family_reassignment() -> None:
+    def manager(limit: int) -> ResidentModelManager:
+        return ResidentModelManager(
+            maximum_resident_models=1,
+            maximum_resident_memory_bytes=limit,
+            post_unload_resident_watermark_bytes=1,
+            post_unload_accelerator_watermark_bytes=1,
+        )
+
+    with pytest.raises(ValidationError, match="limits"):
+        manager(0)
+    resident = manager(10)
+    with pytest.raises(ValidationError, match="memory"):
+        resident.loaded("whisper", -1)
+    resident.loaded("whisper", 5, worker_family="first")
+    with pytest.raises(ValidationError, match="change worker family"):
+        resident.loaded("whisper", 5, worker_family="second")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["lease", "factory", "handshake"])
+async def test_deadline_includes_worker_acquisition(phase: str) -> None:
+    lease = AcceleratorLease()
+    handshake = AsyncMock(return_value=_handshake())
+    worker = _Worker()
+    blocked = asyncio.Event()
+
+    async def factory() -> _Worker:
+        if phase == "factory":
+            await blocked.wait()
+        return worker
+
+    if phase == "handshake":
+        handshake.side_effect = blocked.wait
+    worker.handshake = handshake
+    acquire = AsyncMock(side_effect=factory)
+    commit = AsyncMock()
+    supervisor = AnalysisSupervisor(
+        worker_factory=acquire,
+        planned_identity=_planned(),
+        accelerator_lease=lease,
+        commit=commit,
+    )
+    async with lease.hold("tts") if phase == "lease" else nullcontext():
+        async with asyncio.timeout(2):
+            result = await supervisor.execute(_operation(timeout_seconds=0.04))
+
+    assert {item.terminal_status for item in result.completions} == {
+        OperationTerminalStatus.TIMED_OUT
+    }
+    assert acquire.await_count == int(phase != "lease")
+    assert result.forced_terminations == worker.terminated == int(phase == "handshake")
+    assert result.soft_cancellations == worker.cancelled == 0
+    assert not worker.started.is_set()
+    commit.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_handshake_terminates_owned_worker() -> None:
+    entered = asyncio.Event()
+
+    class StartingWorker(_Worker):
+        @override
+        async def handshake(self) -> WorkerHandshake:
+            entered.set()
+            await asyncio.Event().wait()
+            raise AssertionError("handshake should be cancelled")
+
+    worker = StartingWorker()
+    supervisor = AnalysisSupervisor(
+        worker_factory=AsyncMock(return_value=worker),
+        planned_identity=_planned(),
+        accelerator_lease=AcceleratorLease(),
+        commit=AsyncMock(),
+    )
+    async with asyncio.timeout(2):
+        task = asyncio.create_task(supervisor.execute(_operation()))
+        await entered.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert worker.terminated == 1
+    assert not worker.started.is_set()
+
+
+@pytest.mark.asyncio
+async def test_timeout_during_commit_reports_only_persisted_items() -> None:
+    worker = _Worker((_completion(0, evidence=SHA_C), _completion(1, evidence=SHA_D)))
+    committed: list[int] = []
+
+    async def commit(item: BatchCompletion) -> None:
+        if item.index == 1:
+            await asyncio.Event().wait()
+        committed.append(item.index)
+
+    supervisor = AnalysisSupervisor(
+        worker_factory=AsyncMock(return_value=worker),
+        planned_identity=_planned(),
+        accelerator_lease=AcceleratorLease(),
+        commit=commit,
+    )
+    async with asyncio.timeout(2):
+        result = await supervisor.execute(_operation(timeout_seconds=0.04))
+    assert committed == [0]
+    assert [item.terminal_status for item in result.completions] == [
+        OperationTerminalStatus.COMPLETED,
+        OperationTerminalStatus.TIMED_OUT,
+    ]

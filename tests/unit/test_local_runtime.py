@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 import pytest_asyncio
 
+from yakbox import local_runtime
 from yakbox.audio.crop import SpeechRegion
 from yakbox.contracts import schema_uri
 from yakbox.errors import BuildError, ValidationError
@@ -23,6 +24,7 @@ from yakbox.local_runtime import (
     PersistentLocalSpeechService,
     PersistentMlxWhisperAligner,
     _artifact_from_runtime,
+    _runtime_error,
     _RuntimeMemoryLimitError,
     _RuntimeServer,
     _send_endpoint,
@@ -594,16 +596,16 @@ async def test_runtime_control_plane_remains_responsive_during_child_inference(
     monkeypatch: pytest.MonkeyPatch,
     stop_during_inference: bool,
 ) -> None:
-    marker = running_runtime.workspace / "busy"
+    release = running_runtime.workspace / "release-inference"
     processes: list[asyncio.subprocess.Process] = []
     started = asyncio.Event()
     script = """
 import json, pathlib, sys, time, wave
 request = json.loads(sys.stdin.readline())
 item = request["items"][0]
-pathlib.Path(sys.argv[1]).write_text("busy")
 print(json.dumps({"protocol_version": 2, "event": "started", "index": 0}), flush=True)
-time.sleep(0.5)
+while not pathlib.Path(sys.argv[1]).exists():
+    time.sleep(0.01)
 with wave.open(item["destination"], "wb") as writer:
     writer.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
     writer.writeframes(b"\\0\\0" * 1600)
@@ -626,7 +628,7 @@ sys.stdin.readline()
             "-u",
             "-c",
             script,
-            str(marker),
+            str(release),
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -640,7 +642,7 @@ sys.stdin.readline()
         running_runtime.workspace,
         device="cpu",
         options=running_runtime.options,
-        request_timeout_seconds=3,
+        request_timeout_seconds=20,
     )
     task = asyncio.create_task(
         client.synthesize_to_file(
@@ -654,19 +656,24 @@ sys.stdin.readline()
             started.set()
 
     monkeypatch.setattr(IsolatedLocalSpeechService, "_log", log)
-    await asyncio.wait_for(started.wait(), timeout=2)
-    status = await asyncio.wait_for(
-        local_runtime_status(running_runtime.workspace), timeout=0.2
-    )
-    assert status.running and not task.done()
-    assert len(processes) == 1
-    if stop_during_inference:
-        assert await stop_local_runtime(running_runtime.workspace)
-        with pytest.raises(BuildError):
-            await task
-    else:
-        assert (await task).path.is_file()
-        assert running_runtime.status()["tts_model_loaded"] is True
+    try:
+        async with asyncio.timeout(10):
+            await started.wait()
+            status = await local_runtime_status(running_runtime.workspace)
+            assert status.running and not task.done()
+            assert len(processes) == 1
+            if stop_during_inference:
+                assert await stop_local_runtime(running_runtime.workspace)
+                with pytest.raises(BuildError):
+                    await task
+            else:
+                release.touch()
+                assert (await task).path.is_file()
+                assert running_runtime.status()["tts_model_loaded"] is True
+    finally:
+        release.touch()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 @pytest.mark.asyncio
@@ -767,3 +774,130 @@ def test_memory_budget_and_status_include_the_live_synthesis_worker(
     assert not server._memory_limit_exceeded()
     del usage[1234]
     assert server.status()["memory_usage_bytes"] is None
+
+
+def test_runtime_entry_point_applies_daemon_resource_options(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    seen: list[_RuntimeServer] = []
+
+    async def serve(server: _RuntimeServer) -> None:
+        seen.append(server)
+
+    monkeypatch.setattr(_RuntimeServer, "serve", serve)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "runtime",
+            "serve",
+            "--workspace",
+            str(tmp_path),
+            "--idle-timeout",
+            "2.5",
+            "--conditioning-cache-size",
+            "2",
+            "--maximum-memory-bytes",
+            "1234",
+        ],
+    )
+    local_runtime.main()
+    assert len(seen) == 1 and seen[0].workspace == tmp_path
+    assert seen[0].options == LocalRuntimeOptions(2.5, 2, 1234)
+    with pytest.raises(ValidationError, match="memory limit"):
+        LocalRuntimeOptions(maximum_memory_bytes=0)
+
+
+@pytest.mark.asyncio
+async def test_runtime_client_rejects_incomplete_service_replies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    exchange = AsyncMock(return_value={"items": None, "alignment": None})
+    monkeypatch.setattr("yakbox.local_runtime.runtime_request", exchange)
+    service = PersistentLocalSpeechService(
+        tmp_path, device="cpu", options=LocalRuntimeOptions(), request_timeout_seconds=2
+    )
+    assert await service.synthesize_many_to_files(()) == ()
+    exchange.assert_not_awaited()
+    with pytest.raises(BuildError, match="invalid synthesis batch"):
+        await service.synthesize_to_file(
+            SpeechSynthesisRequest("hi", "voice"), tmp_path / "out.wav"
+        )
+    aligner = PersistentMlxWhisperAligner(
+        tmp_path,
+        model="test",
+        revision=None,
+        timeout_seconds=2,
+        prompted_timing=False,
+        decode_consensus=False,
+        prompt_sensitivity=False,
+        maximum_consensus_timing_delta_ms=180,
+        hallucination_silence_threshold=0.8,
+        runtime_options=LocalRuntimeOptions(),
+    )
+    with pytest.raises(BuildError, match="invalid alignment evidence"):
+        await aligner.align(tmp_path / "audio.wav", "hi", language="en")
+
+
+@pytest.mark.asyncio
+async def test_runtime_parses_synthesis_options_and_falls_back_to_single_item_service(
+    tmp_path: Path,
+) -> None:
+    server = _RuntimeServer(tmp_path, LocalRuntimeOptions())
+    server.tts_services["cpu"] = FakeSpeechService()
+    item = {
+        "text": "Hi.",
+        "voice": "one",
+        "destination": str(tmp_path / "one.wav"),
+        "chatterbox": {"seed": 23},
+    }
+    output = await server.execute({"operation": "synthesize_many", "items": [item]})
+    assert output["items"] and (tmp_path / "one.wav").read_bytes().startswith(b"RIFF")
+    for invalid, detail in [
+        (None, "synthesis item"),
+        ({**item, "chatterbox": 1}, "Chatterbox options"),
+    ]:
+        with pytest.raises(ValidationError, match=detail):
+            await server.execute({"operation": "synthesize_many", "items": [invalid]})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("retiring", "message"), [(True, "runtime_memory_limit"), (False, "BuildError")]
+)
+async def test_stopping_runtime_refuses_new_inference(
+    tmp_path: Path, retiring: bool, message: str
+) -> None:
+    server = _RuntimeServer(tmp_path, LocalRuntimeOptions())
+    server.stop_event.set()
+    server.retiring_for_memory = retiring
+    reader = asyncio.StreamReader()
+    reader.feed_data(
+        json.dumps(
+            {
+                "protocol_version": RUNTIME_PROTOCOL_VERSION,
+                "token": server.token,
+                "operation": "synthesize_many",
+            }
+        ).encode()
+        + b"\n"
+    )
+    writer = Mock()
+    writer.drain = AsyncMock()
+    writer.wait_closed = AsyncMock()
+    await server.handle(reader, writer)
+    response = json.loads(writer.write.call_args.args[0])
+    assert not response["ok"] and message in str(response)
+    assert not server.tts_services
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "runtime_memory_limit",
+        "synthesis_memory_exhausted",
+        "synthesis_worker_interrupted",
+    ],
+)
+def test_runtime_client_preserves_retryable_memory_failure_codes(code: str) -> None:
+    assert _runtime_error({"error_code": code}).code == code

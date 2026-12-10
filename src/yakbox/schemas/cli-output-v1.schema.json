@@ -67,6 +67,20 @@
     }
   ],
   "$defs": {
+    "run_progress": {
+      "type": "object",
+      "required": ["run_id", "target", "state", "completed_chapters", "chapters", "completed_stages", "stages"],
+      "properties": {
+        "run_id": {"type": "string", "minLength": 1},
+        "target": {"type": "string", "minLength": 1},
+        "state": {"enum": ["waiting", "running", "complete", "failed", "interrupted", "cancelled", "stopped"]},
+        "completed_chapters": {"type": "integer", "minimum": 0},
+        "chapters": {"type": "integer", "minimum": 0},
+        "completed_stages": {"type": "integer", "minimum": 0},
+        "stages": {"type": "integer", "minimum": 0}
+      },
+      "additionalProperties": false
+    },
     "time_estimate": {
       "type": "object",
       "required": ["lower_seconds", "upper_seconds", "sample_runs", "missing_stages"],
@@ -82,7 +96,7 @@
   "allOf": [
     {
       "if": {
-        "properties": {"command": {"const": "completion"}, "status": {"const": "ok"}},
+        "properties": {"command": {"enum": ["completion", "setup completion"]}, "status": {"const": "ok"}},
         "required": ["command", "status"]
       },
       "then": {
@@ -100,7 +114,7 @@
       }
     },
     {
-      "if": {"properties": {"command": {"const": "chapters"}, "status": {"const": "ok"}}},
+      "if": {"properties": {"command": {"enum": ["chapters", "project chapters"]}, "status": {"const": "ok"}}},
       "then": {"properties": {"data": {
         "required": ["chapters"],
         "properties": {
@@ -124,7 +138,7 @@
       }}}
     },
     {
-      "if": {"properties": {"command": {"const": "clip"}, "status": {"const": "ok"}}},
+      "if": {"properties": {"command": {"enum": ["clip", "audio clip"]}, "status": {"const": "ok"}}},
       "then": {"properties": {"data": {
         "required": ["path", "sha256"],
         "properties": {
@@ -134,7 +148,7 @@
       }}}
     },
     {
-      "if": {"properties": {"command": {"const": "join"}, "status": {"const": "ok"}}},
+      "if": {"properties": {"command": {"enum": ["join", "audio join"]}, "status": {"const": "ok"}}},
       "then": {"properties": {"data": {
         "required": ["path", "clips", "sha256"],
         "properties": {
@@ -146,11 +160,13 @@
     {
       "if": {"properties": {"command": {"const": "init"}, "status": {"const": "ok"}}},
       "then": {"properties": {"data": {"properties": {
+        "backend": {"enum": ["fake", "chatterbox-local"]},
+        "next_argv": {"type": "array", "minItems": 2, "items": {"type": "string"}},
         "sources": {"type": "array", "minItems": 1, "items": {"type": "string"}}
       }}}}
     },
     {
-      "if": {"properties": {"command": {"const": "batch"}, "status": {"const": "ok"}}},
+      "if": {"properties": {"command": {"enum": ["batch", "audio batch"]}, "status": {"const": "ok"}}},
       "then": {"properties": {"data": {"properties": {
         "reused": {"type": "integer", "minimum": 0}
       }}}}
@@ -176,6 +192,16 @@
       }}}
     },
     {
+      "if": {"properties": {"command": {"const": "release publish"}, "status": {"const": "ok"}}},
+      "then": {"properties": {"data": {
+        "required": ["release_id", "release_manifest"],
+        "properties": {
+          "release_id": {"type": "string", "minLength": 1},
+          "release_manifest": {"type": "string", "minLength": 1}
+        }
+      }}}
+    },
+    {
       "if": {"properties": {"command": {"const": "release transcripts"}, "status": {"const": "ok"}}},
       "then": {"properties": {"data": {
         "required": ["release_id", "directory", "files", "recognizer_fingerprint"],
@@ -194,6 +220,7 @@
         "properties": {
           "$schema": {"const": "https://yakbox.dev/schemas/audiobook-build-queue-v1.schema.json"},
           "paused": {"type": "boolean"},
+          "queue_file": {"type": "string", "minLength": 1},
           "time_estimate": {"$ref": "#/$defs/time_estimate"},
           "job_time_estimates": {"type": "array", "items": {
             "type": "object", "required": ["id"],
@@ -212,12 +239,18 @@
     {
       "if": {"properties": {"command": {"const": "release export"}, "status": {"const": "ok"}}},
       "then": {"properties": {"data": {
-        "required": ["release_id", "target", "format", "files", "checksums"],
-        "oneOf": [{"required": ["directory"]}, {"required": ["archive"]}],
+        "required": ["release_id", "target", "format"],
+        "if": {"properties": {"format": {"const": "m4b"}}},
+        "then": {"required": ["path"]},
+        "else": {
+          "required": ["files", "checksums"],
+          "oneOf": [{"required": ["directory"]}, {"required": ["archive"]}]
+        },
         "properties": {
           "release_id": {"type": "string"},
           "target": {"type": "string"},
-          "format": {"enum": ["mp3", "wav", "flac"]},
+          "format": {"enum": ["mp3", "wav", "flac", "m4b"]},
+          "path": {"type": "string", "minLength": 1},
           "directory": {"type": "string"},
           "archive": {"type": "string"},
           "files": {"type": "array", "minItems": 1, "items": {"type": "string"}},
@@ -228,7 +261,7 @@
       }}}
     },
     {
-      "if": {"properties": {"command": {"const": "pronunciations audit"}}},
+      "if": {"properties": {"command": {"enum": ["pronunciations audit", "project pronunciations audit"]}}},
       "then": {"properties": {"data": {"properties": {
         "rules": {"type": "array", "items": {"type": "object", "properties": {
           "shadowed_locations": {"type": "array", "items": {
@@ -250,8 +283,15 @@
       }}}}
     },
     {
-      "if": {"properties": {"command": {"const": "status"}, "status": {"const": "ok"}}},
+      "if": {"properties": {"command": {"const": "wait"}, "status": {"enum": ["ok", "partial_failure"]}}},
+      "then": {"properties": {"data": {"$ref": "#/$defs/run_progress"}}}
+    },
+    {
+      "if": {"properties": {"command": {"const": "status"}, "status": {"enum": ["ok", "partial_failure"]}}},
       "then": {"properties": {"data": {"properties": {
+        "current_run": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/run_progress"}]},
+        "readiness_error": {"$ref": "#/properties/error"},
+        "readiness": {"enum": ["building", "needs_build", "partial_target", "ready_to_check"]},
         "timings": {"type": "array", "items": {
           "type": "object", "required": ["run_id", "wall_seconds", "stage_seconds", "chapter_seconds"],
           "properties": {
@@ -271,6 +311,10 @@
           }
         }}
       }}}}
+    },
+    {
+      "if": {"properties": {"command": {"const": "status"}, "status": {"const": "partial_failure"}}},
+      "then": {"properties": {"data": {"required": ["readiness_error"]}, "exit_code": {"const": 1}}}
     }
   ],
   "additionalProperties": false

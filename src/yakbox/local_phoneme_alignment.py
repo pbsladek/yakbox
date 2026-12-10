@@ -12,8 +12,10 @@ import sys
 import unicodedata
 import wave
 from array import array
+from contextlib import AbstractContextManager
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Protocol, Self, cast
 
 from yakbox.audio.crop import wav_duration_seconds
 from yakbox.errors import BackendUnavailableError, BuildError
@@ -23,6 +25,48 @@ from yakbox.speech.phonemes import PhonemeAlignmentResult, PhonemeToken
 
 _SPECIAL_TOKENS = frozenset({"<pad>", "<s>", "</s>", "<unk>"})
 _PCM16_SAMPLE_WIDTH = 2
+
+
+class _Tensor(Protocol):
+    def to(self, device: str, /) -> Self: ...
+    def __getitem__(self, index: int, /) -> Self: ...
+
+
+class _ModelInput(Protocol):
+    input_values: _Tensor
+
+
+class _Processor(Protocol):
+    def __call__(
+        self, samples: list[float], /, *, sampling_rate: int, return_tensors: str
+    ) -> _ModelInput: ...
+
+
+class _ModelOutput(Protocol):
+    logits: _Tensor
+
+
+class _Model(Protocol):
+    def __call__(self, inputs: _Tensor, /) -> _ModelOutput: ...
+
+
+class _Scores(Protocol):
+    def cpu(self) -> Self: ...
+    def tolist(self) -> list[list[float]]: ...
+
+
+class _TorchOps(Protocol):
+    def inference_mode(self) -> AbstractContextManager[object]: ...
+    def log_softmax(self, logits: _Tensor, /, *, dim: int) -> _Scores: ...
+
+
+@dataclass(frozen=True, slots=True)
+class _Runtime:
+    torch: _TorchOps
+    processor: _Processor
+    model: _Model
+    device: str
+    blank_id: int
 
 
 class Wav2Vec2CtcPhonemeAligner:
@@ -40,7 +84,7 @@ class Wav2Vec2CtcPhonemeAligner:
         self.revision = revision
         self.timeout_seconds = timeout_seconds
         self.phonemizer_executable = phonemizer_executable
-        self._runtime: tuple[Any, Any, Any, str] | None = None
+        self._runtime: _Runtime | None = None
         try:
             version = importlib.metadata.version("transformers")
         except importlib.metadata.PackageNotFoundError:
@@ -97,15 +141,15 @@ class Wav2Vec2CtcPhonemeAligner:
         symbols, target_ids = _target_tokens(pronunciation, vocabulary)
         samples, sample_rate = _read_pcm16_mono(audio)
         samples = _resample(samples, sample_rate, 16_000)
-        torch, processor, model, device = self._load_runtime(model_path)
-        inputs = processor(samples, sampling_rate=16_000, return_tensors="pt")
-        with torch.inference_mode():
-            logits = model(inputs.input_values.to(device)).logits[0]
-            log_probabilities = torch.log_softmax(logits, dim=-1).cpu().tolist()
+        runtime = self._load_runtime(model_path)
+        inputs = runtime.processor(samples, sampling_rate=16_000, return_tensors="pt")
+        with runtime.torch.inference_mode():
+            logits = runtime.model(inputs.input_values.to(runtime.device)).logits[0]
+            log_probabilities = runtime.torch.log_softmax(logits, dim=-1).cpu().tolist()
         path = _ctc_forced_alignment(
             log_probabilities,
             target_ids,
-            blank_id=int(model.config.pad_token_id),
+            blank_id=runtime.blank_id,
         )
         frame_seconds = wav_duration_seconds(audio) / len(log_probabilities)
         phonemes = tuple(
@@ -127,7 +171,7 @@ class Wav2Vec2CtcPhonemeAligner:
             language=language,
         )
 
-    def _load_runtime(self, model_path: Path) -> tuple[Any, Any, Any, str]:
+    def _load_runtime(self, model_path: Path) -> _Runtime:
         if self._runtime is not None:
             return self._runtime
         try:
@@ -146,7 +190,13 @@ class Wav2Vec2CtcPhonemeAligner:
         device = "mps" if torch.backends.mps.is_available() else "cpu"
         model = model.to(device)
         model.eval()
-        self._runtime = (torch, processor, model, device)
+        self._runtime = _Runtime(
+            cast(_TorchOps, torch),
+            processor,
+            model,
+            device,
+            int(model.config.pad_token_id),
+        )
         return self._runtime
 
 
@@ -216,7 +266,12 @@ def _load_vocabulary(model_path: Path) -> dict[str, int]:
         raw = json.loads((model_path / "vocab.json").read_text(encoding="utf-8"))
         if not isinstance(raw, dict):
             raise TypeError
-        return {str(key): int(value) for key, value in raw.items()}
+        vocabulary: dict[str, int] = {}
+        for token, index in raw.items():
+            if type(index) is not int or index < 0:
+                raise ValueError("Invalid phoneme token index")
+            vocabulary[token] = index
+        return vocabulary
     except (OSError, TypeError, ValueError, json.JSONDecodeError) as error:
         raise BackendUnavailableError("Phoneme model vocabulary is invalid") from error
 
@@ -398,13 +453,11 @@ def _ctc_backtrack(
     backpointers: list[list[int]],
 ) -> tuple[int, ...]:
     state_count = len(scores)
-    score, state = max(
-        ((scores[-1], state_count - 1), (scores[-2], state_count - 2)),
-        key=lambda item: item[0],
-    )
+    state = state_count - (1 if scores[-1] >= scores[-2] else 2)
+    score = scores[state]
     if not math.isfinite(score):
         raise BuildError("No valid CTC path covers the expected phonemes")
-    state_path = [state]
+    state_path: list[int] = [state]
     for frame in range(len(backpointers) - 1, 0, -1):
         state = backpointers[frame][state]
         if state < 0:

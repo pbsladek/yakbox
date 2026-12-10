@@ -29,4 +29,4 @@ def _clone_darwin(source: Path, destination: Path) -> bool:
     clone = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True).clonefile
     clone.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32)
     clone.restype = ctypes.c_int
-    return clone(os.fsencode(source), os.fsencode(destination), 0) == 0
+    return int(clone(os.fsencode(source), os.fsencode(destination), 0)) == 0

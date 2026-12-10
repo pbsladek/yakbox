@@ -6,29 +6,20 @@ import wave
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, cast
+from typing import override
 from zipfile import ZipFile
 
 import pytest
-from click.testing import CliRunner
 from tests.schema_helpers import validate_contract
+from tests.support.cli import invoke_json
 
 from yakbox import cli
 from yakbox._files import sha256_file
 from yakbox.audio.processes import run_command
 from yakbox.audiobook import stages
-from yakbox.cli import main
 from yakbox.errors import BuildError
 from yakbox.speech import SpeechArtifact, SpeechSynthesisRequest, TextToSpeechService
 from yakbox.speech.services import FakeSpeechService
-
-
-def _invoke(*args: str, expect: int = 0) -> dict[str, Any]:
-    result = CliRunner().invoke(main, ["--json", *args])
-    assert result.exit_code == expect, result.output or result.exception
-    payload = json.loads(result.output)
-    validate_contract("cli-output", payload)
-    return cast(dict[str, Any], payload.get("error", payload.get("data")))
 
 
 def test_keep_going_skips_failed_chapter_media_and_finishes_other_chapters(
@@ -67,13 +58,21 @@ def test_keep_going_skips_failed_chapter_media_and_finishes_other_chapters(
 
     with monkeypatch.context() as patch:
         patch.setattr(stages, "master_wav", fail_first)
-        failed = _invoke("build", manifest, "--keep-going", "--publish", expect=1)
-    assert failed["failed_nodes"] == ["0001-first:master"]
+        failed = invoke_json(
+            "release",
+            "publish",
+            "--build",
+            "--manifest",
+            manifest,
+            "--keep-going",
+            expect=1,
+        )
+    assert failed["build"]["failed_nodes"] == ["0001-first:master"]
     output = book_workspace / "build/yakbox"
     assert not (output / "release/mp3/0001-first.mp3").exists()
     assert (output / "release/mp3/0002-second.mp3").is_file()
     assert not list((output / "release").glob("*/release.json"))
-    retried = _invoke("build", manifest)
+    retried = invoke_json("build", "--manifest", manifest)
     assert "0002-second:encode_mp3" in retried["reused_nodes"]
     assert (output / "release/mp3/0001-first.mp3").is_file()
 
@@ -82,21 +81,25 @@ def test_media_refresh_regenerates_the_requested_stages_and_reuses_narration(
     book_workspace: Path,
 ) -> None:
     manifest = str(book_workspace / "yakbox.toml")
-    _invoke("build", manifest, "--refresh-from", "master", expect=1)
-    _invoke("build", manifest)
+    invoke_json("build", "--manifest", manifest, "--refresh-from", "master", expect=1)
+    invoke_json("build", "--manifest", manifest)
     output = book_workspace / "build/yakbox"
     raw = output / "raw/0001-chapter-one.wav"
     master = output / "mastered/0001-chapter-one.wav"
     raw_time, master_time = raw.stat().st_mtime_ns, master.stat().st_mtime_ns
-    planned = _invoke("build", manifest, "--refresh-from", "encode_mp3", "--dry-run")
+    planned = invoke_json(
+        "plan", "--manifest", manifest, "--refresh-from", "encode_mp3"
+    )
     assert planned["preflight"]["chapter_work"][0]["pending_stages"] == [
         "encode_mp3",
         "inspect",
     ]
-    encoded = _invoke("build", manifest, "--refresh-from", "encode_mp3")
+    encoded = invoke_json(
+        "build", "--manifest", manifest, "--refresh-from", "encode_mp3"
+    )
     assert "0001-chapter-one:encode_mp3" not in encoded["reused_nodes"]
     assert master.stat().st_mtime_ns == master_time
-    _invoke("build", manifest, "--refresh-from", "master")
+    invoke_json("build", "--manifest", manifest, "--refresh-from", "master")
     assert master.stat().st_mtime_ns > master_time
     assert raw.stat().st_mtime_ns == raw_time
 
@@ -135,12 +138,12 @@ sample_rate = 24000
     script = book_workspace / f"lines.{extension}"
     script.write_text(rows)
     out = book_workspace / "batch"
-    args = ("batch", str(script), "--out-dir", str(out))
-    _invoke(*args, expect=1)
+    args = ("audio", "batch", str(script), "--out-dir", str(out))
+    invoke_json(*args, expect=1)
     assert not out.exists()
-    first = _invoke(*args, "--manifest", str(manifest))
+    first = invoke_json(*args, "--manifest", str(manifest))
     assert [entry["voice"] for entry in first["artifacts"]] == ["narrator", "guest"]
-    assert _invoke(*args, "--manifest", str(manifest), "--resume")["reused"] == 2
+    assert invoke_json(*args, "--manifest", str(manifest), "--resume")["reused"] == 2
 
 
 def test_globs_keep_entry_order_and_discover_new_chapters(book_workspace: Path) -> None:
@@ -153,22 +156,32 @@ def test_globs_keep_entry_order_and_discover_new_chapters(book_workspace: Path) 
             '"source/book.md"', '"source/book.md", "source/chapter-*.md"'
         )
     )
-    initial = _invoke("plan", str(manifest))
+    initial = invoke_json("plan", "--manifest", str(manifest))
     chapter_ids = list(dict.fromkeys(item["chapter_id"] for item in initial["nodes"]))
     assert chapter_ids == ["0001-chapter-one", "0002-ten", "0003-twenty"]
     (source / "chapter-30.md").write_text("# Thirty\n\nA new chapter.\n")
-    rerender = _invoke(
-        "build", str(manifest), "--chapter", "Thirty", "--through", "synthesize"
+    rerender = invoke_json(
+        "build",
+        "--manifest",
+        str(manifest),
+        "--chapter",
+        "Thirty",
+        "--through",
+        "synthesize",
     )
     assert Path(rerender["artifacts"][0]).stem == "0004-thirty"
     manifest.write_text(manifest.read_text().replace("chapter-*.md", "missing-*.md"))
-    assert "matches no" in _invoke("plan", str(manifest), expect=1)["message"]
+    assert (
+        "matches no"
+        in invoke_json("plan", "--manifest", str(manifest), expect=1)["message"]
+    )
 
 
 def test_init_creates_editable_credits_in_book_order(tmp_path: Path) -> None:
     root = tmp_path / "book"
-    manifest = _invoke(
+    manifest = invoke_json(
         "init",
+        "--demo",
         str(root),
         "--title",
         "The Story",
@@ -183,7 +196,7 @@ def test_init_creates_editable_credits_in_book_order(tmp_path: Path) -> None:
         in (root / "source/opening-credits.md").read_text()
     )
     assert "You have been listening" in (root / "source/closing-credits.md").read_text()
-    built = _invoke("build", manifest, "--through", "synthesize")
+    built = invoke_json("build", "--manifest", manifest, "--through", "synthesize")
     assert [Path(path).stem for path in built["artifacts"]] == [
         "0001-opening-credits",
         "0002-chapter-one",
@@ -192,7 +205,7 @@ def test_init_creates_editable_credits_in_book_order(tmp_path: Path) -> None:
     conflict = tmp_path / "opening-credits.md"
     conflict.write_text("# Existing\n\nKeep this file.\n")
     ignored = tmp_path / "other"
-    _invoke("init", str(ignored), "--credits", "--source", str(conflict), expect=1)
+    invoke_json("init", str(ignored), "--credits", "--source", str(conflict), expect=1)
     assert not (ignored / "yakbox.toml").exists()
 
 
@@ -204,6 +217,7 @@ def test_tts_seed_is_passed_to_local_speech_without_loading_models(
     original = FakeSpeechService.synthesize_to_file
 
     class SeededSpeech(FakeSpeechService):
+        @override
         async def synthesize_to_file(
             self,
             request: SpeechSynthesisRequest,
@@ -225,10 +239,14 @@ def test_tts_seed_is_passed_to_local_speech_without_loading_models(
 
     monkeypatch.setattr(cli, "open_speech_backend", open_backend)
     output = tmp_path / "speech.wav"
-    _invoke("tts", "Standalone line.", "--seed", "0", "--out", str(output))
+    invoke_json(
+        "audio", "speak", "Standalone line.", "--seed", "0", "--out", str(output)
+    )
     assert seen == [("chatterbox-local", 0)]
-    _invoke("tts", "Fake line.", "--backend", "fake", "--seed", "42", expect=1)
-    _invoke("tts", "Invalid seed.", "--seed", str(2**32), expect=2)
+    invoke_json(
+        "audio", "speak", "Fake line.", "--backend", "fake", "--seed", "42", expect=1
+    )
+    invoke_json("audio", "speak", "Invalid seed.", "--seed", str(2**32), expect=2)
     assert sha256_file(output)
 
 
@@ -268,20 +286,26 @@ def test_release_archives_original_cover_and_checks_it_before_assembly(
     _cover(cover, "red")
     original_digest = sha256_file(cover)
     manifest = str(manifest_path)
-    released = Path(_invoke("build", manifest, "--publish")["release_manifest"])
+    released = Path(
+        invoke_json("release", "publish", "--build", "--manifest", manifest)[
+            "release_manifest"
+        ]
+    )
     snapshot = json.loads(released.read_bytes())
     validate_contract("audiobook-release", snapshot)
     saved = released.parent / snapshot["book"]["cover_path"]
     assert saved.is_relative_to(released.parent)
     assert sha256_file(saved) == snapshot["book"]["cover_sha256"] == original_digest
     second = Path(
-        _invoke("release", "check", manifest, "--write-manifest")["release_manifest"]
+        invoke_json("release", "publish", "--manifest", manifest)["release_manifest"]
     )
-    assert _invoke(
+    assert invoke_json(
         "release", "diff", str(released), str(second), "--manifest", manifest
     )["identical"]
     cover.unlink()
-    assembled = _invoke("assemble", manifest, "--release", released.parent.name)
+    assembled = invoke_json(
+        "release", "assemble", "--manifest", manifest, "--release", released.parent.name
+    )
     extracted = book_workspace / "extracted.png"
     _media(
         "ffmpeg",
@@ -302,9 +326,15 @@ def test_release_archives_original_cover_and_checks_it_before_assembly(
     saved.write_bytes(b"Corrupt archived cover")
     assert (
         "Archived cover"
-        in _invoke("assemble", manifest, "--release", released.parent.name, expect=1)[
-            "message"
-        ]
+        in invoke_json(
+            "release",
+            "assemble",
+            "--manifest",
+            manifest,
+            "--release",
+            released.parent.name,
+            expect=1,
+        )["message"]
     )
 
 
@@ -314,7 +344,11 @@ def test_playlist_order_and_checksum_match_in_folder_and_zip(
     manifest = str(book_workspace / "yakbox.toml")
     with (book_workspace / "source/book.md").open("a", encoding="utf-8") as source:
         source.write("\n# Another Chapter\n\nA second passage.\n")
-    snapshot = Path(_invoke("build", manifest, "--publish")["release_manifest"])
+    snapshot = Path(
+        invoke_json("release", "publish", "--build", "--manifest", manifest)[
+            "release_manifest"
+        ]
+    )
     args = (
         "release",
         "export",
@@ -324,7 +358,7 @@ def test_playlist_order_and_checksum_match_in_folder_and_zip(
         "--playlist",
     )
     directory = book_workspace / "delivery"
-    folder = _invoke(*args, "--to", str(directory))
+    folder = invoke_json(*args, "--out", str(directory))
     playlist = Path(folder["playlist"]).read_bytes()
     assert playlist.decode().splitlines() == [
         "#EXTM3U",
@@ -332,7 +366,7 @@ def test_playlist_order_and_checksum_match_in_folder_and_zip(
     ]
     checksum = f"{hashlib.sha256(playlist).hexdigest()}  playlist.m3u8"
     assert checksum in (directory / "SHA256SUMS").read_text().splitlines()
-    exported = _invoke(*args, "--zip", "--to", str(book_workspace / "delivery.zip"))
+    exported = invoke_json(*args, "--out", str(book_workspace / "delivery.zip"))
     with ZipFile(exported["archive"]) as archive:
         assert archive.read(exported["playlist"]) == playlist
         assert archive.read("SHA256SUMS") == (directory / "SHA256SUMS").read_bytes()
@@ -343,7 +377,7 @@ def test_vbr_delivery_changes_packet_allocation_without_resynthesis(
 ) -> None:
     path = book_workspace / "yakbox.toml"
     manifest = str(path)
-    _invoke("build", manifest)
+    invoke_json("build", "--manifest", manifest)
     output = book_workspace / "build/yakbox"
     master = output / "mastered/0001-chapter-one.wav"
     mp3 = output / "release/mp3/0001-chapter-one.mp3"
@@ -354,11 +388,16 @@ def test_vbr_delivery_changes_packet_allocation_without_resynthesis(
             'mp3_bitrate = "96k"', 'mp3_bitrate = "96k"\nmp3_quality = 2'
         )
     )
-    result = _invoke("build", manifest)
+    result = invoke_json("build", "--manifest", manifest)
     assert result["preflight"]["chapter_work"][0]["pending_stages"] == [
         "encode_mp3",
         "inspect",
     ]
+    assert set(result["reused_nodes"]) == {
+        f"{chapter['chapter_id']}:{stage}"
+        for chapter in result["preflight"]["chapter_work"]
+        for stage in ("synthesize", "master")
+    }
     assert master.stat().st_mtime_ns == previous_master
     assert sha256_file(mp3) != previous_digest
     packets = json.loads(
@@ -378,7 +417,10 @@ def test_vbr_delivery_changes_packet_allocation_without_resynthesis(
     sizes = {int(packet["size"]) for packet in packets}
     assert max(sizes) - min(sizes) > 1
     path.write_text(path.read_text().replace("mp3_quality = 2", "mp3_quality = 10"))
-    assert "mp3_quality" in _invoke("validate", manifest, expect=1)["message"]
+    assert (
+        "mp3_quality"
+        in invoke_json("check", "--manifest", manifest, expect=1)["message"]
+    )
 
 
 def _clip(path: Path, sample_rate: int, amplitude: int) -> None:
@@ -401,7 +443,7 @@ def test_join_preserves_input_order_duration_and_source_files(
     _clip(first, 16_000, 5000)
     _clip(second, second_rate, -5000)
     sources = (sha256_file(first), sha256_file(second))
-    joined = _invoke("join", str(first), str(second), "--out", str(output))
+    joined = invoke_json("audio", "join", str(first), str(second), "--out", str(output))
     assert joined["clips"] == 2
     assert joined["sha256"] == sha256_file(output)
     assert sources == (sha256_file(first), sha256_file(second))
@@ -412,7 +454,14 @@ def test_join_preserves_input_order_duration_and_source_files(
         assert int.from_bytes(audio.readframes(1), "little", signed=True) > 0
         audio.setpos(2400)
         assert int.from_bytes(audio.readframes(1), "little", signed=True) < 0
-    _invoke(
-        "join", str(first), str(second), "--out", str(first), "--overwrite", expect=1
+    invoke_json(
+        "audio",
+        "join",
+        str(first),
+        str(second),
+        "--out",
+        str(first),
+        "--overwrite",
+        expect=1,
     )
     assert sources == (sha256_file(first), sha256_file(second))

@@ -16,13 +16,13 @@ Install the [alignment extra](getting-started.md#install) on Apple Silicon, then
 install and verify the pinned model:
 
 ```console
-yakbox whisper models install
-yakbox whisper models status
-yakbox whisper models verify
+yakbox setup models whisper install
+yakbox setup models whisper status
+yakbox setup models whisper verify
 yakbox doctor --whisper
 ```
 
-`yakbox whisper models path` prints the resolved local snapshot. All four
+`yakbox setup models whisper path` prints the resolved local snapshot. All four
 model commands accept `--model` and `--revision`. A remote model must have an
 immutable revision. `status`, `verify`, `path`, `doctor`, `build`, and
 `short-test` are local-only; only `models install` may use the network.
@@ -31,7 +31,7 @@ Whisper results are cached by the audio digest, aligner fingerprint, language,
 time range, and a hash of the expected text. The default cache is
 `.yakbox/cache/whisper`. Commands that use this cache, such as
 `verify-manuscript` and `inspect-joins`, accept `--no-cache`. Standalone
-`inspect` and `reinspect` run fresh recognition. Cached documents omit the
+`transcribe` and `reinspect` run fresh recognition. Cached documents omit the
 expected manuscript and full transcript.
 
 Run `yakbox doctor --whisper --deep` when you want to load the model and test
@@ -42,8 +42,8 @@ storage without loading model weights.
 ## Inspect an existing take
 
 ```console
-yakbox whisper inspect take.wav --expected "You first in?"
-yakbox --json whisper inspect take.wav --expected "You first in?"
+yakbox audio analysis transcribe take.wav --expected "You first in?"
+yakbox --json audio analysis transcribe take.wav --expected "You first in?"
 ```
 
 The report includes the recognized text, word times and probabilities, a token
@@ -65,7 +65,7 @@ Use a targeted reinspection when a full paragraph report points to one suspect
 range:
 
 ```console
-yakbox whisper reinspect paragraph.wav \
+yakbox audio analysis reinspect paragraph.wav \
   --start 4.20 --end 6.10 --expected "You first in?" \
   --out build/whisper/you-first-in.json
 ```
@@ -80,17 +80,17 @@ the last word, along with the raw timestamp gaps that include silence.
 
 Voice-reference quality must be measured through the synthesizer. A clear
 source recording can still clone poorly, so `qualify-voices` consumes the WAVs
-and `audition.json` produced by `yakbox audition`, not the source prompts.
+and `audition.json` produced by `yakbox audio compare`, not the source prompts.
 Every profile must synthesize exactly the same sustained passage.
 
 ```console
-yakbox audition yakbox.toml \
+yakbox audio compare --manifest yakbox.toml \
   --profile andy-minter --profile ruth-golding \
   --profile caro-davy --profile nick-whitley \
   --profile candidate-voice \
   --text-file voice-quality.txt
 
-yakbox whisper qualify-voices artifacts/auditions/RUN_ID/audition.json \
+yakbox audio analysis qualify-voices artifacts/auditions/RUN_ID/audition.json \
   --expected-file voice-quality.txt \
   --baseline andy-minter --baseline ruth-golding \
   --baseline caro-davy --baseline nick-whitley \
@@ -118,7 +118,7 @@ in the queue never starts inference.
 ## Verify a complete chapter
 
 ```console
-yakbox whisper verify-manuscript \
+yakbox audio analysis verify-manuscript \
   build/mastered/0001-room-609.wav source/01-room-609.md \
   --out build/reports/0001-room-609.manuscript.json
 ```
@@ -163,7 +163,7 @@ joins:
 Then inspect all joins in one run:
 
 ```console
-yakbox whisper inspect-joins build/mastered/0001-room-609.wav \
+yakbox audio analysis inspect-joins build/mastered/0001-room-609.wav \
   --spec build/0001-room-609.joins.yaml \
   --out build/reports/0001-room-609.joins.json
 ```
@@ -193,14 +193,14 @@ an external phonemizer and must also be installed on the host:
 ```console
 uv sync --extra phoneme
 brew install espeak-ng
-yakbox whisper phoneme-models install
-yakbox whisper phoneme-models status
+yakbox setup models phonemes install
+yakbox setup models phonemes status
 ```
 
 Then inspect a suspect take:
 
 ```console
-yakbox whisper inspect-phonemes third.wav \
+yakbox audio analysis inspect-phonemes third.wav \
   --expected "Third." --out build/whisper/third.phonemes.json
 ```
 
@@ -269,6 +269,9 @@ alignments, and Whisper alignments use separate content-addressed caches. An
 evaluation-threshold change reuses the exact extracted bytes; a ranking-only
 change reuses complete evaluations and performs no alignment. The QA report
 exposes generation, extraction, and evaluation cache hits for each candidate.
+Yakbox recomputes cached evaluations with malformed or contradictory decisions.
+The Python synthesis result points to the selected WAV at its destination.
+Carrier and intermediate WAV paths are available when a QA directory is supplied.
 Risky clips run as a chapter preflight before long narration, and all failures
 are reported together.
 
@@ -282,7 +285,7 @@ disagreement between fixed and adaptive energy detectors.
 ## Generate a focused short-utterance package
 
 ```console
-yakbox short-test yakbox.toml \
+yakbox audio short-test --manifest yakbox.toml \
   --profile nick-whitley \
   --text "You first in?" \
   --previous-context "The door buckled behind them." \
@@ -303,11 +306,11 @@ so a difficult phrase retains every available recovery attempt.
 Use the review commands after listening:
 
 ```console
-yakbox short-review list build/short-tests
-yakbox short-review play build/short-tests/RUN/report.json
-yakbox short-review approve build/short-tests/RUN/report.json \
+yakbox audio short-review list build/short-tests
+yakbox audio short-review play build/short-tests/RUN/report.json
+yakbox audio short-review approve build/short-tests/RUN/report.json \
   --notes "Clean consonants and natural ending"
-yakbox short-review reject build/short-tests/RUN/report.json \
+yakbox audio short-review reject build/short-tests/RUN/report.json \
   --notes "Extra syllable before No"
 ```
 
@@ -324,8 +327,8 @@ short-utterance defects.
 ## Calibrate threshold changes
 
 ```console
-yakbox whisper calibrate
-yakbox --json whisper calibrate --out build/whisper-calibration.json
+yakbox audio analysis calibrate
+yakbox --json audio analysis calibrate --out build/whisper-calibration.json
 ```
 
 The checked-in v1 corpus freezes evidence for the failures found during the
@@ -391,7 +394,7 @@ maximum_vad_disagreement_ms = 500
 maximum_stationary_voiced_ms = 1200
 ```
 
-Treat these as calibrated safety settings. Run `yakbox whisper calibrate` and
+Treat these as calibrated safety settings. Run `yakbox audio analysis calibrate` and
 listen to a representative short-test set before changing them.
 
 When context extraction opens Whisper during a build,
@@ -417,6 +420,6 @@ comparison.
 General inspection also selects confidence thresholds by clip type. One-word
 clips use the strictest word-confidence, no-speech, duration, and fallback
 temperature limits. Short phrases, sentences, join windows, and chapters each
-have separate defaults. `whisper inspect --clip-type TYPE` can override the
+have separate defaults. `audio analysis transcribe --clip-type TYPE` can override the
 automatic one-word, short-phrase, or sentence classification for a deliberate
 test. The report always records the chosen profile.

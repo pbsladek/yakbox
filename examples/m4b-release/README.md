@@ -4,11 +4,11 @@ This project retains mastered WAV chapters, creates delivery MP3 chapters, and
 enables an additional M4B assembly:
 
 ```console
-yakbox validate
+yakbox check
 yakbox build
-yakbox inspect
-yakbox release check --write-manifest --label "First edition"
-yakbox assemble
+yakbox artifacts inspect
+yakbox release publish --label "First edition"
+yakbox release assemble
 ```
 
 FFmpeg and FFprobe are required. The M4B is an additional release artifact;
@@ -22,19 +22,20 @@ For an excerpt or a separate delivery folder, use the built chapter masters
 or a saved release ID.
 
 ```console
-yakbox assemble --chapter 1
+yakbox release assemble --chapter 1
 yakbox release list
-yakbox assemble --release RELEASE_ID
+yakbox release assemble --release RELEASE_ID
+yakbox release export latest --out ./book.m4b
 yakbox release export RELEASE_ID --format flac --chapter 1 --filename-style title \
-  --zip --playlist --to ./delivery.zip
+  --playlist --out ./delivery.zip
 ```
 
 
 To run the build from a persistent queue:
 
 ```console
-yakbox queue add yakbox.toml
-yakbox queue list --estimate
+yakbox queue add
+yakbox queue list --estimate --json
 yakbox queue run
 ```
 
@@ -42,5 +43,5 @@ On Apple Silicon with the local MLX Whisper model installed, export captions
 from a published release:
 
 ```console
-yakbox release transcripts RELEASE_ID --format both --to ./captions
+yakbox release transcripts RELEASE_ID --format both --out ./captions
 ```

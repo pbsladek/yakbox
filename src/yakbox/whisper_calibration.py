@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
-from yakbox.contracts import runtime_metadata
+from yakbox.contracts import is_schema_version, runtime_metadata
 from yakbox.errors import ValidationError
 from yakbox.speech.alignment import (
     AlignmentResult,
@@ -50,6 +50,14 @@ def calibrate_frozen_corpus(
     tracing = tracemalloc.is_tracing()
     if not tracing:
         tracemalloc.start()
+    try:
+        return _calibration_report(path, started)
+    finally:
+        if not tracing:
+            tracemalloc.stop()
+
+
+def _calibration_report(path: Path, started: float) -> dict[str, object]:
     raw_bytes = path.read_bytes()
     try:
         raw = tomllib.loads(raw_bytes.decode())
@@ -57,8 +65,12 @@ def calibrate_frozen_corpus(
         raise ValidationError(
             f"Cannot parse Whisper calibration corpus: {path}"
         ) from error
-    if raw.get("schema_version") != 1 or not isinstance(raw.get("cases"), list):
+    if not is_schema_version(raw.get("schema_version")) or not isinstance(
+        raw.get("cases"), list
+    ):
         raise ValidationError("Whisper calibration corpus requires schema_version = 1")
+    if not raw["cases"]:
+        raise ValidationError("Whisper calibration corpus requires at least one case")
     policy = ShortUtterancePolicy()
     cases = tuple(_evaluate_case(item, policy) for item in raw["cases"])
     false_accepts = sum(item.accepted and not item.expected_accept for item in cases)
@@ -79,8 +91,6 @@ def calibrate_frozen_corpus(
         ).encode()
     ).hexdigest()
     _current_memory, peak_memory = tracemalloc.get_traced_memory()
-    if not tracing:
-        tracemalloc.stop()
     runtime_seconds = time.perf_counter() - started
     return {
         **runtime_metadata("whisper-calibration"),
@@ -180,9 +190,9 @@ def _evaluate_case(raw: object, policy: ShortUtterancePolicy) -> CalibrationCase
 
 
 def _edit_distance(left: tuple[str, ...], right: tuple[str, ...]) -> int:
-    previous = list(range(len(right) + 1))
+    previous: list[int] = list(range(len(right) + 1))
     for left_index, left_value in enumerate(left, start=1):
-        current = [left_index]
+        current: list[int] = [left_index]
         for right_index, right_value in enumerate(right, start=1):
             current.append(
                 min(

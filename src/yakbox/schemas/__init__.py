@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from importlib.resources import files
 
+from yakbox.contracts import is_string_dict
+
 
 def load_schema(name: str, *, version: int = 1) -> dict[str, object]:
     """Load a bundled schema by contract name and explicit version."""
@@ -12,7 +14,7 @@ def load_schema(name: str, *, version: int = 1) -> dict[str, object]:
         raise ValueError("Schema version must be positive")
     resource = files(__package__).joinpath(f"{name}-v{version}.schema.json")
     value = json.loads(resource.read_text(encoding="utf-8"))
-    if not isinstance(value, dict):
+    if not is_string_dict(value):
         raise ValueError(f"Schema {name!r} is not a JSON object")
     return value
 

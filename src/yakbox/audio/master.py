@@ -132,7 +132,7 @@ def _tempo_filter(reader: wave.Wave_read, speed: float) -> str:
 
 
 def _compress_short_silence(reader: wave.Wave_read, speed: float) -> str:
-    # At this length atempo can skip a whole phoneme. Shorten only the edge silence.
+    # atempo can drop a whole phoneme on clips this short.
     frames = reader.getnframes()
     width, channels = reader.getsampwidth(), reader.getnchannels()
     frame_width = width * channels

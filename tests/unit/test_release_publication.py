@@ -4,6 +4,7 @@ import io
 import json
 from email.message import Message
 from pathlib import Path
+from unittest.mock import Mock
 from urllib.error import HTTPError, URLError
 
 import pytest
@@ -368,3 +369,88 @@ def test_publication_cli_reports_conflicts_with_failure_exit_code(
         publication.main(["verify-assets"])
     assert error.value.code == 1
     assert "checksums do not match" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        {"info": {"version": "other"}, "urls": []},
+        {"info": {"version": "0.3.2"}, "urls": {}},
+        {
+            "info": {"version": "0.3.2"},
+            "urls": [{"filename": None, "digests": {"sha256": "x"}}],
+        },
+    ],
+)
+def test_publication_rejects_inconsistent_index_metadata(
+    document: dict[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        publication,
+        "urlopen",
+        lambda *_args, **_kwargs: io.BytesIO(json.dumps(document).encode()),
+    )
+    with pytest.raises(publication.ReleasePreflightError):
+        publication._pypi_files("0.3.2")
+
+
+@pytest.mark.parametrize(("tag", "commit"), [("bad", COMMIT), (TAG, "not-a-commit")])
+def test_invalid_release_identity_stops_before_asset_collection(
+    tmp_path: Path, tag: str, commit: str
+) -> None:
+    with pytest.raises(
+        ReleasePreflightError, match="Invalid release tag or source commit"
+    ):
+        publication._assets(tmp_path, tag, commit)
+
+
+def test_invalid_github_asset_listing_stops_publication(
+    assets: publication._Assets,
+) -> None:
+    github, _ = _github(assets)
+    with pytest.raises(
+        ReleasePreflightError, match="Invalid existing GitHub release assets"
+    ):
+        publication._verify_github(github, assets, {"draft": False, "assets": {}})
+
+
+@pytest.mark.parametrize("step", ["check-pypi", "publish-github", "finish"])
+def test_publication_entrypoint_binds_each_step_to_tested_assets(
+    assets: publication._Assets,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    step: str,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("RELEASE_TAG", assets.tag)
+    monkeypatch.setenv("RELEASE_COMMIT", assets.commit)
+    monkeypatch.setenv("GH_REPO", "example/yakbox")
+    monkeypatch.setenv("RELEASE_PR", "23")
+    handler = Mock()
+    name = {
+        "check-pypi": "verify_pypi",
+        "publish-github": "publish_github",
+        "finish": "finish",
+    }[step]
+    monkeypatch.setattr(publication, name, handler)
+    publication.main([step])
+    args = handler.call_args.args
+    if step == "check-pypi":
+        assert args == (assets,)
+    else:
+        assert args[0].repository == "example/yakbox"
+        assert args[1:] == ((assets, "23") if step == "finish" else (assets,))
+
+
+def test_explicit_release_pr_is_validated_before_labels_are_changed(
+    assets: publication._Assets, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        publication,
+        "_pypi_files",
+        lambda _version: {p.name: sha256_file(p) for p in assets.distributions},
+    )
+    github, commands = _github(assets)
+    with pytest.raises(ReleasePreflightError, match="Invalid release PR number"):
+        publication.finish(github, assets, "-1")
+    assert not any(command[1] == "label" for command in commands)

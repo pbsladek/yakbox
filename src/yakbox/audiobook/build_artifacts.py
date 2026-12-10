@@ -78,3 +78,6 @@ class PlanArtifacts:
             self.remember_verified(node, record)
             return record
         return None
+
+    def all_reusable(self, nodes: tuple[PlanNode, ...]) -> bool:
+        return all(self.reusable(node) is not None for node in nodes)

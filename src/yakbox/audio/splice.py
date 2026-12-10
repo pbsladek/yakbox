@@ -36,7 +36,7 @@ class AdaptiveSpliceEvidence:
     output_duration_seconds: float
 
     def to_dict(self) -> dict[str, object]:
-        return asdict(self)
+        return asdict(self, dict_factory=dict[str, object])
 
 
 @dataclass(frozen=True, slots=True)

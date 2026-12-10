@@ -8,10 +8,10 @@ Install the [local Chatterbox extra](../../docs/getting-started.md) and run
 these commands from the example directory.
 
 ```console
-yakbox doctor yakbox.toml --backend chatterbox-local --deep
-yakbox validate
+yakbox doctor --manifest yakbox.toml --backend chatterbox-local --deep
+yakbox check
 yakbox plan
-yakbox audition --profile caro-davy --text "A short voice check."
+yakbox audio compare --profile caro-davy --text "A short voice check."
 yakbox preview --chapter 1 --lines 7-15
 yakbox build
 ```
@@ -19,7 +19,7 @@ yakbox build
 To compare voices, audition the same passage with each profile:
 
 ```console
-yakbox audition --profile andy-minter --profile caro-davy --text-file voice-quality.txt
+yakbox audio compare --profile andy-minter --profile caro-davy --text-file voice-quality.txt
 ```
 
 For automated comparison against the four reviewed baseline voices, follow
@@ -53,7 +53,7 @@ Yakbox or speech generated from these prompts. See the
 [chapter listening procedure](../../docs/local-narration-qa.md).
 
 On Apple Silicon, install the `local` and `alignment` extras and run
-`yakbox whisper models install`. Set
+`yakbox setup models whisper install`. Set
 `short_utterances.strategy = "context_extract"` to generate and crop a
 longer utterance. Keep `require_review_for_one_word = true` for release work.
 See [Whisper inspection and short-audio QA](../../docs/whisper-and-short-audio.md).
@@ -72,4 +72,4 @@ requirements and the record and verify commands.
 
 
 For a standalone line with an authorized reference recording, run
-`yakbox tts "A short voice check." --reference-audio authorized-voice.wav`.
+`yakbox audio speak "A short voice check." --reference-audio authorized-voice.wav`.

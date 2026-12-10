@@ -5,12 +5,14 @@ import math
 import struct
 import wave
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from threading import Barrier
 from typing import cast
 
 import pytest
 from tests.schema_helpers import validate_contract
+from tests.support.documents import change_json_field
 
 import yakbox.audiobook.build as build_module
 from yakbox.audio.crop import inspect_speech_islands
@@ -21,6 +23,8 @@ from yakbox.audiobook import (
     normalize_sources,
     plan_audiobook,
 )
+from yakbox.audiobook import repair as repair_module
+from yakbox.audiobook import repairs as repairs_module
 from yakbox.audiobook.assembly_manifest import (
     assembly_manifest_path,
     locate_assembly_time,
@@ -40,7 +44,7 @@ from yakbox.audiobook.repair import (
     stage_repair_batch_entry,
 )
 from yakbox.audiobook.repairs import install_approved_repair, load_approved_repairs
-from yakbox.errors import ValidationError
+from yakbox.errors import ArtifactError, BuildError, ValidationError
 from yakbox.speech import ChatterboxSynthesisOptions
 
 
@@ -480,3 +484,187 @@ def test_concurrent_approvals_merge_and_share_audio(tmp_path: Path) -> None:
     assert (one.chunk_id, two.chunk_id) == ("one", "two")
     assert one.audio_path == two.audio_path
     assert one.audio_path.read_bytes() == candidate.read_bytes()
+
+
+@pytest.mark.asyncio
+async def test_invalid_repair_plans_create_no_sessions(book_workspace: Path) -> None:
+    manifest = load_manifest(book_workspace / "yakbox.toml")
+    node = _synthesis_node(manifest)
+    plan = plan_repair(manifest, chunk_id=node.chunk_ids[0])
+    for takes, passing in ((0, 1), (21, 1), (1, 2), (1, 0)):
+        with pytest.raises(ValidationError, match="takes"):
+            await generate_repair_session(
+                manifest, plan, takes=takes, minimum_passing_takes=passing
+            )
+        with pytest.raises(ValidationError, match="takes"):
+            await generate_repair_batch(
+                manifest, (plan,), takes=takes, minimum_passing_takes=passing
+            )
+    with pytest.raises(ValidationError, match="at least one"):
+        await generate_repair_batch(manifest, ())
+    with pytest.raises(ValidationError, match="one chapter"):
+        await generate_repair_batch(manifest, (plan, replace(plan, chapter_id="other")))
+    assert not (manifest.root / ".yakbox/repair-sessions").exists()
+    assert not (manifest.root / ".yakbox/repair-batches").exists()
+
+
+@pytest.mark.asyncio
+async def test_corrupt_repair_sessions_cannot_install_audio(
+    book_workspace: Path,
+) -> None:
+    manifest = load_manifest(book_workspace / "yakbox.toml")
+    plan = plan_repair(
+        manifest,
+        chunk_id=_synthesis_node(manifest).chunk_ids[0],
+        mode=RepairMode.TARGET_ONLY,
+    )
+    session = await generate_repair_session(manifest, plan, takes=1, whisper_qa=False)
+    original = session.report_path.read_bytes()
+    for field, value in (
+        ("$schema", "wrong"),
+        ("plan", None),
+        ("plan.target", ""),
+        ("plan.chunks", []),
+        ("takes", {}),
+        ("takes.0.number", 23),
+        ("takes.0.accepted", False),
+        ("takes.0.accepted", "false"),
+        ("takes.0.number", True),
+        ("takes.0.chunks", []),
+        ("takes.0.chunks.0", None),
+        ("takes.0.chunks.0.sha256", "a" * 64),
+        ("plan.chunks.0.text_sha256", "a" * 64),
+    ):
+        session.report_path.write_bytes(original)
+        change_json_field(session.report_path, field, value)
+        with pytest.raises(ValidationError):
+            approve_repair_session(manifest, repair_id=session.id, take=1)
+        assert load_approved_repairs(manifest.root, "default") == ()
+
+
+def test_batch_reader_and_finalizer_reject_damaged_staging(
+    book_workspace: Path,
+) -> None:
+    manifest = load_manifest(book_workspace / "yakbox.toml")
+    batch = begin_repair_batch(manifest)
+    with pytest.raises(ValidationError, match="empty"):
+        finalize_repair_batch(manifest, batch_id=batch.id)
+    original = batch.report_path.read_bytes()
+    for field, value in (("$schema", "wrong"), ("entries", {}), ("entries", [None])):
+        batch.report_path.write_bytes(original)
+        change_json_field(batch.report_path, field, value)
+        with pytest.raises(ValidationError):
+            finalize_repair_batch(manifest, batch_id=batch.id)
+    for entry, message in (
+        ({}, "session ID"),
+        ({"repair_id": 42, "take": 1}, "session ID"),
+        ({"repair_id": "session"}, "take number"),
+        ({"repair_id": "session", "take": True}, "take number"),
+        ({"repair_id": "session", "take": "1"}, "take number"),
+        ({"repair_id": "session", "take": 0}, "take number"),
+    ):
+        batch.report_path.write_bytes(original)
+        change_json_field(batch.report_path, "entries", [entry])
+        with pytest.raises(ValidationError, match=message):
+            finalize_repair_batch(manifest, batch_id=batch.id)
+    batch.report_path.unlink()
+    with pytest.raises(ValidationError, match="Cannot read"):
+        finalize_repair_batch(manifest, batch_id=batch.id)
+    assert load_approved_repairs(manifest.root, "default") == ()
+
+
+@pytest.mark.asyncio
+async def test_subchunk_repairs_require_the_exact_cached_original(
+    book_workspace: Path,
+) -> None:
+    manifest = load_manifest(book_workspace / "yakbox.toml")
+    result = await build_audiobook(manifest, through_stage="synthesize")
+    assert result.status == "complete"
+    plan = plan_repair(manifest, text_match="opening", mode=RepairMode.SENTENCE)
+    (chunk,) = plan.chunks
+    cached = repair_module._current_chunk_audio(manifest, plan, chunk)
+    assert cached.is_file()
+    timeline = assembly_manifest_path(
+        book_workspace, target=plan.target, chapter_id=plan.chapter_id
+    )
+    original = timeline.read_bytes()
+    for field, value, message in (
+        ("chunks", None, "no chunks"),
+        ("chunks.0.text_sha256", "bad", "stale"),
+        ("chunks.0.cache_fingerprint", None, "no reusable"),
+        ("chunks.0.cache_fingerprint", "f" * 64, "missing"),
+    ):
+        timeline.write_bytes(original)
+        change_json_field(timeline, field, value)
+        with pytest.raises(BuildError, match=message):
+            repair_module._current_chunk_audio(manifest, plan, chunk)
+    assert cached.is_file()
+
+
+def test_scene_and_paragraph_repairs_respect_pauses_and_source_boundaries(
+    book_workspace: Path,
+) -> None:
+    path = book_workspace / "source/book.md"
+    path.write_text(
+        "# One\n\nBefore.\n\n<!-- yakbox:speech:pause ms=80 -->\n\n"
+        "First.\n\nMiddle.\n\nLast.\n"
+    )
+    manifest = load_manifest(book_workspace / "yakbox.toml")
+    scene = plan_repair(manifest, text_match="Middle", mode=RepairMode.SCENE)
+    assert tuple(item.text for item in scene.chunks) == ("First.", "Middle.", "Last.")
+    paragraph = plan_repair(manifest, text_match="Middle", mode=RepairMode.PARAGRAPH)
+    assert tuple(item.text for item in paragraph.chunks) == ("Middle.",)
+    for text, line in ((None, None), ("absent", None), (".", None), ("Before", 3)):
+        with pytest.raises(ValidationError):
+            plan_repair(manifest, text_match=text, source_line=line)
+
+
+def test_approved_repair_store_rejects_unusable_audio_and_tampered_records(
+    tmp_path: Path,
+) -> None:
+    candidate = tmp_path / "candidate.wav"
+    candidate.write_bytes(b"candidate")
+    install = repairs_module.RepairInstall(
+        "intro", "a" * 64, "default", "chapter.md", 1, 2, "session", 1, candidate
+    )
+    for items, message in (
+        ((), "empty"),
+        ((install, install), "duplicate"),
+        ((replace(install, take=0),), "positive"),
+    ):
+        with pytest.raises(ValidationError, match=message):
+            repairs_module.install_approved_repairs(tmp_path, "default", installs=items)
+    (installed,) = repairs_module.install_approved_repairs(
+        tmp_path, "default", installs=(install,)
+    )
+    path = repairs_module.approved_repairs_path(tmp_path, "default")
+    original = path.read_bytes()
+    for field, value in (
+        ("$schema", "bad"),
+        ("repairs", {}),
+        ("repairs.0", None),
+        ("repairs.0.source", []),
+        ("repairs.0.take", None),
+        ("repairs.0.audio_sha256", "f" * 64),
+        ("repairs.0.fingerprint", "f" * 64),
+    ):
+        path.write_bytes(original)
+        change_json_field(path, field, value)
+        with pytest.raises(ValidationError):
+            load_approved_repairs(tmp_path, "default")
+    intact = json.loads(original)
+    intact["repairs"] *= 2
+    path.write_text(json.dumps(intact))
+    with pytest.raises(ValidationError, match="duplicate"):
+        load_approved_repairs(tmp_path, "default")
+    path.write_bytes(original)
+    installed.audio_path.write_bytes(b"changed")
+    with pytest.raises(ArtifactError, match="digest"):
+        repairs_module.install_approved_repairs(
+            tmp_path, "default", installs=(install,)
+        )
+    candidate.unlink()
+    with pytest.raises(ArtifactError, match="missing"):
+        repairs_module.install_approved_repairs(
+            tmp_path, "default", installs=(install,)
+        )

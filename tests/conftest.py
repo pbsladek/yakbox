@@ -10,7 +10,7 @@ _OPT_IN_DIRS = {_SUITES / "live", _SUITES / "performance"}
 
 
 def pytest_ignore_collect(collection_path: Path, config: pytest.Config) -> bool | None:
-    # Explicit marker selections still discover every suite, including `-m live`.
+    # Explicit marker selections must still discover the opt-in suites.
     if (
         collection_path in _OPT_IN_DIRS
         and config.getoption("markexpr") == "not live and not performance"

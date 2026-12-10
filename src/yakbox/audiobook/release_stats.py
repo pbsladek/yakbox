@@ -19,7 +19,7 @@ class ReleaseStatistics:
     mp3_bytes: int | None
 
     def to_dict(self) -> dict[str, object]:
-        return asdict(self)
+        return asdict(self, dict_factory=dict[str, object])
 
 
 def measure_release(

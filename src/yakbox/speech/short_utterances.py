@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import asdict, dataclass
+import math
+from dataclasses import asdict, dataclass, fields
 from enum import StrEnum
+from typing import ClassVar, Self
 
 import regex
 
@@ -59,6 +61,185 @@ _MINIMUM_ACOUSTIC_THRESHOLD_DBFS = -120
 
 
 @dataclass(frozen=True, slots=True)
+class _StageSettings:
+    stage: ClassVar[str]
+
+    @classmethod
+    def from_policy(cls, policy: ShortUtterancePolicy) -> Self:
+        return cls(**{item.name: getattr(policy, item.name) for item in fields(cls)})
+
+    @property
+    def fingerprint(self) -> str:
+        return _policy_fingerprint(
+            f"{SHORT_UTTERANCE_POLICY_VERSION}-{self.stage}-v1", asdict(self)
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class _GenerationSettings(_StageSettings):
+    stage = "generation"
+    strategy: ShortUtteranceStrategy
+    maximum_words: int
+    candidate_count: int
+    prefer_natural_context: bool
+    carrier_positions: tuple[CarrierPosition, ...]
+
+    def __post_init__(self) -> None:
+        _validate_positive_int(self.maximum_words, "maximum_words")
+        _validate_positive_int(self.candidate_count, "candidate_count")
+        if not self.carrier_positions:
+            raise ValidationError(
+                "short_utterances.carrier_positions must not be empty"
+            )
+
+
+@dataclass(frozen=True, slots=True)
+class _ExtractionSettings(_StageSettings):
+    stage = "extraction"
+    alignment_backend: str
+    alignment_model: str
+    alignment_revision: str | None
+    alignment_aliases: tuple[tuple[str, tuple[str, ...]], ...]
+    prompted_timing: bool
+    decode_consensus: bool
+    prompt_sensitivity: bool
+    maximum_consensus_timing_delta_ms: int
+    hallucination_silence_threshold: float
+    alignment_timeout_seconds: float
+    pre_roll_ms: int
+    post_roll_ms: int
+    fade_ms: int
+
+    def __post_init__(self) -> None:
+        if not self.alignment_backend.strip() or not self.alignment_model.strip():
+            raise ValidationError("short_utterance alignment settings cannot be empty")
+        _validate_alignment_aliases(self.alignment_aliases)
+        _validate_positive(
+            self.hallucination_silence_threshold, "hallucination_silence_threshold"
+        )
+        _validate_positive(self.alignment_timeout_seconds, "alignment_timeout_seconds")
+        _validate_timings(
+            self.maximum_consensus_timing_delta_ms,
+            self.pre_roll_ms,
+            self.post_roll_ms,
+            self.fade_ms,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class _EvaluationSettings(_StageSettings):
+    stage = "evaluation"
+    minimum_alignment_confidence: float
+    minimum_extracted_confidence: float
+    minimum_one_word_confidence: float
+    minimum_short_phrase_confidence: float
+    minimum_segment_average_log_probability: float
+    maximum_segment_compression_ratio: float
+    maximum_segment_no_speech_probability: float
+    maximum_segment_temperature: float
+    maximum_extra_speech_ms: int
+    maximum_internal_token_gap_ms: int
+    maximum_token_duration_ms: int
+    acoustic_refinement: bool
+    acoustic_threshold_dbfs: float
+    speech_island_gap_ms: int
+    minimum_edge_silence_ms: int
+    maximum_edge_silence_ms: int
+    maximum_clipped_sample_ratio: float
+    maximum_boundary_jump_ratio: float
+    maximum_vad_disagreement_ms: int
+    maximum_stationary_voiced_ms: int
+    minimum_pause_ms: int
+
+    def __post_init__(self) -> None:
+        _validate_positive(
+            self.maximum_segment_compression_ratio, "maximum_segment_compression_ratio"
+        )
+        _validate_positive_int(
+            self.maximum_token_duration_ms, "maximum_token_duration_ms"
+        )
+        if not math.isfinite(self.minimum_segment_average_log_probability):
+            raise ValidationError(
+                "short_utterances.minimum_segment_average_log_probability "
+                "must be finite"
+            )
+        if not _MINIMUM_ACOUSTIC_THRESHOLD_DBFS <= self.acoustic_threshold_dbfs <= 0:
+            raise ValidationError(
+                "short_utterances.acoustic_threshold_dbfs must be between -120 and 0"
+            )
+        if self.minimum_edge_silence_ms > self.maximum_edge_silence_ms:
+            raise ValidationError(
+                "short_utterances.minimum_edge_silence_ms must not exceed "
+                "maximum_edge_silence_ms"
+            )
+        _validate_timings(
+            self.maximum_extra_speech_ms,
+            self.maximum_internal_token_gap_ms,
+            self.speech_island_gap_ms,
+            self.minimum_edge_silence_ms,
+            self.maximum_edge_silence_ms,
+            self.maximum_vad_disagreement_ms,
+            self.maximum_stationary_voiced_ms,
+            self.minimum_pause_ms,
+        )
+        _validate_confidence(
+            self.minimum_alignment_confidence, "minimum_alignment_confidence"
+        )
+        _validate_confidence(
+            self.minimum_extracted_confidence, "minimum_extracted_confidence"
+        )
+        _validate_confidence(
+            self.minimum_one_word_confidence, "minimum_one_word_confidence"
+        )
+        _validate_confidence(
+            self.minimum_short_phrase_confidence, "minimum_short_phrase_confidence"
+        )
+        _validate_confidence(
+            self.maximum_segment_no_speech_probability,
+            "maximum_segment_no_speech_probability",
+        )
+        _validate_confidence(
+            self.maximum_segment_temperature, "maximum_segment_temperature"
+        )
+        _validate_confidence(
+            self.maximum_clipped_sample_ratio, "maximum_clipped_sample_ratio"
+        )
+        _validate_confidence(
+            self.maximum_boundary_jump_ratio, "maximum_boundary_jump_ratio"
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class _SelectionSettings(_StageSettings):
+    stage = "selection"
+    candidate_confidence_tolerance: float
+    prefer_natural_context: bool
+    failure: ShortUtteranceFailure
+    require_review_for_one_word: bool
+    keep_candidates: bool
+
+    def __post_init__(self) -> None:
+        _validate_confidence(
+            self.candidate_confidence_tolerance, "candidate_confidence_tolerance"
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class _JoinSettings(_StageSettings):
+    stage = "join"
+    automatic_join_inspection: bool
+    join_inspection_window_seconds: float
+    alignment_backend: str
+    alignment_model: str
+    alignment_revision: str | None
+
+    def __post_init__(self) -> None:
+        _validate_positive(
+            self.join_inspection_window_seconds, "join_inspection_window_seconds"
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class ShortUtterancePolicy:
     """Manifest-controlled safety and candidate-generation settings."""
 
@@ -109,99 +290,14 @@ class ShortUtterancePolicy:
     keep_candidates: bool = False
 
     def __post_init__(self) -> None:
-        if self.maximum_words < 1:
-            raise ValidationError("short_utterances.maximum_words must be positive")
-        if self.candidate_count < 1:
-            raise ValidationError("short_utterances.candidate_count must be positive")
-        if not self.carrier_positions:
-            raise ValidationError(
-                "short_utterances.carrier_positions must not be empty"
-            )
-        _validate_confidence(
-            self.minimum_alignment_confidence,
-            "minimum_alignment_confidence",
-        )
-        _validate_confidence(
-            self.minimum_extracted_confidence,
-            "minimum_extracted_confidence",
-        )
-        _validate_confidence(
-            self.minimum_one_word_confidence,
-            "minimum_one_word_confidence",
-        )
-        _validate_confidence(
-            self.minimum_short_phrase_confidence,
-            "minimum_short_phrase_confidence",
-        )
-        _validate_confidence(
-            self.candidate_confidence_tolerance,
-            "candidate_confidence_tolerance",
-        )
-        _validate_confidence(
-            self.maximum_segment_no_speech_probability,
-            "maximum_segment_no_speech_probability",
-        )
-        _validate_confidence(
-            self.maximum_segment_temperature,
-            "maximum_segment_temperature",
-        )
-        _validate_positive(
-            self.hallucination_silence_threshold,
-            "hallucination_silence_threshold",
-        )
-        _validate_confidence(
-            self.maximum_clipped_sample_ratio,
-            "maximum_clipped_sample_ratio",
-        )
-        _validate_confidence(
-            self.maximum_boundary_jump_ratio,
-            "maximum_boundary_jump_ratio",
-        )
-        if self.alignment_timeout_seconds <= 0:
-            raise ValidationError(
-                "short_utterances.alignment_timeout_seconds must be positive"
-            )
-        _validate_positive(
-            self.join_inspection_window_seconds,
-            "join_inspection_window_seconds",
-        )
-        _validate_positive(
-            self.maximum_token_duration_ms,
-            "maximum_token_duration_ms",
-        )
-        if self.maximum_segment_compression_ratio <= 0:
-            raise ValidationError(
-                "short_utterances.maximum_segment_compression_ratio must be positive"
-            )
-        nonnegative = (
-            self.maximum_extra_speech_ms,
-            self.maximum_internal_token_gap_ms,
-            self.maximum_token_duration_ms,
-            self.maximum_consensus_timing_delta_ms,
-            self.speech_island_gap_ms,
-            self.minimum_edge_silence_ms,
-            self.maximum_edge_silence_ms,
-            self.maximum_vad_disagreement_ms,
-            self.maximum_stationary_voiced_ms,
-            self.minimum_pause_ms,
-            self.pre_roll_ms,
-            self.post_roll_ms,
-            self.fade_ms,
-        )
-        if any(value < 0 for value in nonnegative):
-            raise ValidationError("short_utterance timing settings cannot be negative")
-        if self.minimum_edge_silence_ms > self.maximum_edge_silence_ms:
-            raise ValidationError(
-                "short_utterances.minimum_edge_silence_ms must not exceed "
-                "maximum_edge_silence_ms"
-            )
-        if not _MINIMUM_ACOUSTIC_THRESHOLD_DBFS <= self.acoustic_threshold_dbfs <= 0:
-            raise ValidationError(
-                "short_utterances.acoustic_threshold_dbfs must be between -120 and 0"
-            )
-        if not self.alignment_backend.strip() or not self.alignment_model.strip():
-            raise ValidationError("short_utterance alignment settings cannot be empty")
-        _validate_alignment_aliases(self.alignment_aliases)
+        for group in (
+            _GenerationSettings,
+            _ExtractionSettings,
+            _EvaluationSettings,
+            _SelectionSettings,
+            _JoinSettings,
+        ):
+            group.from_policy(self)
 
     @property
     def alignment_alias_map(self) -> dict[str, tuple[str, ...]]:
@@ -225,143 +321,46 @@ class ShortUtterancePolicy:
     @property
     def generation_fingerprint(self) -> str:
         """Return the identity of candidate recipes, independent of QA policy."""
-        payload = json.dumps(
-            {
-                "version": f"{SHORT_UTTERANCE_POLICY_VERSION}-generation-v1",
-                "strategy": self.strategy,
-                "maximum_words": self.maximum_words,
-                "candidate_count": self.candidate_count,
-                "prefer_natural_context": self.prefer_natural_context,
-                "carrier_positions": self.carrier_positions,
-            },
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode()
-        return hashlib.sha256(payload).hexdigest()
+        return _GenerationSettings.from_policy(self).fingerprint
 
     @property
     def evaluation_fingerprint(self) -> str:
         """Return the identity of per-candidate hard gates."""
-        generation_fields = {
-            "strategy",
-            "maximum_words",
-            "candidate_count",
-            "prefer_natural_context",
-            "carrier_positions",
-            "automatic_join_inspection",
-            "join_inspection_window_seconds",
-            "keep_candidates",
-        }
-        extraction_fields = {
-            "alignment_backend",
-            "alignment_model",
-            "alignment_revision",
-            "alignment_aliases",
-            "prompted_timing",
-            "decode_consensus",
-            "prompt_sensitivity",
-            "maximum_consensus_timing_delta_ms",
-            "hallucination_silence_threshold",
-            "alignment_timeout_seconds",
-            "pre_roll_ms",
-            "post_roll_ms",
-            "fade_ms",
-        }
-        selection_fields = {
-            "candidate_confidence_tolerance",
-            "failure",
-            "require_review_for_one_word",
-        }
-        payload = json.dumps(
-            {
-                "version": f"{SHORT_UTTERANCE_POLICY_VERSION}-evaluation-v1",
-                **{
-                    key: value
-                    for key, value in asdict(self).items()
-                    if key
-                    not in generation_fields | extraction_fields | selection_fields
-                },
-            },
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode()
-        return hashlib.sha256(payload).hexdigest()
+        return _EvaluationSettings.from_policy(self).fingerprint
 
     @property
     def extraction_fingerprint(self) -> str:
         """Return the identity of alignment and carrier-crop behavior."""
-        fields = (
-            "alignment_backend",
-            "alignment_model",
-            "alignment_revision",
-            "alignment_aliases",
-            "prompted_timing",
-            "decode_consensus",
-            "prompt_sensitivity",
-            "maximum_consensus_timing_delta_ms",
-            "hallucination_silence_threshold",
-            "alignment_timeout_seconds",
-            "pre_roll_ms",
-            "post_roll_ms",
-            "fade_ms",
-        )
-        values = asdict(self)
-        payload = json.dumps(
-            {
-                "version": f"{SHORT_UTTERANCE_POLICY_VERSION}-extraction-v1",
-                **{key: values[key] for key in fields},
-            },
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode()
-        return hashlib.sha256(payload).hexdigest()
+        return _ExtractionSettings.from_policy(self).fingerprint
 
     @property
     def selection_fingerprint(self) -> str:
         """Return the identity of ranking and post-selection review behavior."""
-        payload = json.dumps(
-            {
-                "version": f"{SHORT_UTTERANCE_POLICY_VERSION}-selection-v1",
-                "candidate_confidence_tolerance": self.candidate_confidence_tolerance,
-                "prefer_natural_context": self.prefer_natural_context,
-                "failure": self.failure,
-                "require_review_for_one_word": self.require_review_for_one_word,
-                "keep_candidates": self.keep_candidates,
-            },
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode()
-        return hashlib.sha256(payload).hexdigest()
+        return _SelectionSettings.from_policy(self).fingerprint
 
     @property
     def join_fingerprint(self) -> str:
         """Return the identity of post-assembly join inspection policy."""
-        payload = json.dumps(
-            {
-                "version": f"{SHORT_UTTERANCE_POLICY_VERSION}-join-v1",
-                "automatic_join_inspection": self.automatic_join_inspection,
-                "join_inspection_window_seconds": self.join_inspection_window_seconds,
-                "alignment_backend": self.alignment_backend,
-                "alignment_model": self.alignment_model,
-                "alignment_revision": self.alignment_revision,
-            },
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode()
-        return hashlib.sha256(payload).hexdigest()
+        return _JoinSettings.from_policy(self).fingerprint
 
     @property
     def fingerprint(self) -> str:
         """Return the compatibility identity covering every behavior setting."""
-        payload = json.dumps(
-            {
-                "version": SHORT_UTTERANCE_POLICY_VERSION,
-                **asdict(self),
-            },
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode()
-        return hashlib.sha256(payload).hexdigest()
+        return _policy_fingerprint(SHORT_UTTERANCE_POLICY_VERSION, asdict(self))
+
+
+def _policy_fingerprint(version: str, settings: dict[str, object]) -> str:
+    payload = json.dumps(
+        {"version": version, **settings}, sort_keys=True, separators=(",", ":")
+    ).encode()
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _validate_timings(*values: int) -> None:
+    if any(type(value) is not int or value < 0 for value in values):
+        raise ValidationError(
+            "short_utterance timing settings must be nonnegative integers"
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -378,8 +377,13 @@ def _validate_confidence(value: float, name: str) -> None:
         raise ValidationError(f"short_utterances.{name} must be between 0 and 1")
 
 
+def _validate_positive_int(value: int, name: str) -> None:
+    if type(value) is not int or value < 1:
+        raise ValidationError(f"short_utterances.{name} must be a positive integer")
+
+
 def _validate_positive(value: float, name: str) -> None:
-    if value <= 0:
+    if not math.isfinite(value) or value <= 0:
         raise ValidationError(f"short_utterances.{name} must be positive")
 
 

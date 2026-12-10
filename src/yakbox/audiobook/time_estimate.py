@@ -12,7 +12,7 @@ from statistics import median
 from typing import TYPE_CHECKING
 
 from yakbox._files import sha256_bytes
-from yakbox.contracts import schema_uri
+from yakbox.contracts import is_schema_version, is_string_dict, schema_uri
 from yakbox.fingerprints import backend_fingerprint, media_tool_fingerprint
 
 if TYPE_CHECKING:
@@ -174,9 +174,9 @@ def _report(directory: Path, name: str, schema: str) -> dict[str, object] | None
     except OSError, ValueError:
         return None
     if (
-        isinstance(raw, dict)
+        is_string_dict(raw)
         and raw.get("$schema") == schema_uri(schema)
-        and raw.get("schema_version") == 1
+        and is_schema_version(raw.get("schema_version"))
     ):
         return raw
     return None

@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import cast
 
 from yakbox._files import atomic_write_json, sha256_file
-from yakbox.contracts import runtime_metadata
+from yakbox.contracts import is_schema_version, is_timestamp, runtime_metadata
 from yakbox.errors import ValidationError
 from yakbox.speech.analysis_cutover import CutoverEvidence, CutoverEvidenceKind
 from yakbox.speech.analysis_fingerprints import semantic_fingerprint
@@ -212,10 +212,10 @@ def load_independent_evidence(path: Path) -> IndependentEvidenceAttestation:
     }
     if set(raw) != expected or raw.get("$schema") != _SCHEMA:
         raise ValidationError("Independent evidence fields are invalid")
-    if raw.get("schema_version") != 1:
+    if not is_schema_version(raw.get("schema_version")):
         raise ValidationError("Independent evidence schema version is unsupported")
-    if not isinstance(raw.get("yakbox_version"), str) or not isinstance(
-        raw.get("timestamp"), str
+    if not isinstance(raw.get("yakbox_version"), str) or not is_timestamp(
+        raw.get("timestamp")
     ):
         raise ValidationError("Independent evidence metadata is invalid")
     try:

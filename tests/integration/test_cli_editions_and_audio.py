@@ -13,8 +13,8 @@ from typing import Any, cast
 from zipfile import ZipFile
 
 import pytest
-from click.testing import CliRunner
 from tests.schema_helpers import validate_contract
+from tests.support.cli import invoke_json
 
 from yakbox import direct_batch
 from yakbox._files import sha256_file
@@ -23,17 +23,8 @@ from yakbox.audio.processes import run_command
 from yakbox.audiobook.manifest import load_manifest
 from yakbox.audiobook.planner import plan_audiobook
 from yakbox.audiobook.sources import normalize_manifest
-from yakbox.cli import main
 from yakbox.speech import SpeechArtifact, SpeechSynthesisRequest, TextToSpeechService
 from yakbox.speech.services import FakeSpeechService
-
-
-def _invoke(*args: str, expect: int = 0) -> dict[str, Any]:
-    result = CliRunner().invoke(main, ["--json", *args])
-    assert result.exit_code == expect, result.output or result.exception
-    payload = json.loads(result.output)
-    validate_contract("cli-output", payload)
-    return cast(dict[str, Any], payload.get("error", payload.get("data")))
 
 
 def _record_speech(monkeypatch: pytest.MonkeyPatch) -> list[SpeechSynthesisRequest]:
@@ -94,12 +85,12 @@ strip_attribution_tags = true
     assert solo.profile == "mara"
     assert solo.document_sha256 != base.sha256
     requests = _record_speech(monkeypatch)
-    args = ("build", str(manifest_path), "--through", "synthesize")
-    _invoke(*args)
+    args = ("build", "--manifest", str(manifest_path), "--through", "synthesize")
+    invoke_json(*args)
     assert {item.voice for item in requests} == {"narrator", "mara"}
     assert all("Mara whispered" not in item.text for item in requests)
     requests.clear()
-    _invoke(*args, "--target", "solo")
+    invoke_json(*args, "--target", "solo")
     assert {item.voice for item in requests} == {"mara"}
     assert any("Mara whispered" in item.text for item in requests)
     assert inspect_audio(book_workspace / "build/solo/raw/0001-opening.wav").valid
@@ -114,8 +105,8 @@ def test_stable_chapter_ids_reuse_audio_after_rename_and_reorder(
         "<!-- yakbox:speech:pause ms=200 -->\n\nLet's begin.\n\n"
         "# Closing {#closing}\n\nThank you for listening.\n"
     )
-    args = ("build", str(book_workspace / "yakbox.toml"))
-    _invoke(*args)
+    args = ("build", "--manifest", str(book_workspace / "yakbox.toml"))
+    invoke_json(*args)
     requests = _record_speech(monkeypatch)
     output = book_workspace / "build/yakbox"
     before = sha256_file(output / "raw/opening.wav")
@@ -124,7 +115,7 @@ def test_stable_chapter_ids_reuse_audio_after_rename_and_reorder(
         "# A New Opening {#opening}\n\nWelcome to the story.\n\n"
         "<!-- yakbox:speech:pause ms=200 -->\n\nLet's begin.\n"
     )
-    build = _invoke(*args)
+    build = invoke_json(*args)
     assert requests == []
     assert "opening:synthesize" in build["reused_nodes"]
     assert "closing:synthesize" in build["reused_nodes"]
@@ -158,7 +149,9 @@ def test_chapter_id_rejects_duplicates_and_unsafe_values(
     )
     assert (
         message
-        in _invoke("validate", str(book_workspace / "yakbox.toml"), expect=1)["message"]
+        in invoke_json(
+            "check", "--manifest", str(book_workspace / "yakbox.toml"), expect=1
+        )["message"]
     )
 
 
@@ -173,8 +166,8 @@ def test_edition_pause_changes_join_timing_and_reuses_speech(
         "A final paragraph.\n"
     )
     path.write_text(path.read_text().replace("chunk_chars = 100", "chunk_chars = 52"))
-    args = ("build", str(path), "--through", "synthesize")
-    _invoke(*args)
+    args = ("build", "--manifest", str(path), "--through", "synthesize")
+    invoke_json(*args)
     joined = book_workspace / "build/yakbox/raw/0001-pauses.wav"
     with wave.open(str(joined), "rb") as reader:
         baseline, rate = reader.getnframes(), reader.getframerate()
@@ -190,12 +183,12 @@ def test_edition_pause_changes_join_timing_and_reuses_speech(
         "explicit_pause",
         "paragraph",
     )
-    _invoke(*args)
+    invoke_json(*args)
     with wave.open(str(joined), "rb") as reader:
         assert reader.getnframes() - baseline == round(0.51 * rate)
     with path.open("a", encoding="utf-8") as stream:
         stream.write("paragraph_pause_ms = 860\n")
-    _invoke(*args)
+    invoke_json(*args)
     assert requests == []
     with wave.open(str(joined), "rb") as reader:
         assert reader.getnframes() - baseline == round(1.12 * rate)
@@ -224,7 +217,15 @@ def labeled_release(book_workspace: Path) -> tuple[Path, Path, dict[str, Any]]:
         "1",
         str(book_workspace / "cover.png"),
     )
-    result = _invoke("build", str(manifest), "--publish", "--label", "Library edition")
+    result = invoke_json(
+        "release",
+        "publish",
+        "--build",
+        "--manifest",
+        str(manifest),
+        "--label",
+        "Library edition",
+    )
     path = Path(result["release_manifest"])
     snapshot = json.loads(path.read_bytes())
     validate_contract("audiobook-release", snapshot)
@@ -259,14 +260,14 @@ def test_release_labels_and_selected_flac_zip_use_archived_assets(
 ) -> None:
     manifest, path, snapshot = labeled_release
     assert snapshot["label"] == "Library edition"
-    result = _invoke("release", "list", str(manifest))
+    result = invoke_json("release", "list", "--manifest", str(manifest))
     validate_contract("audiobook-release-list", result)
     assert result["releases"][0]["label"] == "Library edition"
-    second = _invoke(
+    second = invoke_json(
         "release",
-        "check",
+        "publish",
+        "--manifest",
         str(manifest),
-        "--write-manifest",
         "--label",
         "Author edition",
     )
@@ -277,11 +278,14 @@ def test_release_labels_and_selected_flac_zip_use_archived_assets(
     (manifest.parent / "cover.png").unlink()
     (manifest.parent / "source/book.md").unlink()
     assert {
-        item["label"] for item in _invoke("release", "list", str(manifest))["releases"]
+        item["label"]
+        for item in invoke_json("release", "list", "--manifest", str(manifest))[
+            "releases"
+        ]
     } == {"Library edition", "Author edition"}
     destination = manifest.parent / "delivery.zip"
     options = ("release", "export", snapshot["release_id"], "--manifest", str(manifest))
-    result = _invoke(
+    result = invoke_json(
         *options,
         "--format",
         "flac",
@@ -289,8 +293,7 @@ def test_release_labels_and_selected_flac_zip_use_archived_assets(
         "3,first",
         "--include-cover",
         "--playlist",
-        "--zip",
-        "--to",
+        "--out",
         str(destination),
     )
     assert result["files"] == ["first.flac", "last.flac"]
@@ -318,17 +321,28 @@ def test_release_labels_and_selected_flac_zip_use_archived_assets(
     assert _decoded_digest(extracted) == _decoded_digest(archived_wav)
     (path.parent / snapshot["book"]["cover_path"]).write_bytes(b"damaged")
     broken = manifest.parent / "failed-export"
-    _invoke(
-        *options, "--include-cover", "--chapter", "1", "--to", str(broken), expect=1
+    invoke_json(
+        *options, "--include-cover", "--chapter", "1", "--out", str(broken), expect=1
     )
     assert not broken.exists()
 
 
 def test_label_requires_publication(book_workspace: Path) -> None:
     manifest = str(book_workspace / "yakbox.toml")
-    _invoke("build", manifest, "--label", "Draft", expect=2)
-    _invoke("release", "check", manifest, "--label", "Draft", expect=1)
-    _invoke("build", manifest, "--publish", "--label", "  ", expect=1)
+    invoke_json("build", "--manifest", manifest, "--label", "Draft", expect=2)
+    invoke_json(
+        "release", "check", "--manifest", manifest, "--label", "Draft", expect=2
+    )
+    invoke_json(
+        "release",
+        "publish",
+        "--build",
+        "--manifest",
+        manifest,
+        "--label",
+        "  ",
+        expect=1,
+    )
     assert not (book_workspace / "build").exists()
 
 
@@ -343,9 +357,9 @@ def test_standalone_tts_speed_preserves_pitch(
         if output_format == "mp3"
         else ("--backend", "fake")
     )
-    args = ("tts", "A steady tone for testing narration speed. " * 4, *mode)
-    _invoke(*args, "--out", str(slow))
-    rendered = _invoke(
+    args = ("audio", "speak", "A steady tone for testing narration speed. " * 4, *mode)
+    invoke_json(*args, "--out", str(slow))
+    rendered = invoke_json(
         *args, "--speed", "1.6", "--format", output_format, "--out", str(fast)
     )
     assert rendered["sha256"] == sha256_file(fast)
@@ -371,7 +385,7 @@ def _tone_frequency(path: Path, *, trim: int = 1000) -> float:
         str(raw_path),
     )
     raw = raw_path.read_bytes()
-    samples = struct.unpack(f"<{len(raw) // 2}h", raw)
+    samples = cast(tuple[int, ...], struct.unpack(f"<{len(raw) // 2}h", raw))
     steady = samples[trim:-trim]
     crossings = sum(a <= 0 < b for a, b in pairwise(steady))
     return crossings * 16_000 / len(steady)
@@ -387,15 +401,16 @@ def test_clip_copies_stereo_frames_and_preserves_source(tmp_path: Path) -> None:
         writer.setparams((2, 2, 8_000, 128_000, "NONE", "not compressed"))
         writer.writeframes(frames)
     checksum = sha256_file(source)
-    args = ("clip", str(source), "--start", "00:01.25", "--out", str(output))
-    result = _invoke(*args, "--end", "00:00:12.5")
+    args = ("audio", "clip", str(source), "--start", "00:01.25", "--out", str(output))
+    result = invoke_json(*args, "--end", "00:00:12.5")
     assert result["sha256"] == sha256_file(output)
     with wave.open(str(output), "rb") as reader:
         assert reader.getparams()[:4] == (2, 2, 8_000, 90_000)
         assert reader.readframes(90_001) == frames[40_000:400_000]
-    _invoke(*args, "--end", "20", "--overwrite", expect=1)
+    invoke_json(*args, "--end", "20", "--overwrite", expect=1)
     assert sha256_file(output) == result["sha256"]
-    _invoke(
+    invoke_json(
+        "audio",
         "clip",
         str(source),
         "--start",
@@ -432,6 +447,7 @@ def test_seed_changes_only_one_batch_checkpoint(
     requests = _record_speech(monkeypatch)
     source.write_text(template.format(seed=15))
     args = (
+        "audio",
         "batch",
         str(source),
         "--backend",
@@ -439,15 +455,17 @@ def test_seed_changes_only_one_batch_checkpoint(
         "--out-dir",
         str(out),
     )
-    _invoke(*args)
+    invoke_json(*args)
     assert [item.chatterbox.seed for item in requests if item.chatterbox] == [15, 0]
     requests.clear()
     source.write_text(template.format(seed=16))
-    assert _invoke(*args, "--resume")["reused"] == 1
+    assert invoke_json(*args, "--resume")["reused"] == 1
     assert [item.chatterbox.seed for item in requests if item.chatterbox] == [16]
-    assert _invoke(*args, "--resume")["reused"] == 2
+    assert invoke_json(*args, "--resume")["reused"] == 2
     source.write_text(template.format(seed=2**32))
-    assert "seed must be an integer" in _invoke(*args, "--resume", expect=1)["message"]
+    assert (
+        "seed must be an integer" in invoke_json(*args, "--resume", expect=1)["message"]
+    )
 
 
 def test_short_standalone_tts_can_slow_down_without_changing_pitch(
@@ -455,9 +473,9 @@ def test_short_standalone_tts_can_slow_down_without_changing_pitch(
 ) -> None:
     normal = tmp_path / "normal.wav"
     slower = tmp_path / "slower.wav"
-    args = ("tts", "Hi", "--backend", "fake")
-    _invoke(*args, "--out", str(normal))
-    _invoke(*args, "--out", str(slower), "--speed", "0.5")
+    args = ("audio", "speak", "Hi", "--backend", "fake")
+    invoke_json(*args, "--out", str(normal))
+    invoke_json(*args, "--out", str(slower), "--speed", "0.5")
     assert inspect_audio(slower).duration_seconds == pytest.approx(
         inspect_audio(normal).duration_seconds * 2, abs=0.001
     )
@@ -489,7 +507,17 @@ def test_fast_short_tts_preserves_sound_at_the_end_of_the_clip(
 
     monkeypatch.setattr(FakeSpeechService, "synthesize_to_file", trailing_sound)
     output = tmp_path / "fast.wav"
-    _invoke("tts", "Hi", "--backend", "fake", "--speed", "2", "--out", str(output))
+    invoke_json(
+        "audio",
+        "speak",
+        "Hi",
+        "--backend",
+        "fake",
+        "--speed",
+        "2",
+        "--out",
+        str(output),
+    )
 
     with wave.open(str(output), "rb") as reader:
         assert reader.getnframes() == 400
@@ -509,15 +537,15 @@ def test_build_and_repair_timeline_support_localized_titles_and_target_names(
         "# Échos de la nuit\n\nA quiet night.\n\n"
         "# El niño\n\nA short passage.\n\n# 東京\n\nMorning light.\n"
     )
-    args = (str(manifest), "--target", "Proof V2")
-    result = _invoke("build", *args)
+    args = ("--manifest", str(manifest), "--target", "Proof V2")
+    result = invoke_json("build", *args)
     assert result["status"] == "complete"
-    chapters = _invoke("chapters", *args)["chapters"]
+    chapters = invoke_json("project", "chapters", *args)["chapters"]
     assert [item["id"] for item in chapters] == [
         "0001-échos-de-la-nuit",
         "0002-el-niño",
         "0003-東京",
     ]
     for chapter in chapters:
-        found = _invoke("repair", "locate", chapter["id"], "0.05", *args)
+        found = invoke_json("repair", "locate", chapter["id"], "0.05", *args)
         assert found["chunk"]["source"]["start_line"] == chapter["start_line"]

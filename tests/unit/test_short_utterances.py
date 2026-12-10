@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import math
 import struct
 import wave
@@ -9,6 +10,7 @@ from pathlib import Path
 from typing import override
 
 import pytest
+from tests.support.documents import change_json_field
 from tests.support.short_speech import (
     ExpectedTextAligner,
     LongFakeSpeechService,
@@ -25,10 +27,12 @@ from yakbox.audio.crop import (
     pad_wav_silence,
     wav_duration_seconds,
 )
-from yakbox.errors import ArtifactError, BuildError
+from yakbox.errors import ArtifactError, BuildError, ValidationError
 from yakbox.local_alignment import MlxWhisperAligner
+from yakbox.speech import short_synthesis
 from yakbox.speech.alignment import (
     AlignmentResult,
+    AlignmentSegment,
     AlignmentToken,
     DecodePassEvidence,
     lexical_tokens,
@@ -1527,3 +1531,328 @@ async def test_mlx_aligner_preserves_malformed_words_as_rejection_evidence(
     assert "segment_0_word_1_timing_missing" in result.issues
     assert decision.accepted is False
     assert "segment_0_word_1_timing_missing" in decision.reason_codes
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("maximum_words", 0),
+        ("candidate_count", 0),
+        ("candidate_count", 0.5),
+        ("pre_roll_ms", True),
+        ("carrier_positions", ()),
+        ("minimum_alignment_confidence", 1.1),
+        ("alignment_timeout_seconds", 0),
+        ("maximum_edge_silence_ms", -1),
+        ("alignment_backend", ""),
+        ("alignment_aliases", (("two words", ("x",)),)),
+        ("alignment_aliases", (("x", ()),)),
+        ("alignment_aliases", (("x", ("two words",)),)),
+    ],
+)
+def test_short_utterance_policy_rejects_unusable_settings(
+    field: str, value: object
+) -> None:
+    with pytest.raises(ValidationError):
+        replace(ShortUtterancePolicy(), **{field: value})
+
+
+def test_phoneme_cache_round_trips_and_rejects_changed_identity_or_corruption(
+    tmp_path: Path,
+) -> None:
+    audio = tmp_path / "selected.wav"
+    audio.write_bytes(b"first take")
+    result = PhonemeAlignmentResult(
+        phonemes=(PhonemeToken("a", 0, 0.2, 0.9),),
+        backend="test",
+        model="local",
+        fingerprint="abc",
+        language="en",
+    )
+
+    def read() -> PhonemeAlignmentResult | None:
+        return short_synthesis._read_phoneme_cache(
+            tmp_path,
+            audio=audio,
+            aligner_fingerprint="abc",
+            target_text="A",
+            language="en",
+        )
+
+    assert read() is None
+    short_synthesis._write_phoneme_cache(
+        tmp_path,
+        audio=audio,
+        aligner_fingerprint="abc",
+        target_text="A",
+        language="en",
+        result=result,
+    )
+    assert read() == result
+    (path,) = tmp_path.rglob("*.json")
+    stored = path.read_bytes()
+    for field, value in (
+        ("key", "other"),
+        ("phonemes.0.confidence", True),
+        ("issues", 4),
+    ):
+        path.write_bytes(stored)
+        change_json_field(path, field, value)
+        assert read() is None
+    path.write_bytes(stored)
+    audio.write_bytes(b"different take")
+    assert read() is None
+
+
+@pytest.mark.parametrize(
+    "token,reason",
+    [
+        (AlignmentToken("no", math.nan, 0.2, 0.9), "nonfinite_token_timing"),
+        (AlignmentToken("no", 0.2, 0.1, 0.9), "invalid_token_timing"),
+        (AlignmentToken("no", -0.1, 0.2, 0.9), "nonmonotonic_token_timing"),
+        (AlignmentToken("no", 0.1, 0.2, 1.1), "invalid_token_confidence"),
+        (AlignmentToken("no", 0.1, 0.2, None), "confidence_missing"),
+        (AlignmentToken("no", 0.1, 0.2, 0.3), "low_confidence"),
+        (AlignmentToken("no thanks", 0.1, 0.2, 0.9), "carrier_transcript_mismatch"),
+    ],
+)
+def test_carrier_gate_reports_unusable_word_evidence(
+    token: AlignmentToken, reason: str
+) -> None:
+    decision = validate_carrier_alignment(
+        replace(_result(), tokens=(token,)),
+        expected_text="no",
+        target_text="no",
+        minimum_confidence=0.75,
+    )
+    assert not decision.accepted
+    assert reason in decision.reason_codes
+
+
+@pytest.mark.parametrize(
+    "segment,reason",
+    [
+        (AlignmentSegment(float("inf"), 1), "nonfinite_segment_timing"),
+        (AlignmentSegment(0.1, 0.1), "invalid_segment_timing"),
+        (
+            AlignmentSegment(0, 1, average_log_probability=-1.1),
+            "low_segment_log_probability",
+        ),
+        (
+            AlignmentSegment(0, 1, compression_ratio=2.5),
+            "high_segment_compression_ratio",
+        ),
+        (
+            AlignmentSegment(0, 1, no_speech_probability=0.7),
+            "high_no_speech_probability",
+        ),
+    ],
+)
+def test_carrier_gate_applies_whisper_segment_evidence(
+    segment: AlignmentSegment, reason: str
+) -> None:
+    decision = validate_carrier_alignment(
+        replace(_result("no"), segments=(segment,)),
+        expected_text="no",
+        target_text="no",
+        minimum_confidence=0.75,
+    )
+    assert not decision.accepted
+    assert decision.reason_codes == (reason,)
+
+
+@pytest.mark.parametrize(
+    "target,words,reason",
+    [
+        ("", ("no",), "empty_target"),
+        ("please", ("no",), "target_missing"),
+        ("yes", ("yes", "please") * 3, "probable_repetition_loop"),
+    ],
+)
+def test_carrier_gate_requires_a_distinct_target(
+    target: str, words: tuple[str, ...], reason: str
+) -> None:
+    decision = validate_carrier_alignment(
+        _result(*words),
+        expected_text=" ".join(words),
+        target_text=target,
+        minimum_confidence=0.75,
+    )
+    assert reason in decision.reason_codes
+    assert not decision.accepted
+
+
+@pytest.mark.parametrize(
+    "confidence,minimum_duration,regions,reason",
+    [
+        (None, 0.1, (), "confidence_missing"),
+        (0.9, 0.5, (), "duration_too_short"),
+        (0.9, 0.1, (SpeechRegion(0.5, 0.8),), "unexpected_suffix_speech"),
+    ],
+)
+def test_extracted_speech_requires_confidence_duration_and_clean_tail(
+    confidence: float | None,
+    minimum_duration: float,
+    regions: tuple[SpeechRegion, ...],
+    reason: str,
+) -> None:
+    decision = validate_extracted_alignment(
+        _result("no", confidence=confidence, regions=regions),
+        target_text="no",
+        minimum_confidence=0.5,
+        maximum_extra_speech_ms=50,
+        minimum_duration_seconds=minimum_duration,
+        maximum_duration_seconds=2,
+    )
+    assert not decision.accepted
+    assert decision.reason_codes == (reason,)
+
+
+def test_listening_approval_binds_schema_report_candidate_and_audio(
+    tmp_path: Path,
+) -> None:
+    selected = make_candidate(
+        tmp_path,
+        index=1,
+        position=CarrierPosition.DIRECT,
+        confidence=0.9,
+        leading_ms=30,
+    )
+    assert selected.full_audio is not None
+    _write_tone_with_silence(selected.full_audio)
+    report = tmp_path / "report.json"
+    report.write_text("{}")
+    assert not short_synthesis._review_is_approved(None, selected)
+    assert not short_synthesis._review_is_approved(report, selected)
+    review = tmp_path / "listening-review.toml"
+    report.write_text('{"revision":2}')
+    assert not short_synthesis._review_is_approved(report, selected)
+    approved = review.read_text().replace('"pending"', '"pass"')
+    for old, new, message in (
+        ('"pass"', '"rejected"', "not approved"),
+        ("schema_version = 1", "schema_version = 2", "schema is invalid"),
+        (sha256_file(report), "0" * 64, "match its report"),
+        ("selected_candidate = 1", "selected_candidate = 2", "different candidate"),
+        (sha256_file(selected.full_audio), "f" * 64, "match selected audio"),
+        ("schema_version = 1", "[", "Cannot read"),
+    ):
+        review.write_text(approved.replace(old, new))
+        with pytest.raises(BuildError, match=message):
+            short_synthesis._review_is_approved(report, selected)
+    review.write_text(approved)
+    assert short_synthesis._review_is_approved(report, selected)
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "alignment_timeout_seconds",
+        "maximum_segment_compression_ratio",
+        "minimum_segment_average_log_probability",
+        "join_inspection_window_seconds",
+        "hallucination_silence_threshold",
+    ],
+)
+@pytest.mark.parametrize("value", [math.nan, math.inf, -math.inf])
+def test_policy_rejects_nonfinite_settings_at_construction(
+    field: str, value: float
+) -> None:
+    with pytest.raises(ValidationError, match=field):
+        replace(ShortUtterancePolicy(), **{field: value})
+
+
+def test_policy_preserves_persisted_stage_fingerprints() -> None:
+    policy = ShortUtterancePolicy(
+        candidate_count=7,
+        carrier_positions=(CarrierPosition.DIRECT,),
+        pre_roll_ms=12,
+        maximum_edge_silence_ms=151,
+        candidate_confidence_tolerance=0.125,
+        join_inspection_window_seconds=2.5,
+    )
+    assert (
+        policy.fingerprint,
+        policy.generation_fingerprint,
+        policy.extraction_fingerprint,
+        policy.evaluation_fingerprint,
+        policy.selection_fingerprint,
+        policy.join_fingerprint,
+    ) == (
+        "ebc140c63a88dc32267a564e9e75c3818008c7dfeb88197bd8d336df70dfe997",
+        "f928238bc3c0eafe60dddd93eea2bf030631943ec8752fb78f4c6940c7a4b5a3",
+        "6f66ece941b3264e9683a8db27290a297e2a75599ce08440ae2a8a9af9404cea",
+        "3ee53e5faf3835ff1e0b8b1bdf450a92f568b98da2158da068b7a9af17e23b55",
+        "8c83759e6b1304bb27b2f364ff05fb2e1bb654f3ff987695ef59912ad53699b0",
+        "b7b27dc823c0d6bd132761e12d38c06e6d7459a8197bc215bd640319827d6ec6",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"accepted": "false"},
+        {"accepted": True, "reason_codes": ["low_confidence"]},
+        {"accepted": False, "reason_codes": []},
+        {"reason_codes": "error"},
+        {"reason_codes": [1]},
+        {"acoustic_refined": "false"},
+        {"confidence": math.nan},
+        {"confidence": 1.5},
+        {"crop": "invalid"},
+        {"acoustic": []},
+        {"signal_quality": {"peak_dbfs": "unknown"}},
+    ],
+)
+async def test_invalid_cached_decisions_recompute_and_return_durable_audio(
+    tmp_path: Path, changes: dict[str, object]
+) -> None:
+    policy = ShortUtterancePolicy(
+        strategy=ShortUtteranceStrategy.CONTEXT_EXTRACT,
+        candidate_count=2,
+        minimum_pause_ms=100,
+        minimum_edge_silence_ms=0,
+        require_review_for_one_word=False,
+    )
+    request = SpeechSynthesisRequest(text="Wren asked.", voice="nick")
+    recipes = carrier_recipes(request.text, policy, seed_material="chapter:stages")
+    cache = tmp_path / "cache"
+
+    async def render(
+        destination: Path, aligner: ExpectedTextAligner, qa: Path | None
+    ) -> short_synthesis.ShortUtteranceSelection:
+        return await synthesize_short_utterance(
+            service=LongFakeSpeechService(),
+            aligner=aligner,
+            request=request,
+            destination=destination,
+            recipes=recipes,
+            policy=policy,
+            language="en",
+            qa_directory=qa,
+            candidate_cache_directory=cache,
+        )
+
+    first = await render(
+        tmp_path / "original.wav", ExpectedTextAligner(), tmp_path / "qa"
+    )
+    assert first.selected.full_audio is not None and first.selected.full_audio.is_file()
+    assert first.selected.extracted_audio == tmp_path / "original.wav"
+    entries = list((cache / "evaluations").rglob("*.json"))
+    assert entries
+    for entry in entries:
+        raw = json.loads(entry.read_bytes())
+        entry.write_text(json.dumps(raw | changes))
+    aligner = ExpectedTextAligner()
+    destination = tmp_path / "selected.wav"
+    result = await render(destination, aligner, None)
+    assert aligner.calls > 0
+    assert all(not item.evaluation_cache_hit for item in result.candidates)
+    assert result.selected.extracted_audio == destination
+    assert destination.read_bytes() == (tmp_path / "original.wav").read_bytes()
+    assert result.report is None
+    for item in result.candidates:
+        assert item.full_audio is None and item.initial_extracted_audio is None
+        assert item.extracted_audio == (
+            destination if item is result.selected else None
+        )

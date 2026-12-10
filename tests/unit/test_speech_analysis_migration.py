@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import tomllib
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 import pytest
@@ -279,3 +280,73 @@ def test_real_fake_backend_examples_plan_through_internal_v2(example: str) -> No
 
     assert plan.nodes
     assert all(profile.backend == "fake" for profile in manifest.profiles)
+
+
+@pytest.mark.parametrize(
+    "sidecar",
+    [
+        "not = [",
+        "terms = true",
+        "terms = [2]",
+        '[[terms]]\nspoken = "x"',
+        '[[terms]]\nwritten = "x"\nspoken = "y"\nlanguage = false',
+        '[[terms]]\nwritten = "x"\nspoken = "y"\npriority = false',
+        '[[terms]]\nwritten = "x"\nspoken = "y"\nenabled = "false"',
+    ],
+)
+def test_invalid_legacy_pronunciations_cannot_publish_migration(
+    book_workspace: Path, sidecar: str
+) -> None:
+    path = book_workspace / "pronunciations.toml"
+    path.write_text(sidecar)
+    before = _workspace_snapshot(book_workspace)
+    with pytest.raises(ValidationError):
+        preview_manifest_migration(book_workspace / "yakbox.toml")
+    assert _workspace_snapshot(book_workspace) == before
+
+
+@pytest.mark.parametrize(
+    ("problem", "message"),
+    [
+        ("old manifest backup", "backup already exists"),
+        ("old pronunciation backup", "backup already exists"),
+        ("missing backup", "requires a backup"),
+        ("unexpected resolution", "Unknown migration"),
+        ("existing sidecar", "in-place backup"),
+    ],
+)
+def test_migration_preconditions_preserve_source_and_existing_backups(
+    book_workspace: Path, problem: str, message: str
+) -> None:
+    manifest = book_workspace / "yakbox.toml"
+    preview = preview_manifest_migration(manifest)
+    codes = tuple(item.code for item in preview.findings if item.review_required)
+    destination = manifest
+    if problem.startswith("old "):
+        filename = (
+            "yakbox.toml" if problem == "old manifest backup" else "pronunciations.toml"
+        )
+        (book_workspace / f"{filename}.v1.bak").write_bytes(b"existing backup")
+    elif problem == "unexpected resolution":
+        codes += ("unregistered",)
+    elif problem == "existing sidecar":
+        destination = book_workspace / "alternative.toml"
+    before = _workspace_snapshot(book_workspace)
+    with pytest.raises(ValidationError, match=message):
+        write_manifest_migration(
+            preview,
+            destination=destination,
+            backup=problem != "missing backup",
+            resolved_finding_codes=codes,
+        )
+    assert _workspace_snapshot(book_workspace) == before
+
+
+def test_toml_rendering_preserves_date_types_and_rejects_opaque_values() -> None:
+    document = {
+        "published": date(2025, 1, 1),
+        "updated": datetime(2025, 2, 1, 12, 30, tzinfo=UTC),
+    }
+    assert tomllib.loads(render_manifest_toml(document).decode()) == document
+    with pytest.raises(ValidationError, match="serialize"):
+        render_manifest_toml({"unsupported": object()})

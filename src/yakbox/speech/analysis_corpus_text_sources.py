@@ -10,17 +10,21 @@ import tomllib
 import unicodedata
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import cast
+from typing import cast, override
 from urllib.parse import urljoin, urlparse, urlunparse
 
 import httpx
 
 from yakbox._files import atomic_write_bytes, atomic_write_json, safe_child, sha256_file
 from yakbox._http import buffered_response
-from yakbox.contracts import runtime_metadata, schema_uri
+from yakbox.contracts import (
+    is_schema_version,
+    is_timestamp,
+    runtime_metadata,
+    schema_uri,
+)
 from yakbox.errors import ValidationError
 from yakbox.speech.analysis_corpus_sources import load_licensed_voice_sources
 from yakbox.speech.analysis_fingerprints import semantic_fingerprint
@@ -331,9 +335,9 @@ def load_corpus_text_source_inventory(
         raise ValidationError("Corpus source-text inventory fields are invalid")
     if (
         raw.get("$schema") != schema_uri("speech-corpus-text-sources")
-        or raw.get("schema_version") != 1
+        or not is_schema_version(raw.get("schema_version"))
         or not isinstance(raw.get("yakbox_version"), str)
-        or not _utc_timestamp(raw.get("timestamp"))
+        or not is_timestamp(raw.get("timestamp"))
     ):
         raise ValidationError("Corpus source-text inventory metadata is invalid")
     values = raw.get("sources")
@@ -409,7 +413,9 @@ def _load_source_overrides(
         raise ValidationError("Cannot read corpus source-text overrides") from error
     if not isinstance(raw, dict) or set(raw) != {"schema_version", "sources"}:
         raise ValidationError("Corpus source-text override fields are invalid")
-    if raw.get("schema_version") != 1 or not isinstance(raw.get("sources"), dict):
+    if not is_schema_version(raw.get("schema_version")) or not isinstance(
+        raw.get("sources"), dict
+    ):
         raise ValidationError("Corpus source-text override metadata is invalid")
     sources = cast(dict[object, object], raw["sources"])
     if not set(sources) <= voices:
@@ -648,6 +654,7 @@ class _LinkParser(HTMLParser):
     def links(self) -> tuple[tuple[str, str], ...]:
         return tuple(self._links)
 
+    @override
     def handle_starttag(
         self,
         tag: str,
@@ -661,10 +668,12 @@ class _LinkParser(HTMLParser):
             self._href = href
             self._label = []
 
+    @override
     def handle_data(self, data: str) -> None:
         if self._href is not None:
             self._label.append(data)
 
+    @override
     def handle_endtag(self, tag: str) -> None:
         if tag.casefold() == "a" and self._href is not None:
             self._links.append((" ".join(self._label).strip(), self._href))
@@ -692,6 +701,7 @@ class _TableRowParser(HTMLParser):
     def rows(self) -> tuple[_TableRow, ...]:
         return tuple(self._rows)
 
+    @override
     def handle_starttag(
         self,
         tag: str,
@@ -708,6 +718,7 @@ class _TableRowParser(HTMLParser):
                 self._href = href
                 self._label = []
 
+    @override
     def handle_data(self, data: str) -> None:
         if self._inside_row and data.strip():
             value = data.strip()
@@ -715,6 +726,7 @@ class _TableRowParser(HTMLParser):
             if self._href is not None:
                 self._label.append(value)
 
+    @override
     def handle_endtag(self, tag: str) -> None:
         folded = tag.casefold()
         if folded == "a" and self._href is not None:
@@ -732,6 +744,7 @@ class _VisibleTextParser(HTMLParser):
         self._hidden_depth = 0
         self._parts: list[str] = []
 
+    @override
     def handle_starttag(
         self,
         tag: str,
@@ -741,10 +754,12 @@ class _VisibleTextParser(HTMLParser):
         if tag.casefold() in {"script", "style", "svg"}:
             self._hidden_depth += 1
 
+    @override
     def handle_endtag(self, tag: str) -> None:
         if tag.casefold() in {"script", "style", "svg"} and self._hidden_depth:
             self._hidden_depth -= 1
 
+    @override
     def handle_data(self, data: str) -> None:
         if not self._hidden_depth and data.strip():
             self._parts.append(data.strip())
@@ -818,16 +833,6 @@ def _optional_digest(raw: dict[str, object], key: str) -> str | None:
     if value is not None and not isinstance(value, str):
         raise ValidationError(f"Corpus source-text {key} must be a SHA-256 or null")
     return value
-
-
-def _utc_timestamp(value: object) -> bool:
-    if not isinstance(value, str):
-        return False
-    try:
-        parsed = datetime.fromisoformat(value)
-    except ValueError:
-        return False
-    return parsed.utcoffset() == timedelta(0)
 
 
 def _require_https(value: str, label: str) -> None:

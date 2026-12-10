@@ -32,7 +32,13 @@ def test_archive_download_falls_back_to_canonical_url_and_checks_bytes(
 
     destination = tmp_path / "chapter.mp3"
     with httpx.Client(transport=httpx.MockTransport(handler)) as client:
-        archives._download_file(client, urls, destination, expected_digest=digest)
+        archives._download_file(
+            client,
+            urls,
+            destination,
+            expected_digest=digest,
+            limit=archives._MAXIMUM_SOURCE_BYTES,
+        )
     assert destination.read_bytes() == payload
     assert requests == list(urls)
 
@@ -60,7 +66,13 @@ def test_archive_download_failures_never_publish_partial_files(
         ) as client,
         pytest.raises(ArtifactError),
     ):
-        archives._download_file(client, (url,), destination, expected_digest="0" * 64)
+        archives._download_file(
+            client,
+            (url,),
+            destination,
+            expected_digest="0" * 64,
+            limit=archives._MAXIMUM_SOURCE_BYTES,
+        )
     assert not destination.exists()
     assert not list(tmp_path.glob(".*.part*"))
 
@@ -104,6 +116,12 @@ def test_archive_download_cli_writes_an_inventory_and_closes_owned_client(
         report, archive_root=output
     )
     assert inventory.archives[0].size_bytes == len(payload)
+    document = inventory.to_dict()
+    for invalid in ("2026-04-01X12:00:00Z", "2026-04-01T12:00:00+01:00", "yesterday"):
+        report.write_text(json.dumps({**document, "timestamp": invalid}))
+        with pytest.raises(ValidationError, match="metadata"):
+            archives.load_corpus_source_archive_inventory(report, archive_root=output)
+    report.write_text(json.dumps(document))
     archive = output / inventory.archives[0].relative_path
     archive.write_bytes(b"changed")
     with pytest.raises(ValidationError, match="identity differs"):
@@ -123,3 +141,48 @@ def test_archive_fallback_does_not_invent_downloads_for_unrecognized_urls(
     url: str,
 ) -> None:
     assert archives._source_urls(url) == (url,)
+
+
+@pytest.mark.parametrize("reuse_first", [False, True])
+def test_download_counts_each_archive_against_the_remaining_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reuse_first: bool
+) -> None:
+    audio = tmp_path / "voice.wav"
+    write_voice(audio, seconds=1)
+    first, second = b"first", b"second"
+    one, two = (hashlib.sha256(item).hexdigest() for item in (first, second))
+    registry = tmp_path / "voices.toml"
+    write_voice_registry(registry, audio, source_digest=one)
+    document = registry.read_text()
+    extra = (
+        document[document.index("[voices.") :]
+        .replace("reader-one", "reader-two")
+        .replace(one, two)
+        .replace("source.wav", "second.wav")
+    )
+    registry.write_text(document + "\n" + extra)
+    output = tmp_path / "output"
+    first_archive = output / "archives" / f"{one}.wav"
+    if reuse_first:
+        first_archive.parent.mkdir(parents=True)
+        first_archive.write_bytes(first)
+    monkeypatch.setattr(archives, "_MAXIMUM_TOTAL_BYTES", len(first) + len(second) - 1)
+    received = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        received.append(request.url.path)
+        payload = second if request.url.path == "/second.wav" else first
+        return httpx.Response(200, stream=httpx.ByteStream(payload))
+
+    with (
+        httpx.Client(transport=httpx.MockTransport(respond)) as client,
+        pytest.raises(ArtifactError, match="size limit"),
+    ):
+        archives.download_corpus_source_archives(
+            registry, repository_root=tmp_path, output_root=output, client=client
+        )
+    assert received == (
+        ["/second.wav"] if reuse_first else ["/source.wav", "/second.wav"]
+    )
+    assert list(first_archive.parent.iterdir()) == [first_archive]
+    assert first_archive.read_bytes() == first

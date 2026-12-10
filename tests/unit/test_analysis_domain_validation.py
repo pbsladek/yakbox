@@ -183,3 +183,37 @@ def test_window_plan_has_a_stable_fingerprint_for_valid_contiguous_ownership() -
     plan = models.AnalysisWindowPlan(1, SHA_A, SHA_A, SHA_A, (first,))
     assert plan.fingerprint == replace(plan).fingerprint
     assert plan.fingerprint != replace(plan, stitching_fingerprint=SHA_B).fingerprint
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("profile", "", "identity"),
+        ("language", "de", "en only"),
+        ("expected_lexical_tokens", (), "expected lexical tokens"),
+        ("expected_lexical_tokens", ("MixedCase",), "normalized"),
+        ("display_text_hash", "x", "SHA-256"),
+    ],
+)
+def test_spoken_segment_rejects_incomplete_lexical_authority(
+    field: str, value: object, message: str
+) -> None:
+    segment = models.SpokenTextSegment(
+        "line",
+        models.SourceTextSpan(SHA_A, 1, 0, 1, 5),
+        SHA_A,
+        SHA_B,
+        ("word",),
+        (),
+        "narrator",
+        "profile",
+        "en",
+        "sentence",
+        (),
+    )
+    with pytest.raises(ValidationError, match=message):
+        replace(segment, **{field: value})
+    with pytest.raises(ValidationError, match="unique"):
+        models.SpokenTextPlan(1, SHA_A, SHA_B, (segment, segment))
+    with pytest.raises(ValidationError, match="versioned"):
+        models.SpokenTextPlan(1, SHA_A, SHA_B, ())

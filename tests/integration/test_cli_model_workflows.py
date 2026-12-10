@@ -16,7 +16,7 @@ from yakbox.errors import BackendUnavailableError
 
 
 @pytest.mark.parametrize("accepted", [False, True])
-@pytest.mark.parametrize("command", ["inspect", "reinspect", "inspect-phonemes"])
+@pytest.mark.parametrize("command", ["transcribe", "reinspect", "inspect-phonemes"])
 def test_inspection_commands_forward_options_write_reports_and_propagate_qa_status(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, accepted: bool, command: str
 ) -> None:
@@ -44,7 +44,8 @@ def test_inspection_commands_forward_options_write_reports_and_propagate_qa_stat
     monkeypatch.setattr(cli_whisper, name, operation)
     arguments = [
         "--json",
-        "whisper",
+        "audio",
+        "analysis",
         command,
         str(audio),
         "--expected",
@@ -68,7 +69,7 @@ def test_inspection_commands_forward_options_write_reports_and_propagate_qa_stat
         assert operation.call_args.kwargs["end_seconds"] == 0.9
 
 
-@pytest.mark.parametrize("command", ["inspect", "reinspect", "inspect-phonemes"])
+@pytest.mark.parametrize("command", ["transcribe", "reinspect", "inspect-phonemes"])
 def test_inspection_cli_translates_missing_model_errors(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
 ) -> None:
@@ -82,7 +83,15 @@ def test_inspection_cli_translates_missing_model_errors(
         name,
         AsyncMock(side_effect=BackendUnavailableError("Install the pinned model")),
     )
-    arguments = ["--json", "whisper", command, str(audio), "--expected", "Hello"]
+    arguments = [
+        "--json",
+        "audio",
+        "analysis",
+        command,
+        str(audio),
+        "--expected",
+        "Hello",
+    ]
     if command == "reinspect":
         arguments.extend(["--start", "0", "--end", "1"])
     result = CliRunner().invoke(main, arguments)
@@ -93,8 +102,8 @@ def test_inspection_cli_translates_missing_model_errors(
 @pytest.mark.parametrize(
     "family,commands",
     [
-        ("models", ("status", "verify", "path", "install")),
-        ("phoneme-models", ("status", "install")),
+        ("whisper", ("status", "verify", "path", "install")),
+        ("phonemes", ("status", "install")),
     ],
 )
 def test_cli_model_management_accepts_local_snapshots_without_downloads(
@@ -107,7 +116,8 @@ def test_cli_model_management_accepts_local_snapshots_without_downloads(
     (model / "weights.safetensors").write_bytes(b"local-model-fixture")
     for command in commands:
         result = CliRunner().invoke(
-            main, ["--json", "whisper", family, command, "--model", str(model)]
+            main,
+            ["--json", "setup", "models", family, command, "--model", str(model)],
         )
         assert result.exit_code == 0, result.output
         data = json.loads(result.output)["data"]
@@ -129,7 +139,15 @@ def test_cli_missing_whisper_models_fail_without_attempting_install(
     monkeypatch.setattr(cli_whisper, "model_status", lambda *_args: missing)
     result = CliRunner().invoke(
         main,
-        ["--json", "whisper", "models", command, "--model", str(tmp_path / "missing")],
+        [
+            "--json",
+            "setup",
+            "models",
+            "whisper",
+            command,
+            "--model",
+            str(tmp_path / "missing"),
+        ],
     )
     assert result.exit_code == 1, result.output
     validate_contract("cli-output", json.loads(result.output))
@@ -137,7 +155,7 @@ def test_cli_missing_whisper_models_fail_without_attempting_install(
 
 @pytest.mark.parametrize(
     "family,function",
-    [("models", "install_model"), ("phoneme-models", "install_phoneme_model")],
+    [("whisper", "install_model"), ("phonemes", "install_phoneme_model")],
 )
 def test_cli_explicit_model_install_failures_remain_structured(
     monkeypatch: pytest.MonkeyPatch, family: str, function: str
@@ -146,7 +164,7 @@ def test_cli_explicit_model_install_failures_remain_structured(
         raise BackendUnavailableError("Offline model unavailable")
 
     monkeypatch.setattr(cli_whisper, function, fail)
-    result = CliRunner().invoke(main, ["--json", "whisper", family, "install"])
+    result = CliRunner().invoke(main, ["--json", "setup", "models", family, "install"])
     assert result.exit_code == 1
     assert json.loads(result.output)["error"]["code"] == "backend_unavailable"
 
@@ -176,7 +194,8 @@ def test_voice_qualification_cli_retains_report_and_returns_correct_status(
         main,
         [
             "--json",
-            "whisper",
+            "audio",
+            "analysis",
             "qualify-voices",
             str(report),
             "--expected-file",
@@ -203,7 +222,9 @@ def test_short_review_play_cli_uses_checked_audio(
         "yakbox.short_testing.subprocess.run",
         lambda command, **_kwargs: paths.append(Path(command[-1])),
     )
-    result = CliRunner().invoke(main, ["--json", "short-review", "play", str(report)])
+    result = CliRunner().invoke(
+        main, ["--json", "audio", "short-review", "play", str(report)]
+    )
     assert result.exit_code == 0, result.output
     assert paths == [tmp_path / "selected.wav"]
 
@@ -224,6 +245,7 @@ def test_cli_batch_repair_generation_uses_yaml_selectors_and_writes_review_bundl
             "--json",
             "repair",
             "plan",
+            "--manifest",
             str(manifest),
             "--text",
             "opening",
@@ -240,6 +262,7 @@ def test_cli_batch_repair_generation_uses_yaml_selectors_and_writes_review_bundl
             "batch",
             "generate",
             str(requests),
+            "--manifest",
             str(manifest),
             "--takes",
             "1",
@@ -260,6 +283,7 @@ def test_cli_batch_repair_generation_uses_yaml_selectors_and_writes_review_bundl
             "cache",
             "why-miss",
             session["repair_id"],
+            "--manifest",
             str(manifest),
             "--take",
             "1",
@@ -293,6 +317,7 @@ def test_cli_batch_repair_rejects_invalid_selectors_before_generation(
             "repair",
             "batch",
             "generate",
+            "--manifest",
             str(request),
             str(book_workspace / "yakbox.toml"),
             "--no-whisper",

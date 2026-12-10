@@ -1,7 +1,7 @@
 # Qualifying the experimental speech-analysis models
 
 Normal audiobook builds use version 1 manifests and the public
-`yakbox whisper` commands. The internal ensemble uses Whisper and Parakeet
+`yakbox audio analysis` commands. The internal ensemble uses Whisper and Parakeet
 for recognition, Qwen ASR for disputed or high-risk passages, and a separate
 Qwen forced aligner for timing. Changing the public build policy requires
 an approved cutover report.
@@ -40,6 +40,13 @@ keeps the Qwen 8-bit alternatives separate from the selected BF16 models.
    `ready = false` for missing, stale, failed, or mismatched evidence.
 
 ## Local model checks
+
+The analysis batch deadline includes waiting for the accelerator, starting the
+worker, verifying its identity, and saving item results.
+
+Run `yakbox setup runtime verify --json` to check the installed analysis
+runtimes. If a requested runtime is missing or fails verification, the command
+returns exit code 1 and a `partial_failure` report with per-runtime results.
 
 The real-model suite requires Apple Silicon, Python 3.14, and all four
 registered models installed and verified. Install the optional loaders before

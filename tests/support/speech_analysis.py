@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import wave
 from pathlib import Path
+from typing import override
 
 from yakbox._files import sha256_file
 from yakbox.errors import WorkerProtocolError
@@ -145,11 +146,13 @@ class FakeEngineFactory(EngineFactory):
         self._recognizer = recognizer
         self._forced_aligner = forced_aligner
 
+    @override
     def recognizer(self, engine: str) -> SpeechRecognizer:
         if engine != "whisper":
             raise WorkerProtocolError("unexpected recognizer")
         return self._recognizer
 
+    @override
     def forced_aligner(self, engine: str) -> ForcedAligner:
         if engine != "qwen-forced":
             raise WorkerProtocolError("unexpected forced aligner")

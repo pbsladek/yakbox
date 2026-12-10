@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 from jsonschema import Draft202012Validator
+from tests.support.documents import change_json_field
 
 from yakbox._files import sha256_file
 from yakbox.errors import ArtifactError, ValidationError
@@ -226,3 +227,94 @@ def test_review_store_rejects_unregistered_fields_and_incoherent_timestamps(
     assert disposition.resolved_at != disposition_document["timestamp"]
     with pytest.raises(ValidationError, match="timestamps differ"):
         store.show(candidate.review_id)
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("schema_version", True),
+        ("yakbox_version", None),
+        ("review_id", "/other"),
+        ("created_at", "tomorrow"),
+        ("evidence_fingerprints", []),
+        ("audio_digest", "bad"),
+        ("reason_codes", []),
+        ("reason_codes", [None]),
+        ("reason_codes", ["a", "a"]),
+        ("review_eligible", 4),
+        ("bound_files", []),
+        ("bound_files", None),
+        ("bound_files.0", None),
+        ("bound_files.0.relative_path", "../evidence"),
+        ("bound_files.0.kind", "unknown"),
+        ("policy_fingerprint", "f" * 64),
+        ("fingerprint", "f" * 64),
+    ],
+)
+def test_review_store_rejects_damaged_candidate_evidence(
+    tmp_path: Path, field: str, value: object
+) -> None:
+    candidate = _candidate(tmp_path)
+    store = HumanReviewStore(tmp_path / "reviews", evidence_root=tmp_path)
+    store.register(candidate)
+    path = tmp_path / "reviews/candidates/review-1.candidate.json"
+    change_json_field(path, field, value)
+    with pytest.raises(ValidationError):
+        store.show(candidate.review_id)
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("fingerprint", SHA_B, "fingerprint differs"),
+        ("decision", "unreviewed", "decision is invalid"),
+        ("evidence_fingerprints", [], "evidence fingerprints"),
+        ("notes", "tampered note", "notes hash differs"),
+        ("timestamp", "local time", "timestamps differ"),
+        ("review_id", 1, "text"),
+    ],
+)
+def test_corrupted_saved_disposition_cannot_authorize_acceptance(
+    tmp_path: Path, field: str, value: object, message: str
+) -> None:
+    candidate = _candidate(tmp_path)
+    store = HumanReviewStore(tmp_path / "reviews", evidence_root=tmp_path)
+    assert store.list() == ()
+    store.register(candidate)
+    store.resolve(
+        candidate.review_id,
+        expected_candidate_fingerprint=candidate.fingerprint,
+        decision=HumanReviewDecision.REJECT,
+        reviewer_identifier="listener",
+        notes="Rejected",
+    )
+    assert store.show(candidate.review_id).state is HumanReviewState.REJECTED
+    change_json_field(
+        tmp_path / "reviews/dispositions/review-1.disposition.json", field, value
+    )
+    with pytest.raises(ValidationError, match=message):
+        store.show(candidate.review_id)
+
+
+def test_review_store_rejects_missing_evidence_and_unidentified_reviewers(
+    tmp_path: Path,
+) -> None:
+    candidate = _candidate(tmp_path)
+    store = HumanReviewStore(tmp_path / "reviews", evidence_root=tmp_path)
+    with pytest.raises(ValidationError, match="identifier"):
+        store.show("../outside")
+    with pytest.raises(ValidationError, match="Cannot read"):
+        store.show(candidate.review_id)
+    store.register(candidate)
+    with pytest.raises(ValidationError, match="Reviewer identifier"):
+        store.resolve(
+            candidate.review_id,
+            expected_candidate_fingerprint=candidate.fingerprint,
+            decision=HumanReviewDecision.REJECT,
+            reviewer_identifier=" ",
+            notes="",
+        )
+    (tmp_path / candidate.bound_files[0].relative_path).unlink()
+    assert store.show(candidate.review_id).issues == ("context_audio_file_missing",)
+    with pytest.raises(ValidationError, match="evidence is invalid"):
+        store.register(candidate, overwrite=True)

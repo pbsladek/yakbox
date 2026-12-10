@@ -48,7 +48,7 @@ from yakbox.audiobook.repairs import (
     install_approved_repairs,
 )
 from yakbox.audiobook.sources import normalize_manifest
-from yakbox.contracts import runtime_metadata, schema_uri
+from yakbox.contracts import is_string_dict, runtime_metadata, schema_uri
 from yakbox.errors import BuildError, ValidationError
 from yakbox.local_alignment import open_local_aligner
 from yakbox.speech import (
@@ -659,25 +659,27 @@ def load_repair_batch(
         raw = json.loads(report.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as error:
         raise ValidationError(f"Cannot read repair batch {report}: {error}") from error
-    if not isinstance(raw, dict) or raw.get("$schema") != schema_uri(
+    if not is_string_dict(raw) or raw.get("$schema") != schema_uri(
         "audiobook-repair-batch"
     ):
         raise ValidationError(f"Unsupported repair batch: {report}")
     values = raw.get("entries")
     if not isinstance(values, list):
         raise ValidationError("Repair batch entries are invalid")
-    entries: list[RepairBatchEntry] = []
-    for value in values:
-        if not isinstance(value, dict):
-            raise ValidationError("Repair batch entry is invalid")
-        entries.append(
-            _validated_repair_entry(
-                manifest,
-                repair_id=str(value.get("repair_id")),
-                take=int(cast(int, value.get("take"))),
-            )
-        )
-    return RepairBatch(id=batch_id, entries=tuple(entries), report_path=report)
+    entries = tuple(_load_batch_entry(manifest, value) for value in values)
+    return RepairBatch(id=batch_id, entries=entries, report_path=report)
+
+
+def _load_batch_entry(manifest: AudiobookManifest, value: object) -> RepairBatchEntry:
+    if not is_string_dict(value):
+        raise ValidationError("Repair batch entry is invalid")
+    repair_id = value.get("repair_id")
+    take = value.get("take")
+    if not isinstance(repair_id, str) or not repair_id:
+        raise ValidationError("Repair batch session ID is invalid")
+    if type(take) is not int or take < 1:
+        raise ValidationError("Repair batch take number is invalid")
+    return _validated_repair_entry(manifest, repair_id=repair_id, take=take)
 
 
 def _validated_repair_entry(
@@ -709,7 +711,7 @@ def _validated_repair_entry(
         session_chunks=session_chunks,
     )
     take_raw = _session_take(raw, take)
-    if not bool(take_raw.get("accepted")):
+    if take_raw.get("accepted") is not True:
         raise ValidationError("Cannot approve a repair take that failed QA")
     audio_values = take_raw.get("chunks")
     if not isinstance(audio_values, list) or len(audio_values) != len(expected):
@@ -1599,7 +1601,7 @@ def _signal_reasons(
 def _repair_aligner(manifest: AudiobookManifest) -> WindowSpeechAligner:
     policy = manifest.short_utterances
     if manifest.runtime.enabled:
-        from yakbox.local_runtime import (  # noqa: PLC0415 - optional backend
+        from yakbox.local_runtime import (  # noqa: PLC0415 - load only for managed alignment
             LocalRuntimeOptions,
             PersistentMlxWhisperAligner,
         )
@@ -1664,7 +1666,7 @@ def _load_session(path: Path) -> dict[str, object]:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as error:
         raise ValidationError(f"Cannot read repair session {path}: {error}") from error
-    if not isinstance(raw, dict) or raw.get("$schema") != schema_uri(
+    if not is_string_dict(raw) or raw.get("$schema") != schema_uri(
         "audiobook-repair-session"
     ):
         raise ValidationError(f"Unsupported repair session: {path}")
@@ -1679,7 +1681,9 @@ def _session_take(raw: dict[str, object], number: int) -> dict[str, object]:
         (
             value
             for value in values
-            if isinstance(value, dict) and value.get("number") == number
+            if isinstance(value, dict)
+            and type(value.get("number")) is int
+            and value["number"] == number
         ),
         None,
     )

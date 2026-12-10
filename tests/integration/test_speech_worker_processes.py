@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import subprocess
@@ -13,11 +14,14 @@ from tests.support.speech_analysis import (
     SHA_C,
 )
 
+from yakbox._files import sha256_file
 from yakbox.errors import WorkerProtocolError
 from yakbox.speech.analysis_models import AudioSpan
 from yakbox.speech.analysis_protocol import (
     RecognitionWorkerRequest,
     StatusWorkerRequest,
+    WorkerErrorCode,
+    WorkerFailure,
     WorkerSuccess,
 )
 from yakbox.speech.analysis_runtime import (
@@ -26,15 +30,43 @@ from yakbox.speech.analysis_runtime import (
 )
 
 
+async def _wait_for_child(ready: Path) -> None:
+    event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    with os.fdopen(os.open(ready, os.O_RDONLY | os.O_NONBLOCK), "rb") as pipe:
+        loop.add_reader(pipe.fileno(), event.set)
+        try:
+            await event.wait()
+            assert pipe.read(1) == b"1"
+        finally:
+            loop.remove_reader(pipe.fileno())
+
+
 @pytest.mark.asyncio
 async def test_worker_family_processes_are_independent(tmp_path: Path) -> None:
+    artifact = tmp_path / "blocking_worker.py"
+    artifact.write_text("""
+import asyncio
+from yakbox.speech.analysis_worker import AnalysisWorkerApplication, main
+
+async def block(self, request):
+    (self.audio_root / request.request_id).write_bytes(b"1")
+    await asyncio.Event().wait()
+
+AnalysisWorkerApplication._handle_inference = block
+raise SystemExit(main())
+""")
+
     def worker(family: str) -> IsolatedAnalysisWorker:
         return IsolatedAnalysisWorker(
             BUILT_IN_WORKERS[family],
             audio_root=tmp_path / "audio",
             model_root=tmp_path / "models",
             calibration_fingerprint=SHA_A,
-            worker_artifact_digest=SHA_B,
+            worker_artifact_path=artifact if family == "whisper" else None,
+            worker_artifact_digest=sha256_file(artifact)
+            if family == "whisper"
+            else SHA_B,
             lock_digest=SHA_C,
             python_executable=Path(sys.executable),
             environment=os.environ,
@@ -53,7 +85,35 @@ async def test_worker_family_processes_are_independent(tmp_path: Path) -> None:
         assert isinstance(parakeet_status, WorkerSuccess)
         parakeet_pid = parakeet.pid
 
-        await whisper.cancel("active-whisper-request")
+        request = RecognitionWorkerRequest(
+            "active-whisper-request",
+            whisper.definition.engines[0],
+            SHA_B,
+            "window.wav",
+            SHA_A,
+            "en",
+            AudioSpan(SHA_A, 0, 1, 16_000),
+        )
+        ready = whisper.audio_root / request.request_id
+        os.mkfifo(ready, 0o600)
+        async with asyncio.TaskGroup() as tasks:
+            active = tasks.create_task(
+                whisper.request(request, timeout_seconds=15, restart_once=False)
+            )
+            async with asyncio.timeout(10):
+                await _wait_for_child(ready)
+                pid = whisper.pid
+                assert pid is not None and pid != parakeet_pid
+                cancelled = await whisper.cancel(request.request_id)
+                assert cancelled.code == WorkerErrorCode.CANCELLED
+                result = await active
+                assert isinstance(result, WorkerFailure)
+                assert (result.request_id, result.code) == (
+                    request.request_id,
+                    cancelled.code,
+                )
+                with pytest.raises(ProcessLookupError):
+                    os.kill(pid, 0)
         still_ready = await parakeet.request(
             StatusWorkerRequest("status-parakeet-again"), timeout_seconds=10
         )

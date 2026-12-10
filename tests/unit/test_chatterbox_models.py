@@ -189,8 +189,10 @@ def test_cli_records_and_verifies_snapshots(tmp_path: Path, variant: str) -> Non
         main,
         [
             "--json",
+            "setup",
             "models",
-            "--record",
+            "chatterbox",
+            "record",
             str(root),
             "--variant",
             variant,
@@ -207,13 +209,33 @@ def test_cli_records_and_verifies_snapshots(tmp_path: Path, variant: str) -> Non
     validate_contract("cli-output", data)
     validate_contract("chatterbox-model", data["data"])
     checked = runner.invoke(
-        main, ["--json", "models", "--verify", str(root), "--variant", variant]
+        main,
+        [
+            "--json",
+            "setup",
+            "models",
+            "chatterbox",
+            "verify",
+            str(root),
+            "--variant",
+            variant,
+        ],
     )
     assert checked.exit_code == 0, checked.output
     assert json.loads(checked.output)["data"] == data["data"]
     (root / "extra.py").write_text("raise RuntimeError('must not run')")
     rejected = runner.invoke(
-        main, ["--json", "models", "--verify", str(root), "--variant", variant]
+        main,
+        [
+            "--json",
+            "setup",
+            "models",
+            "chatterbox",
+            "verify",
+            str(root),
+            "--variant",
+            variant,
+        ],
     )
     assert rejected.exit_code == 1
     assert json.loads(rejected.output)["error"]["code"] == "model_integrity_error"

@@ -10,7 +10,7 @@ from contextlib import asynccontextmanager
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import cast
+from typing import cast, override
 
 import pytest
 from tests.schema_helpers import validate_contract
@@ -21,8 +21,8 @@ import yakbox.audiobook.build as build_module
 from yakbox.audio.crop import SpeechRegion
 from yakbox.audiobook import (
     AudiobookManifest,
-    BackendProfile,
     BuildStage,
+    CharacterRole,
     apply_cache_cleanup,
     apply_cleanup,
     assemble_release,
@@ -56,6 +56,7 @@ from yakbox.audiobook.sources import (
     AttributionTagKind,
     normalize_sources,
 )
+from yakbox.audiobook.status import read_run_progress
 from yakbox.errors import BuildError, ValidationError
 from yakbox.speech import (
     BackendCapabilities,
@@ -91,15 +92,12 @@ def test_chatterbox_chunk_seeds_are_stable_and_distinct() -> None:
     assert first.seed != second.seed
 
 
-def test_short_utterance_retry_profile_changes_candidate_seed_material() -> None:
-    manifest = cast(
-        AudiobookManifest,
-        SimpleNamespace(
-            characters=(object(),),
-            character=lambda _speaker: SimpleNamespace(profile="liora"),
-        ),
-    )
-    default_profile = cast(BackendProfile, SimpleNamespace(name="narrator"))
+def test_short_utterance_retry_profile_changes_candidate_seed_material(
+    book_template: Path,
+) -> None:
+    original = load_manifest(book_template / "yakbox.toml")
+    manifest = replace(original, characters=(CharacterRole("liora", "Liora", "liora"),))
+    default_profile = replace(original.profiles[0], name="narrator")
     request = SpeechSynthesisRequest(
         text="Micah Levi,",
         voice="caro-davy",
@@ -1041,6 +1039,7 @@ class _BatchingFakeService(FakeSpeechService):
 
 
 class _NativeRateFakeService(FakeSpeechService):
+    @override
     async def synthesize_to_file(
         self,
         request: SpeechSynthesisRequest,
@@ -1059,6 +1058,7 @@ class _AlternatingRateFakeService(FakeSpeechService):
     def __init__(self) -> None:
         self.calls = 0
 
+    @override
     async def synthesize_to_file(
         self,
         request: SpeechSynthesisRequest,
@@ -1081,6 +1081,7 @@ class _CapturingFakeService(FakeSpeechService):
         self.texts: list[str] = []
         self.captured_requests: list[SpeechSynthesisRequest] = []
 
+    @override
     async def synthesize_to_file(
         self,
         request: SpeechSynthesisRequest,
@@ -1108,6 +1109,7 @@ class _FailingFakeService(FakeSpeechService):
         self.calls = 0
         self.delegate = FakeSpeechService()
 
+    @override
     async def synthesize_to_file(
         self,
         request: SpeechSynthesisRequest,
@@ -1142,6 +1144,8 @@ async def test_cancelled_audiobook_run_is_resumable_and_releases_lock(
     manifest = load_manifest(book_workspace / "yakbox.toml")
     task = asyncio.create_task(build_audiobook(manifest))
     await service.started.wait()
+    active = read_run_progress(book_workspace, "default")
+    assert active is not None and active.state == "running"
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
@@ -1337,7 +1341,7 @@ def _assert_routed_audio(workspace: Path, service: _CapturingFakeService) -> Non
             assert (
                 part["text_sha256"] == hashlib.sha256(request.text.encode()).hexdigest()
             )
-            # Compare the backend's own interior PCM beyond the fades at joins.
+            # Join fades alter the edge samples.
             chapter.setpos(start + offset)
             assert any(sample)
             assert chapter.readframes(128) == sample

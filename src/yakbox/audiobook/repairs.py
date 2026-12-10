@@ -50,7 +50,7 @@ class ApprovedRepair:
 
     def to_dict(self, *, workspace: Path) -> dict[str, object]:
         """Serialize a decision using workspace-relative managed paths."""
-        value = asdict(self)
+        value = asdict(self, dict_factory=dict[str, object])
         value["audio_path"] = self.audio_path.relative_to(workspace).as_posix()
         value["source"] = {
             "path": value.pop("source_path"),

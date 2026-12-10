@@ -10,6 +10,8 @@
     "yakbox_version": {"type": "string"},
     "timestamp": {"type": "string", "format": "date-time"},
     "target": {"type": "string"},
+    "status": {"enum": ["planned", "up_to_date"]},
+    "selection": {"enum": [null, "changed", "failed", "missing"]},
     "profile": {"type": "string"},
     "document_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
     "fingerprint": {"type": "string", "pattern": "^[0-9a-f]{64}$"},

@@ -2,13 +2,19 @@ from __future__ import annotations
 
 import asyncio
 import json
-import wave
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import cast
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from jsonschema import Draft202012Validator
+from tests.support.corpus import write_voice, write_voice_registry
+from tests.support.documents import change_json_field
 
+import yakbox.speech.analysis_corpus_text_anchors as anchors
+import yakbox.speech.analysis_corpus_transcripts as transcripts
 from yakbox._files import sha256_file
 from yakbox.errors import ValidationError
 from yakbox.schemas import load_schema
@@ -26,6 +32,8 @@ from yakbox.speech.analysis_corpus_text_anchors import (
 from yakbox.speech.analysis_corpus_text_sources import (
     CorpusTextSource,
     CorpusTextSourceInventory,
+    load_corpus_text_source_inventory,
+    write_corpus_text_source_inventory,
 )
 from yakbox.speech.analysis_corpus_transcripts import (
     TranscriptAgreement,
@@ -61,56 +69,12 @@ SHA_B = "b" * 64
 SHA_C = "c" * 64
 
 
-def _voice(path: Path) -> None:
-    rate = 16_000
-    with wave.open(str(path), "wb") as writer:
-        writer.setnchannels(1)
-        writer.setsampwidth(2)
-        writer.setframerate(rate)
-        for second in range(20):
-            amplitude = 0 if second in {6, 13} else 2_000
-            writer.writeframesraw(
-                b"".join(
-                    int(amplitude).to_bytes(2, "little", signed=True)
-                    for _ in range(rate)
-                )
-            )
-
-
-def _registry(path: Path, audio: Path) -> None:
-    digest = sha256_file(audio)
-    path.write_text(
-        f'''schema_version = 1
-rights_policy = "Public domain only"
-
-[voices.reader-one]
-file = "voice.wav"
-sha256 = "{digest}"
-reader = "Reader One"
-reader_url = "https://example.invalid/reader"
-source_work = "Example"
-catalog_url = "https://example.invalid/catalog"
-source_url = "https://example.invalid/source.wav"
-source_sha256 = "{SHA_A}"
-license_id = "LicenseRef-LibriVox-Public-Domain-US"
-rights_url = "https://librivox.org/pages/public-domain/"
-source_start_seconds = 0
-duration_seconds = 20
-sample_rate_hz = 16000
-channels = 1
-pcm_bits = 16
-filters = []
-''',
-        encoding="utf-8",
-    )
-
-
 def _inventory(tmp_path: Path) -> tuple[CorpusSourceInventory, Path]:
     audio = tmp_path / "voice.wav"
     registry = tmp_path / "voices.toml"
     output = tmp_path / "corpus"
-    _voice(audio)
-    _registry(registry, audio)
+    write_voice(audio)
+    write_voice_registry(registry, audio)
     return (
         prepare_corpus_source_inventory(
             registry,
@@ -658,3 +622,314 @@ def test_internal_review_cli_writes_a_voice_labeled_packet(
     assert "## Reader One" in content
     assert "Play Reader One" in content
     assert "CASE_ID: corrected text here" in content
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("schema_version", True),
+        ("cases", {}),
+        ("cases.0", {}),
+        ("cases.0.source_window_id", "unknown"),
+        ("cases.0.candidates", None),
+        ("cases.0.candidates.0", {}),
+        ("cases.0.candidates.0.issues", "bad"),
+        ("cases.0.candidates.0.token_count", 999),
+        ("cases.0.candidates.0.engine", "unknown"),
+        (
+            "cases.0.candidates.0.normalized_transcript_hash",
+            "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        ),
+        ("cases.0.candidates.0.execution_fingerprint", "invalid"),
+        ("cases.0.agreement", "unknown"),
+        ("cases.0.agreement_count", False),
+        ("cases.0.agreement_count", 0),
+        ("cases.0.proposed_text", False),
+        (
+            "cases.0.fingerprint",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ),
+        ("cases.0.review_status", "unexpected"),
+        ("cases.0.reviewer_fingerprint", "bad"),
+        (
+            "fingerprint",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        ),
+    ],
+)
+def test_transcript_loaders_reject_corrupt_authoring(
+    tmp_path: Path, field: str, value: object
+) -> None:
+    inventory, _, path = _authoring_source(
+        tmp_path,
+        tokens_by_engine=dict.fromkeys(("whisper", "qwen", "parakeet"), ("hello",)),
+    )
+    approve_corpus_transcript_case(
+        path,
+        inventory=inventory,
+        source_window_id=inventory.windows[0].source_window_id,
+        reviewer_label="reviewer",
+    )
+    change_json_field(path, field, value)
+    with pytest.raises(ValidationError):
+        load_approved_corpus_transcripts(path, inventory=inventory)
+    with pytest.raises(ValidationError):
+        load_corpus_transcript_review_draft(path, inventory=inventory)
+
+
+def test_managed_draft_checkpoints_every_engine_and_closes_workers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    inventory, root = _inventory(tmp_path)
+    path = root / "inventory.json"
+    write_corpus_source_inventory(path, inventory)
+    engines = ("parakeet", "qwen", "whisper")
+    worker_by_engine = {engine: AsyncMock() for engine in engines}
+    installer = Mock()
+    installer.verify.return_value = SimpleNamespace(
+        verified=True,
+        runtimes=[
+            SimpleNamespace(
+                family=engine, worker_artifact_digest=SHA_A, lock_digest=SHA_B
+            )
+            for engine in engines
+        ],
+    )
+    installer.create_worker.side_effect = lambda engine, **_: worker_by_engine[engine]
+    monkeypatch.setattr(transcripts, "AnalysisRuntimeInstaller", lambda _: installer)
+    registry = Mock(root=root)
+    registry.status.return_value.verified = True
+    monkeypatch.setattr(transcripts, "ModelRegistry", lambda _: registry)
+    for name in (
+        "MlxWhisperRecognizer",
+        "ParakeetMlxRecognizer",
+        "MlxAudioQwenRecognizer",
+    ):
+        monkeypatch.setattr(
+            transcripts, name, Mock(return_value=SimpleNamespace(fingerprint=SHA_A))
+        )
+
+    def recognizer(engine: str, **_options: object) -> object:
+        async def recognize(
+            _audio: Path, *, language: str, span: AudioSpan
+        ) -> RecognitionResult:
+            assert language == "en"
+            return _recognition(engine, span, ("quiet", "words"))
+
+        return SimpleNamespace(recognize=recognize, fingerprint=SHA_A)
+
+    monkeypatch.setattr(transcripts, "WorkerBackedSpeechRecognizer", recognizer)
+    args = [
+        "--inventory",
+        str(path),
+        "--audio-root",
+        str(root),
+        "--checkpoint-root",
+        str(root / "checkpoints"),
+        "--authoring-output",
+        str(root / "authoring.json"),
+        "--report-output",
+        str(root / "agreement.json"),
+        "--review-output",
+        str(root / "review.md"),
+    ]
+    assert transcripts.main(args) == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["agreement_counts"] == {"unanimous": 1}
+    assert (
+        summary["draft_fingerprint"]
+        == json.loads((root / "agreement.json").read_bytes())["fingerprint"]
+    )
+    assert (root / "review.md").is_file()
+    for worker in worker_by_engine.values():
+        worker.close.assert_awaited_once()
+    installer.verify.return_value.verified = False
+    with pytest.raises(ValidationError, match="runtime"):
+        transcripts.main(args)
+    installer.verify.return_value.verified = True
+    registry.status.return_value.verified = False
+    with pytest.raises(ValidationError, match="model"):
+        transcripts.main(args)
+
+
+def _source_text(root: Path, text: str) -> CorpusTextSourceInventory:
+    path = root / "source.txt"
+    path.write_text(text, encoding="utf-8")
+    digest = sha256_file(path)
+    source = CorpusTextSource(
+        "reader-one",
+        "Reader One",
+        "Example",
+        "https://example.invalid/catalog",
+        "https://example.invalid/book.txt",
+        "LicenseRef-Public-Domain-US",
+        "https://librivox.org/pages/public-domain/",
+        path.name,
+        digest,
+        path.stat().st_size,
+        path.name,
+        digest,
+        len(text.split()),
+    )
+    return CorpusTextSourceInventory(SHA_A, None, 1, (source,))
+
+
+@pytest.mark.parametrize(
+    "passage,anchored",
+    [
+        ("hello from the train", True),
+        ("hello from the train hello from the train", False),
+        ("other words", False),
+    ],
+)
+def test_source_anchoring_cli_distinguishes_unique_ambiguous_and_absent_text(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], passage: str, anchored: bool
+) -> None:
+    words = ("hello", "from", "the", "train")
+    inventory, root, authoring = _authoring_source(
+        tmp_path, tokens_by_engine=dict.fromkeys(("whisper", "qwen", "parakeet"), words)
+    )
+    audio = root / "audio.json"
+    write_corpus_source_inventory(audio, inventory)
+    text = root / "text.json"
+    source = _source_text(root, "fillers " * 100 + passage)
+    write_corpus_text_source_inventory(text, source)
+    report = root / "anchors.json"
+    packet = root / "review.md"
+    args = [
+        "--authoring",
+        str(authoring),
+        "--audio-root",
+        str(root),
+        "--audio-inventory",
+        str(audio),
+        "--text-root",
+        str(root),
+        "--text-inventory",
+        str(text),
+        "--report-output",
+        str(report),
+        "--review-output",
+        str(packet),
+        "--audio-prefix",
+        "corpus",
+    ]
+    assert anchors.main(args) == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["anchored_count"] == int(anchored)
+    assert summary["unresolved_count"] == int(not anchored)
+    assert summary["fingerprint"] == json.loads(report.read_text())["fingerprint"]
+    assert inventory.windows[0].source_window_id in packet.read_text()
+    report.unlink()
+    packet.unlink()
+    assert anchors.main([*args, "--audit-size", "-1"]) == 2
+    assert "negative" in json.loads(capsys.readouterr().err)["message"]
+    assert not report.exists() and not packet.exists()
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("$schema", "other"),
+        ("source_count", 0),
+        ("source_override_digest", "bad"),
+        ("sources", False),
+        ("sources", []),
+        ("sources.0", None),
+        ("sources.0.voice", False),
+        ("sources.0.reader", ""),
+        ("sources.0.rights_id", "unknown"),
+        ("sources.0.raw_digest", "bad"),
+        ("sources.0.raw_byte_count", True),
+        ("sources.0.raw_byte_count", 999),
+        ("sources.0.relative_plain_path", "../elsewhere"),
+        ("sources.0.token_count", 900),
+        ("sources.0.fingerprint", "0" * 64),
+    ],
+)
+def test_source_text_inventory_requires_bound_valid_metadata(
+    tmp_path: Path, field: str, value: object
+) -> None:
+    source = _source_text(tmp_path, "chapter one " * 70)
+    path = tmp_path / "text.json"
+    write_corpus_text_source_inventory(path, source)
+    change_json_field(path, field, value)
+    with pytest.raises(ValidationError):
+        load_corpus_text_source_inventory(path, text_root=tmp_path)
+
+
+def test_review_rejects_missing_case_bad_text_and_repeat_approval_without_rewriting(
+    tmp_path: Path,
+) -> None:
+    inventory, _, path = _authoring_source(
+        tmp_path,
+        tokens_by_engine=dict.fromkeys(("qwen", "parakeet", "whisper"), ("hello",)),
+    )
+    case = inventory.windows[0].source_window_id
+    before = path.read_bytes()
+    for identifier, reviewer, text in (
+        (case, "", "hello"),
+        ("unknown", "reviewer", "hello"),
+        (case, "reviewer", "a" * 65537),
+        (case, "reviewer", "..."),
+    ):
+        with pytest.raises(ValidationError):
+            approve_corpus_transcript_case(
+                path,
+                inventory=inventory,
+                source_window_id=identifier,
+                reviewer_label=reviewer,
+                accepted_text=text,
+            )
+        assert path.read_bytes() == before
+    approve_corpus_transcript_case(
+        path, inventory=inventory, source_window_id=case, reviewer_label="reviewer"
+    )
+    approved = path.read_bytes()
+    with pytest.raises(ValidationError, match="not pending"):
+        approve_corpus_transcript_case(
+            path, inventory=inventory, source_window_id=case, reviewer_label="reviewer"
+        )
+    assert path.read_bytes() == approved
+
+
+def test_anchor_review_rechecks_text_fingerprints_and_audio_links(
+    tmp_path: Path,
+) -> None:
+    words = ("a", "train", "arrived")
+    inventory, root, authoring = _authoring_source(
+        tmp_path, tokens_by_engine=dict.fromkeys(("parakeet", "qwen", "whisper"), words)
+    )
+    draft = load_corpus_transcript_review_draft(authoring, inventory=inventory)
+    texts = _source_text(root, "filler " * 105 + " ".join(words))
+    result = build_corpus_text_anchoring(draft, texts, text_root=root)
+    (anchor,) = result.anchors
+    for fields, message in (
+        ({"source_token_start": -1}, "inconsistent"),
+        ({"source_plain_digest": "unbound"}, "identity is invalid"),
+        ({"accepted_tokens_hash": "0" * 64}, "token identity differs"),
+    ):
+        with pytest.raises(ValidationError, match=message):
+            replace(anchor, **fields)
+    with pytest.raises(ValidationError, match="anchoring is inconsistent"):
+        replace(result, audit_case_ids=("missing",))
+    with pytest.raises(ValidationError, match="draft identity"):
+        corpus_text_anchor_review_markdown(
+            draft, replace(result, draft_fingerprint=SHA_C), audio_prefix="audio"
+        )
+    with pytest.raises(ValidationError, match="audio prefix"):
+        corpus_text_anchor_review_markdown(draft, result, audio_prefix="../wrong")
+    (source,) = texts.sources
+    with pytest.raises(ValidationError, match="cover every draft voice"):
+        build_corpus_text_anchoring(
+            draft,
+            replace(texts, sources=(replace(source, voice="someone-else"),)),
+            text_root=root,
+        )
+    path = root / source.relative_plain_path
+    path.write_bytes(b"\xff")
+    with pytest.raises(ValidationError, match="identity differs"):
+        build_corpus_text_anchoring(draft, texts, text_root=root)
+    updated = replace(texts, sources=(replace(source, plain_digest=sha256_file(path)),))
+    with pytest.raises(ValidationError, match="UTF-8"):
+        build_corpus_text_anchoring(draft, updated, text_root=root)

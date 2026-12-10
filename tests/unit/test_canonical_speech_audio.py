@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+import json
 import math
 import wave
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
 from yakbox._files import sha256_file
 from yakbox.errors import ArtifactError
+from yakbox.speech import canonical_audio as canonical
 from yakbox.speech.analysis_models import AudioSpan, FrameCoordinateMap
 from yakbox.speech.canonical_audio import (
     CANONICAL_SAMPLE_RATE,
@@ -132,3 +136,58 @@ def test_canonical_audio_rejects_symlink_sources(tmp_path: Path) -> None:
 
     with pytest.raises(ArtifactError, match="regular file"):
         CanonicalAudioPreparer(tmp_path / "managed").prepare(link)
+
+
+@pytest.mark.parametrize(
+    "stream,container,expected",
+    [
+        (
+            {"duration_ts": 48000, "time_base": "1/48000", "start_time": "0.25"},
+            None,
+            (48000, 48000, 12000),
+        ),
+        (
+            {"duration_ts": "48000", "time_base": "1/0", "start_time": "N/A"},
+            {"duration": "2"},
+            (48000, 96000, 0),
+        ),
+        ({}, {"duration": 0.5}, (48000, 24000, 0)),
+    ],
+)
+def test_analysis_probe_prefers_stream_ticks_then_container_duration(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stream: dict[str, object],
+    container: object,
+    expected: tuple[int, int, int],
+) -> None:
+    result = {"streams": [{"sample_rate": "48000", **stream}], "format": container}
+    monkeypatch.setattr(
+        canonical,
+        "run_command",
+        Mock(return_value=SimpleNamespace(returncode=0, stdout=json.dumps(result))),
+    )
+    assert canonical._probe_audio_shape(tmp_path / "sample.flac") == expected
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        {},
+        {"streams": []},
+        {"streams": [{"sample_rate": "invalid"}]},
+        {"streams": [{"sample_rate": 16000}], "format": {}},
+        {"streams": [{"sample_rate": 16000}], "format": {"duration": True}},
+        {"streams": [{"sample_rate": 16000}], "format": None},
+    ],
+)
+def test_analysis_probe_rejects_unmeasurable_sources(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, response: dict[str, object]
+) -> None:
+    monkeypatch.setattr(
+        canonical,
+        "run_command",
+        Mock(return_value=SimpleNamespace(returncode=0, stdout=json.dumps(response))),
+    )
+    with pytest.raises(ArtifactError):
+        canonical._probe_audio_shape(tmp_path / "sample.flac")

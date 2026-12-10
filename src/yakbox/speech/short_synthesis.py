@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import tempfile
 import tomllib
 import wave
@@ -12,6 +13,7 @@ from pathlib import Path
 from statistics import median
 from typing import cast
 
+from yakbox import _json_fields as fields
 from yakbox._files import atomic_write_bytes, atomic_write_json, sha256_file
 from yakbox.audio.crop import (
     CropEvidence,
@@ -24,7 +26,7 @@ from yakbox.audio.crop import (
     pad_wav_silence,
     wav_duration_seconds,
 )
-from yakbox.contracts import runtime_metadata
+from yakbox.contracts import is_schema_version, is_string_dict, runtime_metadata
 from yakbox.errors import (
     ArtifactError,
     BuildError,
@@ -78,7 +80,7 @@ class CandidateEvaluation:
     recipe: CarrierRecipe
     accepted: bool
     reason_codes: tuple[str, ...]
-    full_audio: Path
+    full_audio: Path | None
     extracted_audio: Path | None
     confidence: float | None
     crop: CropEvidence | None
@@ -100,6 +102,45 @@ class CandidateEvaluation:
     ensemble_cache_misses: tuple[str, ...] = ()
     ensemble_attempted: bool = False
 
+    def require_carrier_audio(self) -> Path:
+        if self.full_audio is None:
+            raise BuildError("Candidate carrier audio was not retained")
+        return self.full_audio
+
+    @classmethod
+    def from_cache(
+        cls,
+        raw: dict[str, object],
+        *,
+        recipe: CarrierRecipe,
+        full: Path,
+        extracted: Path,
+    ) -> CandidateEvaluation:
+        accepted = raw["accepted"]
+        reasons = fields.strings(raw["reason_codes"])
+        if not isinstance(accepted, bool) or accepted == bool(reasons):
+            raise ValueError("Cached candidate decision is inconsistent")
+        refined = raw.get("acoustic_refined", False)
+        if not isinstance(refined, bool):
+            raise TypeError("Cached acoustic refinement flag must be boolean")
+        confidence = _optional_float(raw.get("confidence"))
+        if confidence is not None and not 0 <= confidence <= 1:
+            raise ValueError("Cached candidate confidence is outside [0, 1]")
+        return cls(
+            recipe=recipe,
+            accepted=accepted,
+            reason_codes=reasons,
+            full_audio=full,
+            extracted_audio=extracted,
+            confidence=confidence,
+            crop=_crop_from_cache(raw.get("crop")),
+            initial_extracted_audio=extracted,
+            acoustic=_speech_islands_from_cache(raw.get("acoustic")),
+            acoustic_refined=refined,
+            acoustic_crop=_crop_from_cache(raw.get("acoustic_crop")),
+            signal_quality=_signal_quality_from_cache(raw.get("signal_quality")),
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class ShortUtteranceSelection:
@@ -109,6 +150,30 @@ class ShortUtteranceSelection:
     candidates: tuple[CandidateEvaluation, ...]
     report: Path | None
     review_required: bool
+
+    @classmethod
+    def committed(
+        cls,
+        selected: CandidateEvaluation,
+        evaluations: list[CandidateEvaluation],
+        *,
+        destination: Path,
+        report: Path | None,
+    ) -> ShortUtteranceSelection:
+        index = evaluations.index(selected)
+        candidates = [
+            item
+            if report is not None
+            else replace(
+                item,
+                full_audio=None,
+                extracted_audio=None,
+                initial_extracted_audio=None,
+            )
+            for item in evaluations
+        ]
+        candidates[index] = replace(candidates[index], extracted_audio=destination)
+        return cls(candidates[index], tuple(candidates), report, False)
 
 
 async def synthesize_short_utterance(
@@ -255,11 +320,8 @@ async def _evaluate_and_select(
         selected.extracted_audio.read_bytes(),
         overwrite=True,
     )
-    return ShortUtteranceSelection(
-        selected=selected,
-        candidates=tuple(evaluations),
-        report=report,
-        review_required=False,
+    return ShortUtteranceSelection.committed(
+        selected, evaluations, destination=destination, report=report
     )
 
 
@@ -318,7 +380,7 @@ async def _apply_ensemble_gate(
             ensemble_attempted=True,
         )
     legacy = await aligner.align(
-        evaluation.full_audio,
+        evaluation.require_carrier_audio(),
         evaluation.recipe.text,
         language=language,
     )
@@ -338,7 +400,7 @@ async def _apply_ensemble_gate(
             ensemble_cache_misses=("target_projection",),
             ensemble_attempted=True,
         )
-    sample_rate = _wav_sample_rate(evaluation.full_audio)
+    sample_rate = _wav_sample_rate(evaluation.require_carrier_audio())
     start = int(_required_time(location.start_seconds) * sample_rate)
     end = int(_required_time(location.end_seconds) * sample_rate)
     vad_start, vad_end = _legacy_vad_bounds(
@@ -359,7 +421,7 @@ async def _apply_ensemble_gate(
     try:
         evidence = await ensemble.verify_carrier_extraction(
             candidate_id=candidate_id,
-            carrier_audio=evaluation.full_audio,
+            carrier_audio=evaluation.require_carrier_audio(),
             extracted_audio=evaluation.extracted_audio,
             carrier_tokens=carrier_tokens,
             target_token_start=positions[0],
@@ -836,7 +898,7 @@ async def _evaluate_extracted_audio(
     if can_refine:
         refined = directory / f"candidate-{recipe.candidate_index:03d}-refined.wav"
         primary = acoustic.primary_island
-        if primary is None:  # narrowed by can_refine; keeps static analysis explicit
+        if primary is None:
             raise AssertionError("Acoustic refinement requires a primary island")
         try:
             acoustic_crop = crop_aligned_wav(
@@ -1135,7 +1197,7 @@ def _materialize_cached_candidate(
         raw = json.loads(metadata.read_text(encoding="utf-8"))
         valid = (
             isinstance(raw, dict)
-            and raw.get("schema_version") == 1
+            and is_schema_version(raw.get("schema_version"))
             and raw.get("kind") == "short_utterance_candidate"
             and raw.get("generation_fingerprint") == fingerprint
             and raw.get("size") == audio.stat().st_size
@@ -1249,7 +1311,7 @@ def _materialize_cached_extraction(
     try:
         crop = _required_crop_from_cache(raw["crop"])
         wav_duration_seconds(audio)
-    except ArtifactError, TypeError:
+    except ArtifactError, KeyError, TypeError, ValueError, OverflowError:
         return None
     atomic_write_bytes(destination, audio.read_bytes(), overwrite=True)
     return crop
@@ -1301,22 +1363,12 @@ def _materialize_cached_evaluation(
         destination = (
             directory / f"candidate-{recipe.candidate_index:03d}-evaluated.wav"
         )
-        atomic_write_bytes(destination, audio.read_bytes(), overwrite=True)
-        return CandidateEvaluation(
-            recipe=recipe,
-            accepted=bool(raw["accepted"]),
-            reason_codes=tuple(cast(list[str], raw["reason_codes"])),
-            full_audio=full,
-            extracted_audio=destination,
-            confidence=_optional_float(raw.get("confidence")),
-            crop=_crop_from_cache(raw.get("crop")),
-            initial_extracted_audio=destination,
-            acoustic=_speech_islands_from_cache(raw.get("acoustic")),
-            acoustic_refined=bool(raw.get("acoustic_refined")),
-            acoustic_crop=_crop_from_cache(raw.get("acoustic_crop")),
-            signal_quality=_signal_quality_from_cache(raw.get("signal_quality")),
+        result = CandidateEvaluation.from_cache(
+            raw, recipe=recipe, full=full, extracted=destination
         )
-    except ArtifactError, KeyError, TypeError, ValueError:
+        atomic_write_bytes(destination, audio.read_bytes(), overwrite=True)
+        return result
+    except ArtifactError, KeyError, TypeError, ValueError, OverflowError:
         return None
 
 
@@ -1365,7 +1417,7 @@ def _read_stage_cache(
     try:
         raw = json.loads(metadata.read_text(encoding="utf-8"))
         if (
-            not isinstance(raw, dict)
+            not is_string_dict(raw)
             or raw.get("cache_version") != 1
             or raw.get("kind") != kind
             or raw.get("key") != key
@@ -1374,12 +1426,12 @@ def _read_stage_cache(
         ):
             return None
         return raw
-    except OSError, json.JSONDecodeError:
+    except OSError, UnicodeDecodeError, json.JSONDecodeError:
         return None
 
 
 def _crop_from_cache(value: object) -> CropEvidence | None:
-    return _required_crop_from_cache(value) if isinstance(value, dict) else None
+    return None if value is None else _required_crop_from_cache(value)
 
 
 def _required_crop_from_cache(value: object) -> CropEvidence:
@@ -1402,9 +1454,10 @@ def _required_crop_from_cache(value: object) -> CropEvidence:
 
 
 def _required_float(value: object) -> float:
-    if not isinstance(value, (int, float)) or isinstance(value, bool):
-        raise TypeError
-    return float(value)
+    number = fields.number(value)
+    if not math.isfinite(number):
+        raise ValueError("Cached measurements must be finite")
+    return number
 
 
 def _required_int(value: object) -> int:
@@ -1414,34 +1467,65 @@ def _required_int(value: object) -> int:
 
 
 def _speech_islands_from_cache(value: object) -> SpeechIslandEvidence | None:
-    if not isinstance(value, dict):
+    if value is None:
         return None
-    data = dict(value)
-    for key in ("regions", "islands", "detached_prefix", "detached_suffix"):
-        data[key] = tuple(SpeechRegion(**item) for item in data.get(key, []))
-    primary = data.get("primary_island")
-    data["primary_island"] = (
-        SpeechRegion(**primary) if isinstance(primary, dict) else None
+    data = fields.mapping(value)
+    primary = data["primary_island"]
+    return SpeechIslandEvidence(
+        duration_seconds=_required_float(data["duration_seconds"]),
+        regions=_cached_regions(data["regions"]),
+        islands=_cached_regions(data["islands"]),
+        primary_island=None if primary is None else _cached_region(primary),
+        detached_prefix=_cached_regions(data["detached_prefix"]),
+        detached_suffix=_cached_regions(data["detached_suffix"]),
+        leading_silence_ms=_required_float(data["leading_silence_ms"]),
+        trailing_silence_ms=_required_float(data["trailing_silence_ms"]),
     )
-    return SpeechIslandEvidence(**data)
+
+
+def _cached_region(value: object) -> SpeechRegion:
+    data = fields.mapping(value)
+    start = _required_float(data["start_seconds"])
+    end = _required_float(data["end_seconds"])
+    if start < 0 or end < start:
+        raise ValueError("Invalid cached speech region")
+    return SpeechRegion(start, end)
+
+
+def _cached_regions(value: object) -> tuple[SpeechRegion, ...]:
+    return tuple(_cached_region(item) for item in fields.array(value))
 
 
 def _signal_quality_from_cache(value: object) -> SignalQualityEvidence | None:
-    if not isinstance(value, dict):
+    if value is None:
         return None
-    data = dict(value)
-    data["adaptive_speech_regions"] = tuple(
-        SpeechRegion(**item) for item in data.get("adaptive_speech_regions", [])
+    data = fields.mapping(value)
+    return SignalQualityEvidence(
+        peak_dbfs=_required_float(data["peak_dbfs"]),
+        clipped_sample_ratio=_required_float(data["clipped_sample_ratio"]),
+        leading_boundary_jump_ratio=_required_float(
+            data["leading_boundary_jump_ratio"]
+        ),
+        trailing_boundary_jump_ratio=_required_float(
+            data["trailing_boundary_jump_ratio"]
+        ),
+        mean_sample_delta_ratio=_required_float(data["mean_sample_delta_ratio"]),
+        adaptive_threshold_dbfs=_required_float(data["adaptive_threshold_dbfs"]),
+        adaptive_speech_regions=_cached_regions(data["adaptive_speech_regions"]),
+        vad_disagreement_ms=_required_float(data["vad_disagreement_ms"]),
+        longest_stationary_voiced_ms=_required_float(
+            data["longest_stationary_voiced_ms"]
+        ),
+        estimated_pitch_hz=_optional_float(data["estimated_pitch_hz"]),
+        pitch_variation_ratio=_optional_float(data["pitch_variation_ratio"]),
+        high_frequency_energy_ratio=_required_float(
+            data["high_frequency_energy_ratio"]
+        ),
     )
-    return SignalQualityEvidence(**data)
 
 
 def _optional_float(value: object) -> float | None:
-    if value is None:
-        return None
-    if not isinstance(value, (int, float)) or isinstance(value, bool):
-        raise TypeError
-    return float(value)
+    return None if value is None else _required_float(value)
 
 
 def _phoneme_cache_key(
@@ -1479,18 +1563,30 @@ def _read_phoneme_cache(
     _, metadata = _stage_cache_paths(cache_directory, "phonemes", key)
     try:
         raw = json.loads(metadata.read_text(encoding="utf-8"))
-        if not isinstance(raw, dict) or raw.get("key") != key:
+        if not is_string_dict(raw) or raw.get("key") != key:
             return None
         return PhonemeAlignmentResult(
-            phonemes=tuple(PhonemeToken(**item) for item in raw["phonemes"]),
-            backend=str(raw["backend"]),
-            model=str(raw["model"]),
-            fingerprint=str(raw["fingerprint"]),
-            language=str(raw["language"]),
-            issues=tuple(raw.get("issues", [])),
+            phonemes=tuple(
+                _cached_phoneme(fields.mapping(item))
+                for item in fields.array(raw["phonemes"])
+            ),
+            backend=fields.text(raw["backend"]),
+            model=fields.text(raw["model"]),
+            fingerprint=fields.text(raw["fingerprint"]),
+            language=fields.text(raw["language"]),
+            issues=fields.strings(raw.get("issues", [])),
         )
-    except OSError, json.JSONDecodeError, KeyError, TypeError, ValueError:
+    except OSError, KeyError, TypeError, ValueError, OverflowError:
         return None
+
+
+def _cached_phoneme(raw: dict[str, object]) -> PhonemeToken:
+    return PhonemeToken(
+        symbol=fields.text(raw["symbol"]),
+        start_seconds=fields.number(raw["start_seconds"]),
+        end_seconds=fields.number(raw["end_seconds"]),
+        confidence=fields.number(raw["confidence"]),
+    )
 
 
 def _write_phoneme_cache(
@@ -1636,6 +1732,7 @@ def _matching_report_timestamp(
 def _evaluation_dict(
     evaluation: CandidateEvaluation, *, root: Path
 ) -> dict[str, object]:
+    full_audio = evaluation.require_carrier_audio()
     value: dict[str, object] = {
         "candidate_index": evaluation.recipe.candidate_index,
         "template_id": evaluation.recipe.template_id,
@@ -1649,8 +1746,8 @@ def _evaluation_dict(
         "evaluation_cache_hit": evaluation.evaluation_cache_hit,
         "reason_codes": list(evaluation.reason_codes),
         "confidence": evaluation.confidence,
-        "full_audio": evaluation.full_audio.relative_to(root).as_posix(),
-        "full_audio_sha256": sha256_file(evaluation.full_audio),
+        "full_audio": full_audio.relative_to(root).as_posix(),
+        "full_audio_sha256": sha256_file(full_audio),
         "extracted_audio": (
             evaluation.extracted_audio.relative_to(root).as_posix()
             if evaluation.extracted_audio is not None
@@ -1749,7 +1846,7 @@ def _review_is_approved(report: Path | None, selected: CandidateEvaluation) -> b
         return False
     if status != "pass":
         raise BuildError(f"Short-utterance listening review is not approved: {review}")
-    if raw.get("schema_version") != 1:
+    if not is_schema_version(raw.get("schema_version")):
         raise BuildError(f"Short-utterance review schema is invalid: {review}")
     if raw.get("report_sha256") != report_sha256:
         raise BuildError(f"Short-utterance review does not match its report: {review}")

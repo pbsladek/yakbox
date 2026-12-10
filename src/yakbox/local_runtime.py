@@ -19,17 +19,14 @@ from typing import cast
 
 from yakbox._files import atomic_write_json, safe_child
 from yakbox._process_memory import process_memory_bytes
-from yakbox.audio.crop import SpeechRegion
 from yakbox.contracts import runtime_metadata, schema_uri
 from yakbox.errors import BuildError, ValidationError
 from yakbox.speech.accelerator import AcceleratorLease, accelerator_operation
 from yakbox.speech.alignment import (
     AlignmentResult,
-    AlignmentSegment,
-    AlignmentToken,
-    DecodePassEvidence,
     WindowSpeechAligner,
 )
+from yakbox.speech.alignment_document import read_alignment
 from yakbox.speech.artifact_codec import decode_artifact as _artifact_from_runtime
 from yakbox.speech.artifact_codec import encode_artifact as _artifact_to_runtime
 from yakbox.speech.capabilities import BackendCapabilities
@@ -220,7 +217,7 @@ class PersistentMlxWhisperAligner:
         hallucination_silence_threshold: float,
         runtime_options: LocalRuntimeOptions,
     ) -> None:
-        from yakbox.local_alignment import MlxWhisperAligner  # noqa: PLC0415 - lazy
+        from yakbox.local_alignment import MlxWhisperAligner  # noqa: PLC0415 - load only for MLX alignment
 
         self.workspace = workspace.resolve()
         self.model = model
@@ -775,7 +772,7 @@ class _RuntimeServer:
         return {"items": [_artifact_to_runtime(artifact) for artifact in artifacts]}
 
     async def _align(self, request: dict[str, object]) -> dict[str, object]:
-        from yakbox.local_alignment import open_local_aligner  # noqa: PLC0415 - heavy
+        from yakbox.local_alignment import open_local_aligner  # noqa: PLC0415 - load only for alignment requests
 
         raw = request.get("aligner")
         if not isinstance(raw, dict):
@@ -940,89 +937,9 @@ def _alignment_to_dict(result: AlignmentResult) -> dict[str, object]:
 
 def _alignment_from_dict(raw: dict[str, object]) -> AlignmentResult:
     try:
-        token_values = _object_list(raw["tokens"])
-        region_values = _object_list(raw["speech_regions"])
-        segment_values = _object_list(raw["segments"])
-        pass_values = _object_list(raw["decode_passes"])
-        return AlignmentResult(
-            tokens=tuple(_alignment_token(item) for item in token_values),
-            speech_regions=tuple(_speech_region(item) for item in region_values),
-            backend=str(raw["backend"]),
-            model=str(raw["model"]),
-            fingerprint=str(raw["fingerprint"]),
-            segments=tuple(_alignment_segment(item) for item in segment_values),
-            issues=tuple(cast(list[str], raw["issues"])),
-            language=_optional_string(raw.get("language")),
-            timing_source=str(raw["timing_source"]),
-            transcript=str(raw.get("transcript", "")),
-            decode_passes=tuple(_decode_pass(item) for item in pass_values),
-            consensus_score=_optional_float(raw.get("consensus_score")),
-            maximum_timing_delta_ms=_optional_float(raw.get("maximum_timing_delta_ms")),
-            consensus_reason_codes=tuple(
-                cast(list[str], raw["consensus_reason_codes"])
-            ),
-            prompt_sensitivity=str(raw["prompt_sensitivity"]),
-            clip_start_seconds=_optional_float(raw.get("clip_start_seconds")),
-            clip_end_seconds=_optional_float(raw.get("clip_end_seconds")),
-        )
-    except (KeyError, TypeError, ValueError) as error:
+        return read_alignment(raw)
+    except (KeyError, TypeError, ValueError, OverflowError) as error:
         raise BuildError("Persistent runtime alignment result is invalid") from error
-
-
-def _speech_region(value: object) -> SpeechRegion:
-    if not isinstance(value, dict):
-        raise TypeError
-    raw = cast(dict[str, object], value)
-    return SpeechRegion(
-        start_seconds=float(cast(float, raw["start_seconds"])),
-        end_seconds=float(cast(float, raw["end_seconds"])),
-    )
-
-
-def _alignment_token(value: object) -> AlignmentToken:
-    if not isinstance(value, dict):
-        raise TypeError
-    raw = cast(dict[str, object], value)
-    return AlignmentToken(
-        text=str(raw["text"]),
-        start_seconds=float(cast(float, raw["start_seconds"])),
-        end_seconds=float(cast(float, raw["end_seconds"])),
-        confidence=_optional_float(raw.get("confidence")),
-    )
-
-
-def _alignment_segment(value: object) -> AlignmentSegment:
-    if not isinstance(value, dict):
-        raise TypeError
-    raw = cast(dict[str, object], value)
-    return AlignmentSegment(
-        start_seconds=float(cast(float, raw["start_seconds"])),
-        end_seconds=float(cast(float, raw["end_seconds"])),
-        average_log_probability=_optional_float(raw.get("average_log_probability")),
-        compression_ratio=_optional_float(raw.get("compression_ratio")),
-        no_speech_probability=_optional_float(raw.get("no_speech_probability")),
-        temperature=_optional_float(raw.get("temperature")),
-    )
-
-
-def _decode_pass(value: object) -> DecodePassEvidence:
-    if not isinstance(value, dict):
-        raise TypeError
-    raw = cast(dict[str, object], value)
-    return DecodePassEvidence(
-        name=str(raw["name"]),
-        transcript=str(raw["transcript"]),
-        tokens=tuple(str(item) for item in _object_list(raw["tokens"])),
-        issues=tuple(str(item) for item in _object_list(raw["issues"])),
-        minimum_confidence=_optional_float(raw.get("minimum_confidence")),
-        matches_expected=_optional_bool(raw.get("matches_expected")),
-    )
-
-
-def _object_list(value: object) -> list[object]:
-    if not isinstance(value, list):
-        raise TypeError
-    return cast(list[object], value)
 
 
 def _status_from_response(response: dict[str, object]) -> LocalRuntimeStatus:

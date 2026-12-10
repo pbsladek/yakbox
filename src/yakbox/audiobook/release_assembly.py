@@ -5,27 +5,31 @@ from __future__ import annotations
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from yakbox._files import atomic_write_json, safe_child, sha256_file
+from yakbox._files import atomic_output_path, atomic_write_json, safe_child, sha256_file
 from yakbox.audio import assemble_m4b
 from yakbox.audiobook.artifacts import (
     ArtifactKind,
     ArtifactRecord,
-    _metadata_path,
+    artifact_metadata_path,
     load_artifact_record,
 )
-from yakbox.audiobook.build import _safe_name
+from yakbox.audiobook.delivery import (
+    export_destination,
+    publish_export,
+    safe_book_name,
+    snapshot_chapter_titles,
+)
 from yakbox.audiobook.journal import new_run_id, target_lock
 from yakbox.audiobook.manifest import (
     BuildTarget,
     find_target,
     load_release_cover,
     load_release_targets,
+    parse_audio_bitrate,
 )
 from yakbox.audiobook.release_export import (
-    _publish_export,
     load_snapshot,
     snapshot_audio,
-    snapshot_chapter_titles,
 )
 from yakbox.errors import ArtifactError
 
@@ -44,39 +48,22 @@ def _assemble_snapshot(manifest: Path, target: BuildTarget, release_id: str) -> 
     output = target.output_root
     snapshot, document = load_snapshot(output, target.name, release_id)
     files = snapshot_audio(document, output, snapshot, "wav")
-    _verify_masters(files)
     provenance = _snapshot_provenance(target, files)
-    masters = tuple(path for path, _ in files)
-    titles = _snapshot_titles(document.get("chapters"), masters)
     book = _snapshot_book(document.get("book"))
-    title = book["title"]
     run_id = new_run_id()
     destination = safe_child(
-        output, output / "release" / run_id / f"{_safe_name(title)}-{release_id}.m4b"
+        output,
+        output
+        / "release"
+        / run_id
+        / f"{safe_book_name(book['title'])}-{release_id}.m4b",
     )
-    cover = _archived_cover(snapshot, book, manifest)
     with TemporaryDirectory(prefix=".yakbox-assemble-", dir=snapshot.parent) as work:
         staging = Path(work) / "delivery"
         rendered = staging / destination.name
-        assemble_m4b(
-            masters,
-            rendered,
-            title=title,
-            author=book.get("author"),
-            narrator=book.get("narrator"),
-            subtitle=book.get("subtitle"),
-            genre=book.get("genre"),
-            publisher=book.get("publisher"),
-            copyright=book.get("copyright"),
-            language=book.get("language"),
-            date=book.get("publication_date"),
-            series=book.get("series"),
-            series_position=book.get("series_position"),
-            cover=cover,
-            chapter_titles=titles,
-            bitrate=target.m4b_bitrate,
+        _render_snapshot(
+            snapshot, document, files, rendered, target=target, manifest=manifest
         )
-        _verify_masters(files)
         record = _snapshot_assembly_record(
             target,
             release_id,
@@ -87,14 +74,73 @@ def _assemble_snapshot(manifest: Path, target: BuildTarget, release_id: str) -> 
             provenance=provenance,
         )
         atomic_write_json(
-            _metadata_path(rendered), record.to_dict(root=output), overwrite=False
+            artifact_metadata_path(rendered),
+            record.to_dict(root=output),
+            overwrite=False,
         )
-        _publish_export(staging, destination.parent)
+        publish_export(staging, destination.parent)
     return destination
 
 
+def export_snapshot_m4b(
+    manifest: Path, target_name: str, release_id: str, destination: Path
+) -> Path:
+    """Assemble an immutable snapshot directly into a new delivery file."""
+    targets = load_release_targets(manifest)
+    target = find_target(targets, target_name)
+    output = target.output_root
+    snapshot, document = load_snapshot(output, target_name, release_id)
+    files = snapshot_audio(document, output, snapshot, "wav")
+    destination = export_destination(targets, destination)
+    with atomic_output_path(destination) as temporary:
+        _render_snapshot(
+            snapshot, document, files, temporary, target=target, overwrite=True
+        )
+    return destination
+
+
+def _render_snapshot(
+    snapshot: Path,
+    document: dict[str, object],
+    files: tuple[tuple[Path, str], ...],
+    destination: Path,
+    *,
+    target: BuildTarget,
+    manifest: Path | None = None,
+    overwrite: bool = False,
+) -> None:
+    _verify_masters(files)
+    masters = tuple(path for path, _ in files)
+    book = _snapshot_book(document.get("book"))
+    titles = _snapshot_titles(document.get("chapters"), masters)
+    cover = _archived_cover(snapshot, book, manifest)
+    bitrate = parse_audio_bitrate(
+        document.get("m4b_bitrate", target.m4b_bitrate), "saved M4B bitrate"
+    )
+    assemble_m4b(
+        masters,
+        destination,
+        title=book["title"],
+        author=book.get("author"),
+        narrator=book.get("narrator"),
+        subtitle=book.get("subtitle"),
+        genre=book.get("genre"),
+        publisher=book.get("publisher"),
+        copyright=book.get("copyright"),
+        language=book.get("language"),
+        date=book.get("publication_date"),
+        series=book.get("series"),
+        series_position=book.get("series_position"),
+        cover=cover,
+        chapter_titles=titles,
+        bitrate=bitrate,
+        overwrite=overwrite,
+    )
+    _verify_masters(files)
+
+
 def _archived_cover(
-    snapshot: Path, book: dict[str, str], manifest: Path
+    snapshot: Path, book: dict[str, str], manifest: Path | None
 ) -> Path | None:
     expected = book.get("cover_sha256")
     if path := book.get("cover_path"):
@@ -104,6 +150,7 @@ def _archived_cover(
         return cover
     if (
         expected
+        and manifest is not None
         and (current := load_release_cover(manifest)) is not None
         and current.is_file()
         and sha256_file(current) == expected
@@ -144,7 +191,7 @@ def _snapshot_provenance(
 ) -> tuple[ArtifactRecord, ...]:
     provenance = []
     for source, digest in files:
-        sidecar = safe_child(target.output_root, _metadata_path(source))
+        sidecar = safe_child(target.output_root, artifact_metadata_path(source))
         if sidecar.is_file():
             record = load_artifact_record(sidecar, root=target.output_root)
             if record.path != source or record.sha256 != digest:

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from pathlib import Path
-from typing import TextIO
+from typing import TextIO, override
 
 import yaml
 from yaml.constructor import ConstructorError
@@ -19,6 +19,7 @@ YAML_SUFFIXES = frozenset({".yaml", ".yml"})
 class _UniqueKeySafeLoader(yaml.SafeLoader):
     """Safe loader that rejects ambiguous duplicate mapping keys."""
 
+    @override
     def construct_mapping(
         self,
         node: MappingNode,

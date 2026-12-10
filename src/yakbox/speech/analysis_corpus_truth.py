@@ -6,12 +6,16 @@ import json
 import re
 from collections import Counter
 from dataclasses import dataclass
-from datetime import datetime, timedelta
 from pathlib import Path
 from typing import cast
 
 from yakbox._files import atomic_write_json, sha256_bytes, sha256_file
-from yakbox.contracts import runtime_metadata, utc_timestamp
+from yakbox.contracts import (
+    is_schema_version,
+    is_timestamp,
+    runtime_metadata,
+    utc_timestamp,
+)
 from yakbox.errors import ValidationError
 from yakbox.speech.analysis_corpus_sources import (
     CorpusSourceInventory,
@@ -214,8 +218,8 @@ def load_approved_corpus_transcripts(
         raise ValidationError("Corpus transcript authoring fields are invalid")
     if (
         raw.get("$schema") != _SCHEMA
-        or raw.get("schema_version") != 1
-        or not _utc_timestamp(raw.get("timestamp"))
+        or not is_schema_version(raw.get("schema_version"))
+        or not is_timestamp(raw.get("timestamp"))
         or not isinstance(raw.get("yakbox_version"), str)
         or raw.get("review_status") != "approved"
         or raw.get("source_inventory_fingerprint") != inventory.fingerprint
@@ -422,8 +426,8 @@ def _valid_review_metadata(
 ) -> bool:
     return (
         raw.get("$schema") == _SCHEMA
-        and raw.get("schema_version") == 1
-        and _utc_timestamp(raw.get("timestamp"))
+        and is_schema_version(raw.get("schema_version"))
+        and is_timestamp(raw.get("timestamp"))
         and isinstance(raw.get("yakbox_version"), str)
         and raw.get("review_status") in {"pending", "approved"}
         and raw.get("source_inventory_fingerprint") == inventory_fingerprint
@@ -641,16 +645,6 @@ def _integer(raw: dict[str, object], key: str) -> int:
     if not isinstance(value, int) or isinstance(value, bool):
         raise ValidationError(f"Corpus transcript {key} must be an integer")
     return value
-
-
-def _utc_timestamp(value: object) -> bool:
-    if not isinstance(value, str):
-        return False
-    try:
-        parsed = datetime.fromisoformat(value)
-    except ValueError:
-        return False
-    return parsed.utcoffset() == timedelta(0)
 
 
 def _require_sha256(value: str, label: str) -> None:
