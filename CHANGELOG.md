@@ -2,6 +2,13 @@
 
 Release Please maintains this file from Conventional Commits.
 
+## [0.9.0](https://github.com/pbsladek/yakbox/compare/v0.8.0...v0.9.0) (2026-12-10)
+
+
+### Features
+
+* simplify the CLI and improve audiobook build and release reporting ([#56](https://github.com/pbsladek/yakbox/issues/56)) ([7f8b188](https://github.com/pbsladek/yakbox/commit/7f8b18886b929601a668f0d67eea189a6a18a643))
+
 ## [0.8.0](https://github.com/pbsladek/yakbox/compare/v0.7.0...v0.8.0) (2026-12-04)
 
 

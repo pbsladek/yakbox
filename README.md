@@ -26,8 +26,8 @@ security overrides:
 
 <!-- x-release-please-start-version -->
 ```console
-uv tool install --python 3.14 "yakbox[local]==0.8.0" \
-  --overrides https://raw.githubusercontent.com/pbsladek/yakbox/v0.8.0/constraints/chatterbox-security-overrides.txt
+uv tool install --python 3.14 "yakbox[local]==0.9.0" \
+  --overrides https://raw.githubusercontent.com/pbsladek/yakbox/v0.9.0/constraints/chatterbox-security-overrides.txt
 ```
 <!-- x-release-please-end -->
 
