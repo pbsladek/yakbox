@@ -19,8 +19,8 @@ The required PyYAML configuration parser is MIT-licensed and is invoked only
 through its safe loaders.
 
 Release PRs use Google's Apache-2.0-licensed
-[Release Please action](https://github.com/googleapis/release-please-action/blob/v5.0.0/LICENSE),
-pinned to the v5.0.0 commit. It runs in GitHub Actions; its source is not vendored
+[Release Please action](https://github.com/googleapis/release-please-action/blob/v5.0.2/LICENSE),
+pinned to the v5.0.2 commit. It runs in GitHub Actions; its source is not vendored
 or included as a Yakbox runtime dependency.
 
 Development type checks use the Apache-2.0 [types-regex stubs](https://pypi.org/project/types-regex/).
@@ -57,6 +57,14 @@ through the optional Diffusers stack. The Parakeet and Qwen worker locks now inc
 and [typing-inspection](https://github.com/pydantic/typing-inspection/blob/main/LICENSE)
 through Typer. All four use the MIT license. Python Dateutil 4.0.0 declares
 BSD-3-Clause. Yakbox does not vendor these dependencies.
+
+The 2026-12-22 security update uses the MIT-CMU
+[Pillow source fix](https://github.com/python-pillow/Pillow/commit/f1d7ae17507a9131ee5f7599dd045a6ef4d40e08).
+The constraints and lockfile pin the archive digest. The license and notice
+obligations above still apply. Transformers, Hugging Face Hub, and Kernels
+use Apache-2.0. Cryptography offers Apache-2.0 or BSD-3-Clause. Filelock,
+Tomlkit, and Truststore use MIT. HTTPX2, HTTPCore2, and HTTPX2-JSFetch use
+BSD-3-Clause. Docutils retains the parser terms above. No code is vendored.
 
 The Whisper worker keeps Torch below 2.15 because that release introduces
 [`nvidia-cuda-cccl`](https://pypi.org/project/nvidia-cuda-cccl/13.3.4.3.1/),

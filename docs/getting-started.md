@@ -9,12 +9,14 @@ PyTorch from [PyPI](https://pypi.org/project/yakbox/):
 uv tool install --python 3.14 yakbox
 ```
 
-Install local Chatterbox only on a machine intended to run the model:
+For local Chatterbox, install the [build prerequisites](installing-and-releasing.md#local-chatterbox)
+and run these commands from a Yakbox checkout with both constraint files.
 
 <!-- x-release-please-start-version -->
 ```console
 uv tool install --python 3.14 "yakbox[local]==0.9.0" \
-  --overrides https://raw.githubusercontent.com/pbsladek/yakbox/v0.9.0/constraints/chatterbox-security-overrides.txt
+  --overrides constraints/chatterbox-security-overrides.txt \
+  --excludes constraints/chatterbox-excludes.txt
 ```
 <!-- x-release-please-end -->
 
@@ -24,7 +26,8 @@ context extraction for short utterances:
 <!-- x-release-please-start-version -->
 ```console
 uv tool install --python 3.14 "yakbox[local,alignment]==0.9.0" \
-  --overrides https://raw.githubusercontent.com/pbsladek/yakbox/v0.9.0/constraints/chatterbox-security-overrides.txt
+  --overrides constraints/chatterbox-security-overrides.txt \
+  --excludes constraints/chatterbox-excludes.txt
 ```
 <!-- x-release-please-end -->
 
