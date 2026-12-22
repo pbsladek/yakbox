@@ -19,7 +19,7 @@ For an existing project:
 2. Remove `voice_uuid`, `project_uuid`, `use_hd`, and hosted-only profile fields.
 3. Set the profile's logical `voice` and configure an authorized local reference
    recording and rights basis when cloning a voice.
-4. Install the local dependencies using the versioned overrides in the
+4. Install the local dependencies using the overrides and exclusions in the
    [installation guide](installing-and-releasing.md).
 5. Run `yakbox check`, a short audition, and `yakbox plan` before
    rebuilding. Local and hosted audio have different fingerprints and cannot

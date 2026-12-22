@@ -38,18 +38,16 @@ Issues = "https://github.com/pbsladek/yakbox/issues"
 local = [
     "chatterbox-tts>=0.1.7,<0.2",
     "diffusers>=0.42.1",
-    "gradio>=6.31.0",
     "numba>=0.68.1",
     "numpy>=2,<2.5",
     "onnx>=1.22.0",
-    "pillow>=13.0.0,<14",
+    "pillow>13.0.0,<14",
     "safetensors>=0.8.0",
     "setuptools>=84.1.0",
-    "starlette>=1.10.0",
     "torch==2.13.0",
     "torchaudio==2.11.0",
     "torchcodec>=0.13,<0.14",
-    "transformers>=5.22.1",
+    "transformers>=5.25.0",
 ]
 alignment = [
     "mlx-whisper>=0.4.3,<0.5 ; platform_machine == 'arm64' and sys_platform == 'darwin'",
@@ -61,9 +59,9 @@ analysis-qwen = [
     "mlx-audio[stt]>=0.4.8,<0.5 ; platform_machine == 'arm64' and sys_platform == 'darwin'",
 ]
 phoneme = [
-    "huggingface-hub>=1.4,<2",
+    "huggingface-hub>=2.4,<3",
     "torch==2.13.0",
-    "transformers>=5.22.1",
+    "transformers>=5.25.0",
 ]
 
 [dependency-groups]
@@ -100,24 +98,25 @@ yakbox-release-preflight = "yakbox.release_preflight:main"
 [tool.uv]
 required-version = ">=0.13.10"
 default-groups = ["dev"]
+constraint-dependencies = ["docutils>=0.23.1"]
+# Chatterbox pins Gradio for its demo UI. Speech inference never imports it.
+exclude-dependencies = ["gradio"]
 override-dependencies = [
     # Chatterbox 0.1.7 pins dependencies below their security fixes.
-    "brotli>=1.2.1",
     "cryptography>=50.0.0",
     "diffusers>=0.42.1",
     "filelock>=4.2.1",
-    "gradio>=6.31.0",
     "numpy>=2,<2.5",
     "onnx>=1.22.0",
-    # Gradio 6.31 still caps Pillow below the patched release.
-    "pillow>=13.0.0,<14",
+    # Use the upstream ImageMath fix until a patched Pillow wheel ships.
+    # https://github.com/python-pillow/Pillow/pull/10641
+    "pillow @ https://github.com/python-pillow/Pillow/archive/f1d7ae17507a9131ee5f7599dd045a6ef4d40e08.tar.gz#sha256=df52016021bf423b62e56a09d5feb303d3ff429c320df4b2dbe7dff6bff25e05",
     "safetensors>=0.8.0",
     "setuptools>=84.1.0",
-    "starlette>=1.10.0",
     # Chatterbox's current Python 3.14 resolution pairs these releases.
     "torch==2.13.0",
     "torchaudio==2.11.0",
-    "transformers>=5.22.1",
+    "transformers>=5.25.0",
     "urllib3>=2.8.0",
 ]
 
