@@ -182,7 +182,7 @@ async def verify_chapter(
             if manifest.whisper_qa.cache_enabled
             else None
         ),
-        token_aliases=_chapter_token_aliases(manifest),
+        token_aliases=chapter_token_aliases(manifest),
     )
     atomic_write_json(node.output, report.to_dict())
     if not report.accepted:
@@ -307,7 +307,7 @@ def _chapter(document: NormalizedDocument, chapter_id: str) -> Chapter:
     raise BuildError(f"Unknown planned chapter: {chapter_id}")
 
 
-def _chapter_token_aliases(
+def chapter_token_aliases(
     manifest: AudiobookManifest,
 ) -> dict[str, tuple[str, ...]]:
     short_aliases = manifest.short_utterances.alignment_alias_map

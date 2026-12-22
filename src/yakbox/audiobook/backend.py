@@ -14,9 +14,12 @@ from yakbox.audiobook.manifest import (
     AudiobookManifest,
     BackendProfile,
     ChatterboxOptions,
+    Drama3Options,
     FakeOptions,
+    SGLangTurboOptions,
 )
 from yakbox.audiobook.memory_budget import AdaptiveBatchBudget
+from yakbox.errors import ValidationError
 from yakbox.speech import (
     AudioFormat,
     ChatterboxSynthesisOptions,
@@ -24,6 +27,7 @@ from yakbox.speech import (
     TextToSpeechService,
     open_speech_backend,
 )
+from yakbox.speech._turbo_contract import CHUNK_CHARACTERS
 from yakbox.speech.fingerprints import speech_request_fingerprint
 
 
@@ -75,6 +79,7 @@ class ResolvedSpeech(NamedTuple):
     use_hd: bool
     reference_audio: Path | None
     chatterbox: ChatterboxSynthesisOptions | None
+    drama3: Drama3Options | None = None
 
 
 def resolved_speech(
@@ -84,6 +89,15 @@ def resolved_speech(
     if isinstance(options, FakeOptions):
         return ResolvedSpeech(
             profile.voice, options.sample_rate, None, False, None, None
+        )
+    if isinstance(options, SGLangTurboOptions):
+        return ResolvedSpeech(
+            profile.voice,
+            options.sample_rate,
+            None,
+            False,
+            manifest.voice(profile.voice).reference_audio,
+            None,
         )
     if isinstance(options, ChatterboxOptions):
         return ResolvedSpeech(
@@ -106,11 +120,12 @@ def resolved_speech(
         )
     return ResolvedSpeech(
         profile.voice,
-        None,
+        44100,
         None,
         False,
         manifest.voice(profile.voice).reference_audio,
         None,
+        options,
     )
 
 
@@ -147,9 +162,20 @@ def chunk_request(
     chunk: str,
     profile: BackendProfile,
 ) -> SpeechSynthesisRequest:
-    voice, rate, project, use_hd, reference, chatterbox = resolved_speech(
+    voice, rate, project, use_hd, reference, chatterbox, drama3 = resolved_speech(
         profile, manifest
     )
+    if profile.tts_markdown is not None:
+        chunk, drama3 = profile.tts_markdown.render(
+            chapter_id, chunk_id, chunk, drama=drama3
+        )
+        if (
+            profile.backend == "chatterbox-turbo-sglang"
+            and len(chunk) > CHUNK_CHARACTERS
+        ):
+            raise ValidationError(
+                "TTS Markdown exceeds the Chatterbox Turbo input limit"
+            )
     return SpeechSynthesisRequest(
         text=chunk,
         backend=profile.backend,
@@ -160,6 +186,7 @@ def chunk_request(
         project=project,
         use_hd=use_hd,
         reference_audio=reference,
+        drama3=drama3,
         chatterbox=chunk_chatterbox(
             chatterbox,
             chunk_id=chunk_id,
@@ -204,7 +231,7 @@ class BuildSpeechSession:
 def render_fingerprint(request: SpeechSynthesisRequest, profile: BackendProfile) -> str:
     """Bind local rendered bytes to the configured processor and executor."""
     digest = speech_request_fingerprint(request)
-    if isinstance(profile.options, FakeOptions):
+    if not isinstance(profile.options, ChatterboxOptions):
         return digest
     payload = ("local-render-v1", digest, profile.options.device, profile.executor)
     return hashlib.sha256(

@@ -1431,3 +1431,19 @@ def test_invalid_pronunciation_files_prevent_partial_application(
     rules.write_text(content)
     with pytest.raises(ValidationError, match=message):
         normalize_sources((path,), pronunciations=rules)
+
+
+@pytest.mark.parametrize("subject", ["name tag", "nametag", "sign", "badge"])
+def test_routed_attribution_keeps_written_identification(
+    tmp_path: Path, subject: str
+) -> None:
+    source = tmp_path / "book.md"
+    detail = f"His {subject} said Sam."
+    source.write_text(
+        "# One\n\n<!-- yakbox:speech:speaker name=clerk -->\n\n"
+        f"“No,” the clerk said. He turned. {detail}\n"
+    )
+    chapter = normalize_sources((source,), strip_attribution_tags=True).chapters[0]
+    assert [
+        (s.speaker, s.text) for s in chapter.segments if isinstance(s, SpeechSegment)
+    ] == [("clerk", "No."), ("narrator", f"He turned. {detail}")]

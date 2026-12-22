@@ -278,6 +278,19 @@ def test_multiple_targets_run_sequentially_with_a_temporary_media_limit(
     )
 
 
+def test_plan_selects_numeric_chapter_id_even_when_it_matches_a_range(
+    book_workspace: Path,
+) -> None:
+    (book_workspace / "source/book.md").write_text(
+        "# 2\n\nFirst chapter.\n\n# Finale\n\nSecond chapter.\n"
+    )
+    manifest = book_workspace / "yakbox.toml"
+    selected = invoke_json("plan", "--manifest", str(manifest), "--chapter", "0001-2")
+    assert {node["chapter_id"] for node in selected["nodes"]} == {"0001-2"}
+    ranged = invoke_json("plan", "--manifest", str(manifest), "--chapter", "1-2")
+    assert {node["chapter_id"] for node in ranged["nodes"]} == {"0001-2", "0002-finale"}
+
+
 def test_build_skip_excludes_the_chapter_and_refuses_partial_publication(
     two_chapters: Path,
 ) -> None:

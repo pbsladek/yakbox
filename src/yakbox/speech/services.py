@@ -186,6 +186,18 @@ async def open_speech_backend(
 ) -> AsyncGenerator[TextToSpeechService]:
     """Open one backend service and close resources when the context exits."""
     normalized = name.casefold()
+    if normalized == "chatterbox-turbo-sglang":
+        from yakbox.speech.sglang_turbo import open_sglang_turbo  # noqa: PLC0415 - lazy backend
+
+        async with open_sglang_turbo() as turbo:
+            yield turbo
+        return
+    if normalized == "drama3":
+        from yakbox.speech.drama3 import open_drama3  # noqa: PLC0415 - lazy backend
+
+        async with open_drama3() as drama3:
+            yield drama3
+        return
     if normalized == "fake":
         yield FakeSpeechService()
         return

@@ -28,6 +28,7 @@ from yakbox.audiobook.sources import normalize_manifest
 from yakbox.audiobook.synthesis import normalize_speech_wavs
 from yakbox.errors import ValidationError
 from yakbox.speech.chunking import chunk_text
+from yakbox.speech.pacing import pace_joins
 from yakbox.speech.waves import WavJoinPart, concatenate_wavs, write_silence
 
 _MAX_SCENE_CHARACTERS = 2_000
@@ -189,6 +190,10 @@ async def _render_scene(
         replace(part, pause_after_ms=target.pause_after(part.boundary))
         for part in joins
     )
+    gaps = tuple(
+        part.gap_after_ms if isinstance(part, SpeechChunk) else None for part in parts
+    )
+    joins = await run_media(pace_joins, joins, gaps)
     await run_media(concatenate_wavs, joins, destination)
     return tuple(voices)
 

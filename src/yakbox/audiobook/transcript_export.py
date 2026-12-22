@@ -206,8 +206,9 @@ def _captions(words: tuple[AlignmentToken, ...]) -> tuple[Caption, ...]:
             or word.start_seconds - pending[-1].end_seconds > _CAPTION_GAP_SECONDS
         ):
             result.append(_caption(pending))
-            pending = []
-            length = 0
+            pending = [word]
+            length = len(word.text)
+            continue
         pending.append(word)
         length += len(word.text) + 1
     result.append(_caption(pending))

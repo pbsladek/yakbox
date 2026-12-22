@@ -92,3 +92,18 @@ async def test_transcript_windows_keep_boundary_words_once_and_cap_end_time(
     assert len(captions) == 1
     assert captions[0].text == "Around the Edge! Then beyond."
     assert captions[0].end == 2.0
+
+
+def test_caption_after_gap_can_use_full_character_budget() -> None:
+    words = (
+        AlignmentToken("Intro", 0, 1),
+        AlignmentToken("a" * 42, 2, 3),
+        AlignmentToken("b" * 41, 3, 4),
+    )
+
+    captions = transcript_export._captions(words)
+
+    assert [caption.text for caption in captions] == [
+        "Intro",
+        "a" * 42 + "\n" + "b" * 41,
+    ]

@@ -21,10 +21,11 @@ from yakbox.audio.master import (
     validate_mastering_levels,
 )
 from yakbox.audio.voice_mix import NEUTRAL_VOICE_MIX, VoiceMix
+from yakbox.audiobook.tts_markdown import TtsMarkdown, load_tts_markdown
 from yakbox.contracts import is_schema_version, schema_uri
 from yakbox.errors import ValidationError
 from yakbox.speech.alignment import lexical_tokens
-from yakbox.speech.models import ChatterboxSynthesisOptions
+from yakbox.speech.models import ChatterboxSynthesisOptions, Drama3Options
 from yakbox.speech.short_utterances import (
     CarrierPosition,
     ShortUtteranceFailure,
@@ -94,7 +95,16 @@ class ChatterboxOptions:
     repetition_penalty: float | None = None
 
 
-type BackendOptions = FakeOptions | ChatterboxOptions
+@dataclass(frozen=True, slots=True)
+class SGLangTurboOptions:
+    """Pinned local SGLang-Omni Chatterbox Turbo runtime."""
+
+    sample_rate: int = 24_000
+
+
+type BackendOptions = (
+    FakeOptions | ChatterboxOptions | Drama3Options | SGLangTurboOptions
+)
 MAX_PROVIDER_CONCURRENCY = 100
 MAX_MEDIA_CONCURRENCY = 32
 
@@ -108,6 +118,7 @@ class BackendProfile:
     voice: str
     executor: str
     options: BackendOptions
+    tts_markdown: TtsMarkdown | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -219,6 +230,7 @@ class BuildTarget:
     title: str | None = None
     subtitle: str | None = None
     narrator: str | None = None
+    match_cast_levels: bool = False
 
     def __post_init__(self) -> None:
         validate_mastering_levels(self.mastering_lufs, self.mastering_true_peak_dbfs)
@@ -450,6 +462,16 @@ def load_manifest(path: Path) -> AudiobookManifest:
     _validate_whisper_configuration(whisper_qa, short_utterances)
     targets = _parse_targets(raw.get("targets"), root)
     _validate_manifest_references(root, sources, voices, profiles, targets)
+    for profile in profiles:
+        if (edition := profile.tts_markdown) and (
+            edition.path in sources
+            or any(
+                edition.path.is_relative_to(target.output_root) for target in targets
+            )
+        ):
+            raise ValidationError(
+                "TTS Markdown must be separate from sources and outputs"
+            )
     _validate_character_references(characters, profiles)
     return AudiobookManifest(
         path=resolved,
@@ -643,11 +665,17 @@ def _validate_manifest_references(
                 raise ValidationError(
                     f"Target {target.name!r} output_root contains source file {source}"
                 )
-    voice_names = {voice.name for voice in voices}
+    voices_by_name = {voice.name: voice for voice in voices}
     for profile in profiles:
-        if profile.voice not in voice_names:
+        if profile.voice not in voices_by_name:
             raise ValidationError(
                 f"Profile {profile.name!r} references unknown voice {profile.voice!r}"
+            )
+        if isinstance(profile.options, Drama3Options) and bool(
+            voices_by_name[profile.voice].reference_audio
+        ) != bool(profile.options.reference_text.strip()):
+            raise ValidationError(
+                "Drama 3 requires reference audio and its transcript together"
             )
     profile_names = {profile.name for profile in profiles}
     for target in targets:
@@ -801,6 +829,50 @@ def _parse_voices(value: object, root: Path) -> tuple[LogicalVoice, ...]:
     return tuple(result)
 
 
+def _drama3_options(
+    item: dict[str, object], context: str, common: set[str]
+) -> Drama3Options:
+    _reject_unknown(
+        item,
+        common
+        | {
+            "model_name",
+            "port",
+            "direction",
+            "reference_text",
+            "temperature",
+            "top_p",
+            "top_k",
+        },
+        context,
+    )
+    return Drama3Options(
+        model_name=_required_string(item, "model_name", context),
+        port=_positive_int(item.get("port", 8000), f"{context}.port"),
+        direction=_required_string(item, "direction", context)
+        if "direction" in item
+        else "",
+        reference_text=_required_string(item, "reference_text", context)
+        if "reference_text" in item
+        else "",
+        temperature=_float_or_none(item.get("temperature"), f"{context}.temperature"),
+        top_p=_float_or_none(item.get("top_p"), f"{context}.top_p"),
+        top_k=_positive_int_or_none(item.get("top_k"), f"{context}.top_k"),
+    )
+
+
+def _profile_markdown(
+    item: dict[str, object], root: Path, editions: dict[Path, TtsMarkdown]
+) -> TtsMarkdown | None:
+    if "tts_markdown" not in item:
+        return None
+    path = _required_string(item, "tts_markdown", "profile")
+    source = _workspace_path(root, path, "tts_markdown", must_exist=True)
+    if source not in editions:
+        editions[source] = load_tts_markdown(source)
+    return editions[source]
+
+
 def _parse_profiles(value: object, root: Path) -> tuple[BackendProfile, ...]:
     table = _named_tables(
         value,
@@ -808,6 +880,7 @@ def _parse_profiles(value: object, root: Path) -> tuple[BackendProfile, ...]:
         {"default": {"backend": "fake", "voice": "narrator"}},
     )
     result: list[BackendProfile] = []
+    editions: dict[Path, TtsMarkdown] = {}
     for name, item in table.items():
         if not isinstance(name, str) or not name.strip() or not isinstance(item, dict):
             raise ValidationError("profiles must be named TOML tables")
@@ -835,7 +908,7 @@ def _parse_profiles(value: object, root: Path) -> tuple[BackendProfile, ...]:
             raise ValidationError(
                 f"profiles.{name}.executor {executor!r} is incompatible with {backend}"
             )
-        common = {"backend", "voice", "executor"}
+        common = {"backend", "voice", "executor", "tts_markdown"}
         if backend == "fake":
             _reject_unknown(item, common | {"sample_rate"}, f"profiles.{name}")
             options: BackendOptions = FakeOptions(
@@ -843,6 +916,11 @@ def _parse_profiles(value: object, root: Path) -> tuple[BackendProfile, ...]:
                     item.get("sample_rate", 16_000), f"profiles.{name}.sample_rate"
                 )
             )
+        elif backend == "chatterbox-turbo-sglang":
+            _reject_unknown(item, common, f"profiles.{name}")
+            options = SGLangTurboOptions()
+        elif backend == "drama3":
+            options = _drama3_options(item, f"profiles.{name}", common)
         elif backend in {"local", "chatterbox", "chatterbox-local"}:
             _reject_unknown(
                 item,
@@ -935,6 +1013,7 @@ def _parse_profiles(value: object, root: Path) -> tuple[BackendProfile, ...]:
                 voice=voice,
                 executor=executor,
                 options=options,
+                tts_markdown=_profile_markdown(item, root, editions),
             )
         )
     return tuple(result)
@@ -1517,6 +1596,7 @@ def _parse_targets(value: object, root: Path) -> tuple[BuildTarget, ...]:
         "mp3_bitrate",
         "mp3_quality",
         "single_voice",
+        "match_cast_levels",
         "sentence_pause_ms",
         "paragraph_pause_ms",
         "memory_aware",
@@ -1663,6 +1743,10 @@ def _parse_targets(value: object, root: Path) -> tuple[BuildTarget, ...]:
                 ),
                 single_voice=_boolean(
                     item.get("single_voice", False), f"targets.{name}.single_voice"
+                ),
+                match_cast_levels=_boolean(
+                    item.get("match_cast_levels", False),
+                    f"targets.{name}.match_cast_levels",
                 ),
                 sentence_pause_ms=_nonnegative_int_or_none(
                     item.get("sentence_pause_ms"), f"targets.{name}.sentence_pause_ms"

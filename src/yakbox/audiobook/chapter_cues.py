@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
+from itertools import pairwise
 from pathlib import Path
 
+from yakbox.audio.cast_levels import cast_level_trims
 from yakbox.audio.cues import (
     MAX_AUDIO_CUES_PER_CHAPTER,
     AudioInsertion,
@@ -50,10 +52,11 @@ def chapter_cue_identity(
 class ChapterVoiceMix:
     controls: tuple[tuple[int, VoiceMix], ...]
     stereo: bool
+    cast: tuple[str | None, ...] = ()
 
     @property
     def active(self) -> bool:
-        return bool(self.controls) or self.stereo
+        return bool(self.controls or self.cast) or self.stereo
 
     def identity(self) -> tuple[str, ...]:
         if not self.active:
@@ -61,10 +64,25 @@ class ChapterVoiceMix:
         return (
             "chapter-voice-mix-v2",
             str(self.stereo),
+            *(("cast-levels-v2", json.dumps(self.cast)) if self.cast else ()),
             *(
                 json.dumps((index, asdict(mix)), sort_keys=True)
                 for index, mix in self.controls
             ),
+        )
+
+    def spans(
+        self, source: Path, endpoints: tuple[tuple[int, int], ...]
+    ) -> tuple[VoiceSpan, ...]:
+        controls = dict(self.controls)
+        if self.cast:
+            for index, trim in cast_level_trims(source, endpoints, self.cast).items():
+                mix = controls.get(index, NEUTRAL_VOICE_MIX)
+                controls[index] = replace(
+                    mix, gain_db=max(-24.0, min(24.0, mix.gain_db + trim))
+                )
+        return tuple(
+            VoiceSpan(*endpoints[i], mix) for i, mix in sorted(controls.items())
         )
 
 
@@ -84,6 +102,12 @@ def chapter_voice_mix(
             if speaker in mixes
         ),
         stereo=any(mix.pan != 0 for mix in mixes.values()),
+        cast=speakers
+        if target.match_cast_levels
+        and not target.single_voice
+        and "narrator" in speakers
+        and any(s not in (None, "narrator") for s in speakers)
+        else (),
     )
 
 
@@ -107,9 +131,7 @@ def mix_planned_chapter(
     frames, endpoints = _timeline_frames(timeline, fingerprint, len(sources))
     if voice_mix.active:
         mixed_voices = staging / "voices.wav"
-        spans = tuple(
-            VoiceSpan(*endpoints[index], mix) for index, mix in voice_mix.controls
-        )
+        spans = voice_mix.spans(source, endpoints)
         render_voice_mix(source, mixed_voices, spans, stereo=voice_mix.stereo)
         source = mixed_voices
     if not chapter.audio_cues:
@@ -151,6 +173,8 @@ def _timeline_frames(
             "Audio mixing requires the current chapter assembly timeline"
         )
     regions = tuple(_chunk_frames(chunk, total) for chunk in chunks)
+    if any(left[1] > right[0] for left, right in pairwise(regions)):
+        raise ArtifactError("Chapter assembly has invalid mix timing")
     return (*(start for start, _ in regions), regions[-1][1]), regions
 
 

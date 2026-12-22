@@ -176,6 +176,8 @@ def test_cli_lists_only_local_synthesis_backends_and_keeps_whisper_commands() ->
     payload = json.loads(result.output)
     assert {item["name"] for item in payload["data"]["backends"]} == {
         "fake",
+        "chatterbox-turbo-sglang",
+        "drama3",
         "chatterbox-local",
     }
     help_result = CliRunner().invoke(main, ["audio", "analysis", "--help"])

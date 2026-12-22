@@ -11,6 +11,129 @@ yakbox setup backends capabilities chatterbox-local
 `fake` produces deterministic test audio. `chatterbox-local` generates speech
 with original Chatterbox, PyTorch Turbo, or Apple Silicon MLX Turbo.
 
+## Local Fish Audio Drama 3
+
+Built with Fish Audio. Start a separately installed SGLang-Omni native MLX
+server on Apple Silicon. The 4-bit checkpoint needs about 24 GB on disk and
+is recommended for Macs with at least 48 GB of unified memory. The upstream
+[platform guide](https://sgl-project.github.io/sglang-omni/cookbook/fishaudio_drama3/platforms.html)
+covers provisioning the verified checkpoint and building the server.
+
+From a checkout of SGLang-Omni at commit
+`4c4c8104f80461149c2a3bedf71a158c3a5d6685`, with absolute paths set for
+`DRAMA3_DATA`, `DRAMA3_RUNTIME`, and `DRAMA3_BUILD`, run:
+
+```sh
+python3 sglang_omni_mlx/native/ci/provision_models.py "$DRAMA3_DATA" \
+  --model mlx-community/fish-audio-drama-3-4bit
+sglang_omni_mlx/native/scripts/build_runtime.sh "$DRAMA3_RUNTIME" "$DRAMA3_BUILD"
+"$DRAMA3_RUNTIME/bin/fishaudio_drama3_server" \
+  --model-path "$DRAMA3_DATA/models/mlx-community_fish-audio-drama-3-4bit" \
+  --model-name drama3-mlx4-1ac1b210-sgl-4c4c8104 --host 127.0.0.1 --port 8000
+```
+
+In a second terminal inside Yakbox, audition the opt-in example:
+
+```console
+yakbox preview --manifest examples/tiny-book/yakbox.drama3.toml --chapter 1
+yakbox build --manifest examples/tiny-book/yakbox.drama3.toml --chapter 1
+```
+
+The profile’s `port` selects a loopback server. Set `model_name` to the exact
+name passed to the server. Change it when you change the checkpoint,
+quantization, or runtime so old chunk audio will not be reused.
+`direction` adds a bracketed performance cue to each request. Use short,
+audible directions such as “softly” and audition their effect. To anchor the
+same voice across paragraphs, set `reference_audio` on the voice and
+`reference_text` on the profile to the exact words spoken. Supply a mono
+44.1 kHz PCM16 WAV of at most 30 seconds. The native server also accepts
+inline point cues such as `[sighs]`. It does not accept a sampling seed.
+Optional `temperature`, `top_p`, and `top_k` tune sampling; omit them for the
+server defaults. Cached audio is reused, but fresh takes can differ.
+
+Yakbox keeps the 12 most recently used encoded references in memory during
+a service session. It checks the WAV content on each turn, including when a
+speaker returns after a reply. A changed transcript takes effect immediately.
+When the server sends `X-Finish-Reason`, only `stop` can
+publish a take. A length limit can leave a playable WAV with missing words.
+Shorten that passage before trying again. Servers that omit this header
+still get WAV format and length checks.
+
+For a cast, audition the same question, short reply and longer speech for
+each candidate beside the narrator. Reject clipped, reverberant, noisy or
+incomplete takes before cloning. To reuse an original generated voice, save
+one clean audition and its exact transcript as that role's reference. Use a
+different profile for each voice. A direction alone can produce a different
+speaker on the next request. The [cast workflow](manifests-and-sources.md#character-voices-and-performance)
+also supports measured dialogue levels and a shared performance script.
+
+A complete WAV can also contain a clipped syllable after the requested
+sentence. Whisper can omit it from an otherwise correct transcript. Before
+saving generated audio, Yakbox scans the last three seconds of the take in
+10 ms windows. It looks for a short burst reaching the last 60 ms after at
+least 350 ms of quiet, or a single sharp click after at least 450 ms of
+quiet. The check requires preceding audio within the same take.
+It also checks for a stall with at least three seconds of continuous
+quiet at either edge. A pause inside an utterance does not count as a stall.
+
+Yakbox requests one fresh take when this check fires. If both attempts
+trigger it, synthesis stops before publishing or caching either one.
+Review the final phrase and try a different direction. Yakbox never cuts
+audio automatically because an intentional short word can resemble a
+fragment. Reference voices and approved repair WAVs stay intact.
+
+The same check excludes suspect Drama 3 entries from synthesis cache
+reuse (`cache_detached_ending` or `cache_excessive_edge_silence`).
+A cache-only rebuild then needs a clean
+take or a [localized repair](localized-repair.md). Already assembled
+chapters remain available. Use `project direct --review-only` with the
+Whisper options below to check them in place.
+
+The optional [Whisper review](manifests-and-sources.md#review-and-redo-individual-passages)
+uses the native `whisper_transcribe` binary in the same runtime. For the
+tested checkpoint, run this from the pinned SGLang-Omni checkout.
+
+```sh
+python3 sglang_omni_mlx/native/ci/provision_models.py "$DRAMA3_DATA" \
+  --model mlx-community/whisper-large-v3-turbo
+export WHISPER_BIN="$DRAMA3_RUNTIME/bin/whisper_transcribe"
+export WHISPER_MODEL="$DRAMA3_DATA/models/mlx-community_whisper-large-v3-turbo"
+```
+
+The review runs locally and uses FFmpeg to convert the selected mono PCM16
+clips to 16 kHz. Supply a trusted executable and checkpoint. Yakbox does
+not download either one during direction.
+
+Review the [Fish Audio Community License](https://huggingface.co/fishaudio/drama-3/blob/main/LICENSE)
+for model usage, voice authorization, attribution, and hosted services.
+The example uses an original generated voice and downloads no weights through Yakbox.
+
+## Local Chatterbox Turbo with SGLang-Omni
+
+On Apple Silicon, the opt-in `chatterbox-turbo-sglang` backend uses the native
+MLX server from [SGLang-Omni PR 3141](https://github.com/sgl-project/sglang-omni/pull/3141).
+Use a separate checkout and runtime directory for Turbo. From upstream commit
+`75fb48d6b087b62e2d06159a76a4be2b36636589`, run:
+
+```sh
+sglang_omni_mlx/native/scripts/build_runtime.sh "$TURBO_RUNTIME" "$TURBO_BUILD"
+hf download mlx-community/chatterbox-turbo-fp16 --revision b2d0a13aa7cfff0a06d9acb247ae91c8f19a6d75 --local-dir "$TURBO_MODEL"
+hf download mlx-community/S3TokenizerV2 --revision e0c9886f0e1c35ae85b1f27277416fb19fc72bec --local-dir "$TURBO_MODEL/speech_tokenizer"
+"$TURBO_RUNTIME/bin/chatterbox_server" --model-path "$TURBO_MODEL" \
+  --model-name turbo-b2d0a13a-sgl-75fb48d6 --host 127.0.0.1 --port 18764
+```
+
+Set the three path variables to absolute directories first. Select the backend
+on each cast profile to reuse its voice's `reference_audio`. Turbo accepts a
+mono or stereo WAV longer than 5 seconds and up to 60 seconds, without a
+transcript. With no reference it uses its built-in voice. The server returns
+24 kHz mono WAV. Yakbox limits planned Turbo chunks to 120 characters because
+the upstream model can stop after about ten seconds of speech.
+
+```console
+yakbox build --manifest examples/tiny-book/yakbox.sglang-turbo.toml --chapter 1
+```
+
 ## Local Chatterbox
 
 Install the local runtime with its [versioned security overrides](getting-started.md).

@@ -183,6 +183,24 @@ A cast target with panning writes stereo masters for every chapter so the
 chapters assemble together. Mix edits rebuild the affected delivery audio
 from the existing narration.
 
+Set `match_cast_levels = true` on a build target to balance character
+dialogue against that chapter's narrator during mastering. This is off by
+default. Yakbox measures the 60th percentile RMS of 20 ms windows above
+−45 dBFS in each turn. It skips turns with less than 100 ms of activity.
+It matches each dialogue role's median to the narrator's median and corrects
+65% of the remaining difference per line, up to a total automatic adjustment
+of ±10 dB. Narration within 2 dB of its median stays unchanged. For louder
+or softer narration Yakbox corrects 65% of the excess, capped at ±3.5 dB.
+The gain stays constant throughout a line, preserving dynamics
+within the performance. A character's manual gain is added to that adjustment
+within the existing ±24 dB limit. EQ and pan still apply.
+
+Solo targets, chapters without dialogue, and chapters with no measurable
+narrator get no automatic adjustment. The raw recording, timing, and
+synthesis cache stay intact. Use a cache-only build to compare mixes.
+Check the mastered audio for timbre, background noise and intentional
+whispers. Level matching cannot repair a poor recording.
+
 Set `single_voice = true` on a target for a solo edition of a cast manuscript.
 Yakbox renders the full prose and spoken attribution with the target's
 profile and ignores speaker routing for that edition. A separate cast target
@@ -398,7 +416,9 @@ character and surrounding action back to the narrator. With
 `strip_attribution_tags = true`, common speech tags are omitted—including
 `Wren said`, `she replied`, and `asked Wren`—because the routed voice already
 identifies the speaker. Action beats without a speech-attribution verb remain
-on the narrator route. Set the field to `false` (the compatibility default) to
+on the narrator route. Descriptions of written words such as “His name
+tag said Sam” and “The sign said Closed” also stay in narration.
+Set the field to `false` (the compatibility default) to
 have the narrator read every tag.
 
 Tag stripping also handles an attribution between two quoted spans. For
@@ -626,3 +646,239 @@ paths resolve against the manifest directory. Turbo variants reject nonzero
 (at most 1), and `repetition_penalty` controls participate in cache identity.
 See [Archived models](backends-and-speech.md#archived-models) for the required
 files and verification commands.
+
+### Model-specific `.tts.md`
+
+Attach a performance script to a synthesis profile with `tts_markdown`. The
+manuscript in `sources` supplies the spoken words, speaker routes, pronunciation
+rules and QA transcript. Each routed profile uses its own script. An omitted
+section uses the canonical chunk. Original and Drama 3 can therefore share a
+manuscript and have independent delivery choices.
+
+Generate a starter script before attaching it. The output path is relative
+to the manifest directory and must be new. The optional `--profile` selects
+the voice profile whose routed passages to export from the target.
+
+For a cast, use `--all-profiles` to export everyone in reading order.
+This option and `--profile` are mutually exclusive. Set `tts_markdown`
+to that same file on every participating profile. A heading must belong
+to a voice using that file. Timing and direction are read per turn,
+and the profile still supplies each speaker's reference and defaults.
+
+```console
+yakbox project tts-markdown --manifest examples/tiny-book/yakbox.cast.toml --all-profiles --out cast-template.tts.md
+```
+
+```console
+yakbox project tts-markdown --manifest examples/tiny-book/yakbox.drama3.toml --chapter 1 --out my-reading.drama3.tts.md
+```
+
+Set `tts_markdown = "my-reading.drama3.tts.md"` in the appropriate
+`[profiles.NAME]` table. Keep the file outside the build outputs and the
+manuscript source list. Delete any sections that do not need changes. Keep the
+generated chapter and chunk ID headings. Each heading addresses one normalized
+passage, after dialogue routing, pronunciations and chunk splitting.
+
+```markdown
+## 0001-the-parcel/bf32c2066317a482052aeebb
+
+> Direction: softly, with a hint of surprise
+
+[sighs] Mara found a parcel marked Yakbox outside her door.
+```
+
+Drama 3 supports the inline point cues `[sighs]` and `[laughs]`. A direction
+above the performance text replaces the profile direction for that chunk.
+The Original profile accepts punctuation and capitalization edits.
+Keep its seed, CFG weight and exaggeration in TOML. Yakbox checks the spoken
+words against the canonical passage. Omitted, inserted or reordered words are
+errors. Scene previews (`preview --chapter 1 --lines 3-3`) and builds use the
+same performance request. Free-text auditions have no manuscript anchor.
+Existing approved repair audio takes precedence during assembly.
+
+For timing and approved passages, the second chapter of the tiny Drama 3
+example uses these optional controls before the text.
+
+```markdown
+## 0002-the-walk/8c8f230b74010df5791708a8
+
+> Gap after: 500ms
+> Keep: true
+
+She followed the map to the old footbridge and found a tiny locked box.
+```
+
+`Gap after` sets a target of 200 to 2000 milliseconds between spoken passages.
+It takes precedence over a target's paragraph or sentence pause. Yakbox counts
+quiet audio at both edges and adds only the remaining silence. If needed it
+shortens quiet edges in the assembled copy, leaving margins of at least 150 ms
+after speech and 90 ms before speech where available. It never shortens an
+explicit manuscript pause. The last passage has no following gap. If Yakbox
+cannot locate speech near both edges, it uses the normal join policy. Listen
+for breaths and soft consonants when reviewing close dialogue.
+
+`Keep: true` tells the director to leave that section unchanged on future
+passes. Keep the cached takes and voice settings to reproduce the recording.
+Changing only this flag does not affect synthesis or assembly.
+
+After manuscript or chunk-size edits, export a fresh template for any affected
+sections. If an obsolete heading prevents planning, temporarily detach the old
+script while exporting. Punctuation, cue or direction edits change the matching
+synthesis cache key. A gap edit reassembles the chapter from cached audio and
+reruns downstream stages. Other profiles retain their existing cache keys.
+
+### Local Qwen2.5-Omni performance direction
+
+`yakbox project direct` drafts a new Drama 3 performance script for one
+chapter. First render the solo or cast chapter. For a cast, Qwen receives
+the current speaker, the voice's effective direction, speaker labels on the
+surrounding lines and silent attribution notes. A cast draft combines the
+scripts used by the primary profile and the voices in that chapter. If two
+scripts disagree on a heading, resolve the conflict before directing.
+Keep a shared script on every cast profile across chapters so edits to a
+character absent from a later chapter carry forward.
+
+To also compare a reference reading such as Chatterbox
+Original, pass `--reference-manifest original/yakbox.toml`. Use the same
+relative manuscript path, pronunciation rules, single-voice setting and
+chunk boundaries in each project.
+Use separate targets or workspaces so both raw WAVs and assembly timelines
+are available.
+
+Use a separate Python environment for the optional director. The tested
+Apple Silicon setup used Python 3.11, PyTorch 2.8.0, torchvision 0.23.0,
+Transformers 4.57.6, Accelerate 1.16.0, librosa 0.11.0, SciPy 1.17.1 and
+SoundFile 0.14.0. Point `--model` at a complete local
+`Qwen/Qwen2.5-Omni-7B` snapshot. The trial used revision
+`ae9e1690543ffd5c0221dc27f79834d0294cba00`. The worker loads local weights
+only. Yakbox's regular build environment stays independent of this runtime.
+
+```sh
+yakbox project direct --manifest drama/yakbox.toml --chapter 1 \
+  --focus both --point-cues \
+  --python "$QWEN_ENV/bin/python" --model "$QWEN_MODEL" \
+  --brief "Understated mystery. The witness covers fear with dry humor." \
+  --out chapter-1.scene.tts.md
+```
+
+`--target` and `--reference-target` each default to `default`.
+`--current-assembly` accepts a saved Drama 3 assembly JSON for that exact
+build. Yakbox verifies each raw audio digest, ordered chunk IDs, spoken-text
+hashes and frame ranges before extracting each passage by its own timestamps.
+Each decision includes up to three preceding and two following speech
+passages from the chapter plus the optional brief.
+
+| Focus | Result |
+| --- | --- |
+| `--focus delivery` (default) | Suggest acting directions and preserve timing controls. |
+| `--focus pacing` | Keep the existing delivery and suggest gaps only. |
+| `--focus both` | Consider acting and timing together. |
+
+Qwen can leave a gap unchanged or select 320, 500, 700 or 950 ms. If it
+chooses the longest pause consecutively, Yakbox uses 320 ms for short routed or quoted
+exchanges, 500 ms for other dialogue and 700 ms for narration in that run.
+Review these suggestions for exceptions such as a revelation or a scene change.
+
+With `--point-cues`, delivery and combined passes can also suggest one
+`[laughs]` or `[sighs]` at a matching English narrative action. Yakbox offers
+that choice only for a single recognized action in unquoted narration
+without existing cues. It adds the cue directly after the action words.
+Review the result for context and timing before rendering.
+
+Repeat `--keep-chunk ID` for passages to preserve, using the ID after the
+slash in a performance-script heading. This applies to the current pass.
+Use `> Keep: true` in the script for ongoing protection.
+The model chooses a delivery from 20 preset acting directions or asks to
+retain the current take. For example, it can select quiet disbelief,
+understated humor, restrained fear, clearer articulation, a more measured
+pace or a slight change of inflection for a reply. Yakbox ignores question
+directions on lines without a question mark. Only an exact choice can add a
+direction. Yakbox preserves the manuscript wording and existing inline cues.
+It retains prior directions when the model chooses to keep a take or returns
+an invalid answer. The output includes existing sections for other chapters
+so scripts can be built up one chapter at a time.
+
+Review the new file, then set `tts_markdown = "chapter-1.scene.tts.md"`
+in the participating Drama 3 profiles and preview or build the chapter. The output path
+is relative to the Drama 3 workspace. Use a fresh filename for each pass.
+The JSON result reports `path` and counts of changed `directions`, `gaps`
+and `point_cues`. One section can contribute to more than one count.
+
+### Review and redo individual passages
+
+After building a chapter, use local Whisper to find words or transitions
+worth hearing again. Set `WHISPER_BIN` and `WHISPER_MODEL` following
+[the native runtime setup](backends-and-speech.md#local-fish-audio-drama-3).
+This example reviews the tiny book without loading Qwen or writing a draft.
+
+```sh
+book=examples/tiny-book/yakbox.drama3.toml
+yakbox build --manifest "$book" --chapter 1
+yakbox project direct --manifest "$book" --chapter 1 --review-only \
+  --whisper-bin "$WHISPER_BIN" --whisper-model "$WHISPER_MODEL"
+```
+
+Use the reported seconds to audition the raw chapter. With `--json`,
+`data.review` includes counts for `reviewed`, `cached`, `selected` and
+`differences`. The `passages` array lists passages with differences or
+timing flags, including protected takes. Each item gives its chunk ID,
+start time, missing, extra and changed word counts, protection status,
+flags and any measurable rate and gap. A single substitution selects a
+routed character reply up to `dialogue.short_utterance_words` words long
+(default three) with `short_reply_substitution`. Other single substitutions
+are listed for review. Whisper can mishear proper
+names, homophones and technical terms. These counts guide listening and
+do not certify the spoken text.
+
+To compare with an earlier build, add `--reference-manifest` and, if needed,
+`--reference-target` to the review command. Both takes must align to the same
+planned words. Yakbox applies the current book's language and reviewed
+aliases to both recordings. JSON adds `reference_review`. The text view
+also lists passages with more differences in the current reading.
+
+To direct only the selected passages, use the Qwen environment described
+above and a fresh output path.
+
+```sh
+yakbox project direct --manifest "$book" --chapter 1 \
+  --whisper-bin "$WHISPER_BIN" --whisper-model "$WHISPER_MODEL" \
+  --only-flagged --focus both --point-cues \
+  --python "$QWEN_ENV/bin/python" --model "$QWEN_MODEL" \
+  --brief "Warm, conversational. Let the surprise land quietly." \
+  --out chapter-1.pickups.tts.md
+```
+
+- Delivery candidates include possible missing or extra words, multiple
+  substitutions, and English passages of at least ten words outside
+  105–195 words per minute. Rate excludes leading and trailing quiet audio.
+- A `detached_ending` flag marks an isolated sound near the end of a
+  passage, even if the transcript matches. Listen through the final word
+  and into the next line. The sound can make the measured gap appear
+  shorter than the pause after the intended speech. Inspect the take before
+  changing the gap. Protected passages remain visible in the report.
+- `excessive_edge_silence` identifies at least three seconds of quiet
+  at the start or end of a take. Check for missing words before retiming it.
+- Timing candidates have a measured gap below 240 ms or above 1,050 ms
+  between adjacent speech passages at sentence or paragraph boundaries.
+  Explicit pauses and chapter endings stay outside this check. Measurements
+  use the gap editor's 10 ms windows. Unmeasurable edges have no timing flag.
+- In selective mode Qwen considers clear diction, easing a rush or carrying
+  a slow thought forward. It can keep the reading. A delivery flag alone
+  preserves the gap and a gap flag alone preserves delivery. An approved
+  repair, `> Keep: true` or `--keep-chunk` excludes that passage from Qwen.
+  Without `--only-flagged`, Qwen can use the full acting palette and the
+  same review hints. Without Whisper options, the director runs on its own.
+
+Whisper processes up to 128 clips per invocation. Its private cache under
+`whisper_qa.cache_directory/native-review-v1` stores hashes and counts,
+without audio or transcripts. Repeated reviews reuse unchanged PCM even
+when a passage moves within a chapter. The words, sample rate, language,
+aliases, binary and model files also enter the cache key. Set
+`whisper_qa.cache_enabled = false` to skip reading and writing it.
+Qwen reads only the selected time ranges. It skips model startup if the
+requested focus leaves no eligible passages.
+
+Review the draft before changing the profile's `tts_markdown`. After the
+next build, repeat the review and listen in context. Keep the earlier
+script and render available for comparison. This optional check operates
+on raw takes independently of the build's chapter verification policy.

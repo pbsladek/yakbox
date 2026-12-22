@@ -64,8 +64,8 @@ def profile_request(
     seed: int | None = None,
 ) -> SpeechSynthesisRequest:
     """Apply the lexicon and resolve a named profile into a synthesis request."""
-    voice, sample_rate, project, use_hd, reference_audio, chatterbox = resolved_speech(
-        profile, manifest
+    voice, sample_rate, project, use_hd, reference_audio, chatterbox, drama3 = (
+        resolved_speech(profile, manifest)
     )
     if seed is not None:
         if chatterbox is None:
@@ -90,6 +90,7 @@ def profile_request(
         use_hd=use_hd,
         reference_audio=reference_audio,
         chatterbox=chatterbox,
+        drama3=drama3,
     )
 
 
