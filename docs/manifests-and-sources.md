@@ -745,10 +745,24 @@ chunk boundaries in each project.
 Use separate targets or workspaces so both raw WAVs and assembly timelines
 are available.
 
-Use a separate Python environment for the optional director. The tested
-Apple Silicon setup used Python 3.11, PyTorch 2.8.0, torchvision 0.23.0,
-Transformers 4.57.6, Accelerate 1.16.0, librosa 0.11.0, SciPy 1.17.1 and
-SoundFile 0.14.0. Point `--model` at a complete local
+Use a separate Python environment for the optional director. On Apple
+Silicon, install the [Pillow build prerequisites](installing-and-releasing.md#local-chatterbox)
+and run the following from the Yakbox checkout. The shared overrides pin
+PyTorch, Transformers and the patched Pillow source. If you have an older
+director environment, create a fresh one and update `--python`. Updating
+Yakbox alone leaves that environment unchanged.
+
+```sh
+QWEN_ENV="$PWD/build/qwen-director"
+uv venv --python 3.14 "$QWEN_ENV"
+uv pip install --python "$QWEN_ENV/bin/python" \
+  --overrides constraints/chatterbox-security-overrides.txt \
+  torch torchvision==0.28.0 transformers accelerate==1.16.0 \
+  librosa==0.11.0 scipy soundfile
+uv pip check --python "$QWEN_ENV/bin/python"
+```
+
+Point `--model` at a complete local
 `Qwen/Qwen2.5-Omni-7B` snapshot. The trial used revision
 `ae9e1690543ffd5c0221dc27f79834d0294cba00`. The worker loads local weights
 only. Yakbox's regular build environment stays independent of this runtime.
