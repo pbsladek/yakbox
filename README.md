@@ -1,11 +1,12 @@
 # yakbox
 
-Yakbox is a local-first audiobook build system. It turns Markdown manuscripts
-into generated narration, mastered WAV chapters, delivery MP3 chapters, and
-verified releases.
+Yakbox is a local-first audiobook build system that uses AI models for
+narration, performance direction, and audio review. It turns Markdown
+manuscripts into mastered WAV chapters, delivery MP3s, and verified releases.
 
-Chatterbox generates speech locally. Optional Whisper checks compare the audio
-with the manuscript.
+Chatterbox and Fish Audio Drama 3 support single-narrator and full-cast
+productions. Qwen2.5-Omni can guide delivery and pacing in Drama 3, and
+Whisper can check the narration against the manuscript.
 
 ## Install
 
@@ -45,11 +46,14 @@ yakbox build
 yakbox release publish
 ```
 
-The demo uses the offline fake backend to exercise the build. For narration,
+The demo uses the offline fake backend to exercise the build. For Chatterbox,
 install the local extra and run `yakbox init my-book --source manuscript.docx`.
-Use reference recordings
-you have permission to use. The bundled examples include voice provenance and
-checksums. See the [third-party notices](THIRD_PARTY_NOTICES.md).
+For Drama 3, follow the
+[local server setup](docs/backends-and-speech.md#local-fish-audio-drama-3).
+
+Use reference recordings you have permission to use. The bundled examples
+include voice provenance and checksums. See the
+[third-party notices](THIRD_PARTY_NOTICES.md).
 
 Follow the [getting started guide](docs/getting-started.md) for a first build.
 The [examples](examples/README.md) cover character voices, pronunciations,
