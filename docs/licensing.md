@@ -19,8 +19,8 @@ The required PyYAML configuration parser is MIT-licensed and is invoked only
 through its safe loaders.
 
 Release PRs use Google's Apache-2.0-licensed
-[Release Please action](https://github.com/googleapis/release-please-action/blob/v5.0.0/LICENSE),
-pinned to the v5.0.0 commit. It runs in GitHub Actions; its source is not vendored
+[Release Please action](https://github.com/googleapis/release-please-action/blob/v5.0.2/LICENSE),
+pinned to the v5.0.2 commit. It runs in GitHub Actions; its source is not vendored
 or included as a Yakbox runtime dependency.
 
 Development type checks use the Apache-2.0 [types-regex stubs](https://pypi.org/project/types-regex/).
