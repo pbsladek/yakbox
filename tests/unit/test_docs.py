@@ -69,6 +69,13 @@ def test_installation_pins_match_the_version_and_are_updated_by_release_please(
     )
     assert blocks
     for block in blocks:
+        for install in block.split("uv tool install ")[1:]:
+            if "yakbox[local" in install:
+                assert (
+                    "--overrides constraints/chatterbox-security-overrides.txt"
+                    in install
+                )
+                assert "--excludes constraints/chatterbox-excludes.txt" in install
         versions = re.findall(r"\d+\.\d+\.\d+", block)
         assert versions and set(versions) == {version}
         for line in block.splitlines():
@@ -157,21 +164,31 @@ def test_ci_installs_ffmpeg_on_every_supported_runner_and_allows_only_local_ipc(
     assert "--allow-unix-socket" in project
 
 
+def test_local_audio_install_excludes_the_unused_gradio_stack() -> None:
+    root = Path(__file__).parents[2]
+    project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+    locked = tomllib.loads((root / "uv.lock").read_text(encoding="utf-8"))
+    names = {package["name"] for package in locked["package"]}
+
+    assert "chatterbox-tts" in names
+    assert names.isdisjoint({"gradio", "orjson", "brotli", "starlette"})
+    assert project["tool"]["uv"]["exclude-dependencies"] == ["gradio"]
+    exclusions = root / "constraints" / "chatterbox-excludes.txt"
+    assert exclusions.read_text(encoding="utf-8").splitlines() == ["gradio"]
+
+
 def test_local_extra_and_distributed_security_overrides_stay_aligned() -> None:
     root = Path(__file__).parents[2]
     project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
     expected = {
-        "brotli",
         "cryptography",
         "diffusers",
         "filelock",
-        "gradio",
         "numpy",
         "onnx",
         "pillow",
         "safetensors",
         "setuptools",
-        "starlette",
         "torch",
         "torchaudio",
         "transformers",
@@ -182,7 +199,7 @@ def test_local_extra_and_distributed_security_overrides_stay_aligned() -> None:
         for value in project["project"]["optional-dependencies"]["local"]
     }
     configured = {
-        Requirement(value).name
+        Requirement(value).name: Requirement(value)
         for value in project["tool"]["uv"]["override-dependencies"]
     }
     override_lines = (
@@ -196,13 +213,20 @@ def test_local_extra_and_distributed_security_overrides_stay_aligned() -> None:
         if line and not line.startswith("#")
     }
     locked = tomllib.loads((root / "uv.lock").read_text(encoding="utf-8"))
-    versions = {package["name"]: package["version"] for package in locked["package"]}
+    packages = {package["name"]: package for package in locked["package"]}
 
-    assert expected - {"brotli", "cryptography", "filelock", "urllib3"} <= local
-    assert configured == expected
+    assert expected - {"cryptography", "filelock", "urllib3"} <= local
+    assert configured.keys() == expected
     assert distributed_requirements.keys() == expected
     for name, requirement in distributed_requirements.items():
-        assert str(requirement.specifier) == f"=={versions[name]}"
+        package = packages[name]
+        if name == "pillow":
+            url = package["source"]["url"]
+            digest = package["sdist"]["hash"].removeprefix("sha256:")
+            assert re.fullmatch(r"[0-9a-f]{64}", digest)
+            assert configured[name].url == requirement.url == f"{url}#sha256={digest}"
+        else:
+            assert str(requirement.specifier) == f"=={package['version']}"
 
 
 @pytest.mark.parametrize(
@@ -211,9 +235,10 @@ def test_local_extra_and_distributed_security_overrides_stay_aligned() -> None:
         (
             ".",
             (
-                "brotli>=1.2.1",
+                "docutils>=0.23.1",
                 "filelock>=4.2.1",
-                "pillow>=13.0.0",
+                "pillow>13.0.0",
+                "transformers>=5.25.0",
                 "setuptools>=84.1.0",
                 "virtualenv>=21.14.9",
             ),
@@ -223,7 +248,7 @@ def test_local_extra_and_distributed_security_overrides_stay_aligned() -> None:
             ("filelock>=4.2.1", "setuptools>=84.1.0"),
         ),
         ("src/yakbox/runtimes/parakeet", ("filelock>=4.2.1",)),
-        ("src/yakbox/runtimes/qwen", ("filelock>=4.2.1",)),
+        ("src/yakbox/runtimes/qwen", ("filelock>=4.2.1", "transformers>=5.25.0")),
     ],
 )
 def test_lockfiles_include_dependabot_security_fixes(

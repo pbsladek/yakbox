@@ -58,6 +58,14 @@ and [typing-inspection](https://github.com/pydantic/typing-inspection/blob/main/
 through Typer. All four use the MIT license. Python Dateutil 4.0.0 declares
 BSD-3-Clause. Yakbox does not vendor these dependencies.
 
+The 2026-12-22 security update uses the MIT-CMU
+[Pillow source fix](https://github.com/python-pillow/Pillow/commit/f1d7ae17507a9131ee5f7599dd045a6ef4d40e08).
+The constraints and lockfile pin the archive digest. The license and notice
+obligations above still apply. Transformers, Hugging Face Hub, and Kernels
+use Apache-2.0. Cryptography offers Apache-2.0 or BSD-3-Clause. Filelock,
+Tomlkit, and Truststore use MIT. HTTPX2, HTTPCore2, and HTTPX2-JSFetch use
+BSD-3-Clause. Docutils retains the parser terms above. No code is vendored.
+
 The Whisper worker keeps Torch below 2.15 because that release introduces
 [`nvidia-cuda-cccl`](https://pypi.org/project/nvidia-cuda-cccl/13.3.4.3.1/),
 which declares `LicenseRef-NVIDIA-Proprietary`. The refresh excludes that new
