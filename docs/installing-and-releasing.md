@@ -37,10 +37,10 @@ Run one of the following commands from the checkout root.
 
 <!-- x-release-please-start-version -->
 ```console
-uv tool install --python 3.14 "yakbox[local]==0.9.1" \
+uv tool install --python 3.14 "yakbox[local]==0.10.0" \
   --overrides constraints/chatterbox-security-overrides.txt \
   --excludes constraints/chatterbox-excludes.txt
-uv tool install --python 3.14 "yakbox[local,alignment]==0.9.1" \
+uv tool install --python 3.14 "yakbox[local,alignment]==0.10.0" \
   --overrides constraints/chatterbox-security-overrides.txt \
   --excludes constraints/chatterbox-excludes.txt
 ```
@@ -64,7 +64,7 @@ so all entries in the checksum manifest can be verified:
 
 <!-- x-release-please-start-version -->
 ```console
-gh release download v0.9.1 --repo pbsladek/yakbox --dir yakbox-release
+gh release download v0.10.0 --repo pbsladek/yakbox --dir yakbox-release
 cd yakbox-release
 shasum -a 256 -c SHA256SUMS
 uv tool install --python 3.14 ./yakbox-*.whl

@@ -2,6 +2,13 @@
 
 Release Please maintains this file from Conventional Commits.
 
+## [0.10.0](https://github.com/pbsladek/yakbox/compare/v0.9.1...v0.10.0) (2026-12-22)
+
+
+### Features
+
+* add Drama 3, Qwen direction, cast narration and Whisper review ([#61](https://github.com/pbsladek/yakbox/issues/61)) ([efc494d](https://github.com/pbsladek/yakbox/commit/efc494d023732e5ab345b0d89ffec2d2f0000948))
+
 ## [0.9.1](https://github.com/pbsladek/yakbox/compare/v0.9.0...v0.9.1) (2026-12-22)
 
 
