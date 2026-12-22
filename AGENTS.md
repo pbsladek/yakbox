@@ -30,6 +30,8 @@ The enforceable engineering rules live in `docs/code-quality.md`.
 
 ## Development workflow
 
+Do not use `codex` anywhere in a Git branch name, regardless of capitalization.
+
 Install the locked development environment with:
 
 ```console

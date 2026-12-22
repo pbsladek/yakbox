@@ -69,6 +69,7 @@ from yakbox.speech import (
 )
 from yakbox.speech.alignment import SpeechAligner, WindowSpeechAligner
 from yakbox.speech.memory import is_memory_failure
+from yakbox.speech.pacing import pace_joins
 from yakbox.speech.phonemes import PhonemeAligner
 from yakbox.speech.short_synthesis import synthesize_short_utterance
 from yakbox.speech.short_utterances import (
@@ -82,6 +83,7 @@ from yakbox.speech.waves import (
     WavJoinPart,
     concatenate_wavs,
     wav_join_boundaries,
+    wav_part_timings,
     write_silence,
 )
 from yakbox.whisper_cache import CachedWhisperAligner
@@ -200,6 +202,12 @@ async def synthesize_chapter(
             )
         )
         async with media_semaphore:
+            gaps = tuple(
+                part.gap_after_ms if isinstance(part, SpeechChunk) else None
+                for part in node.iter_parts()
+            )
+            if any(gap is not None for gap in gaps):
+                join_parts = await run_media(pace_joins, join_parts, gaps)
             await run_media(
                 concatenate_wavs,
                 join_parts,
@@ -238,6 +246,7 @@ async def synthesize_chapter(
                 target=target,
                 join_indices=_incremental_affected_joins(
                     manifest,
+                    join_parts=join_parts,
                     target=target,
                     node=node,
                     cache_fingerprints=prepared.cache_fingerprints,
@@ -1147,6 +1156,7 @@ def _incremental_affected_joins(
     target: BuildTarget,
     node: PlanNode,
     cache_fingerprints: tuple[str | None, ...],
+    join_parts: tuple[WavJoinPart, ...] = (),
 ) -> frozenset[int]:
     """Return only joins whose adjacency, audio, or boundary changed."""
     path = assembly_manifest_path(
@@ -1174,7 +1184,8 @@ def _incremental_affected_joins(
     }
     ids = _node_chunk_ids(node)
     boundaries = _node_boundaries(node)
-    return frozenset(
+    retimed = _retimed_joins(join_parts, ids, old_chunks)
+    return retimed | frozenset(
         index
         for index in range(len(ids) - 1)
         if (
@@ -1186,6 +1197,29 @@ def _incremental_affected_joins(
         )
         not in old_parts
     )
+
+
+def _retimed_joins(
+    parts: tuple[WavJoinPart, ...],
+    ids: tuple[str, ...],
+    old: tuple[dict[str, object], ...],
+) -> frozenset[int]:
+    if not parts:
+        return frozenset()
+    prior = {chunk.get("id"): chunk for chunk in old}
+    changed: set[int] = set()
+    for i, timing in enumerate(wav_part_timings(parts)):
+        previous = prior.get(ids[i], {})
+        begin, end = previous.get("start_frame"), previous.get("end_frame")
+        if previous.get("inserted_pause_after_frames") != timing.pause_after_frames:
+            changed.add(i)
+        if (
+            isinstance(begin, int)
+            and isinstance(end, int)
+            and (end - begin != timing.end_frame - timing.start_frame)
+        ):
+            changed.update((i - 1, i))
+    return frozenset(i for i in changed if 0 <= i < len(parts) - 1)
 
 
 def _incremental_changed_chunks(

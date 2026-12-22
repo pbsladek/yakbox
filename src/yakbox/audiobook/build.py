@@ -1254,6 +1254,7 @@ async def audition_audiobook(
                 use_hd,
                 reference_audio,
                 chatterbox,
+                drama3,
             ) = _resolved_speech(profile, manifest)
             destination = root / f"{variant_name}.wav"
             service_key = BackendSession.for_profile(profile)
@@ -1275,6 +1276,7 @@ async def audition_audiobook(
                     use_hd=use_hd,
                     reference_audio=reference_audio,
                     chatterbox=chatterbox,
+                    drama3=drama3,
                 ),
                 destination,
             )
@@ -1534,6 +1536,7 @@ async def preview_audiobook(
         use_hd,
         reference_audio,
         chatterbox,
+        drama3,
     ) = _resolved_speech(profile, manifest)
     run_id = new_run_id()
     root = target.output_root / "previews" / run_id
@@ -1553,6 +1556,7 @@ async def preview_audiobook(
                 use_hd=use_hd,
                 reference_audio=reference_audio,
                 chatterbox=chatterbox,
+                drama3=drama3,
             ),
             destination,
         )

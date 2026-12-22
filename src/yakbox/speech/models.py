@@ -9,6 +9,11 @@ from pathlib import Path
 
 from yakbox.errors import ValidationError
 
+_MAX_TCP_PORT = 65535
+_MAX_DRAMA3_TRANSCRIPT = 1024
+_MAX_DRAMA3_DIRECTION = 256
+DRAMA3_INPUT_LIMIT = 4096
+
 CURRENCY_CODE_LENGTH = 3
 
 
@@ -148,6 +153,46 @@ class ChatterboxSynthesisOptions:
 
 
 @dataclass(frozen=True, slots=True)
+class Drama3Options:
+    """Controls understood by the native SGLang-Omni speech server."""
+
+    model_name: str
+    port: int = 8000
+    direction: str = ""
+    reference_text: str = ""
+    temperature: float | None = None
+    top_p: float | None = None
+    top_k: int | None = None
+
+    @property
+    def text_limit(self) -> int:
+        """Maximum manuscript characters after reserving space for the cue."""
+        return DRAMA3_INPUT_LIMIT - (len(self.direction) + 3 if self.direction else 0)
+
+    def __post_init__(self) -> None:
+        if self.temperature is not None and not (
+            math.isfinite(self.temperature) and self.temperature > 0
+        ):
+            raise ValidationError("Drama 3 temperature must be finite and positive")
+        if self.top_p is not None and not 0 < self.top_p <= 1:
+            raise ValidationError("Drama 3 top_p must be in (0, 1]")
+        if self.top_k is not None and self.top_k < 1:
+            raise ValidationError("Drama 3 top_k must be positive")
+        if not self.model_name.strip():
+            raise ValidationError("Drama 3 requires a served model name")
+        if not 1 <= self.port <= _MAX_TCP_PORT:
+            raise ValidationError("Drama 3 port must be between 1 and 65535")
+        if len(self.reference_text) > _MAX_DRAMA3_TRANSCRIPT:
+            raise ValidationError(
+                "Drama 3 reference transcripts may contain 1024 characters"
+            )
+        if len(self.direction) > _MAX_DRAMA3_DIRECTION or any(
+            c in self.direction for c in "[]\n\r"
+        ):
+            raise ValidationError("Drama 3 direction must be a short, unbracketed cue")
+
+
+@dataclass(frozen=True, slots=True)
 class SpeechSynthesisRequest:
     """Provider-neutral request for generating speech from text."""
 
@@ -164,6 +209,7 @@ class SpeechSynthesisRequest:
     project: str | None = None
     reference_audio: Path | None = None
     chatterbox: ChatterboxSynthesisOptions | None = None
+    drama3: Drama3Options | None = None
 
     def __post_init__(self) -> None:
         if not self.text.strip():

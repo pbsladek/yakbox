@@ -8,11 +8,13 @@ import pytest
 
 from yakbox.audiobook.assembly_manifest import create_assembly_manifest
 from yakbox.errors import ArtifactError
+from yakbox.speech.pacing import pace_joins
 from yakbox.speech.waves import (
     WavJoinPart,
     boundary_pause_milliseconds,
     concatenate_wavs,
     wav_join_boundaries,
+    wav_part_timings,
     write_silence,
 )
 
@@ -226,3 +228,86 @@ def test_assembly_manifest_counts_fractional_frame_pauses_at_native_rate(
     assert first.inserted_pause_after_frames == 5512
     assert first.end_frame + first.inserted_pause_after_frames == second.start_frame
     assert second.end_frame == manifest.total_frames
+
+
+def _speech_with_edges(path: Path, before: int, after: int) -> WavJoinPart:
+    with wave.open(str(path), "wb") as out:
+        out.setparams((1, 2, 10_000, 0, "NONE", ""))
+        out.writeframes(
+            bytes(20 * before) + struct.pack("<h", 900) * 1000 + bytes(20 * after)
+        )
+    return WavJoinPart(path, "paragraph")
+
+
+@pytest.mark.parametrize(
+    ("tail", "head", "goal", "expected", "padding"),
+    [
+        (0, 0, 500, 500, 500),
+        (110, 80, 320, 320, 130),
+        (800, 100, 320, 320, 0),
+        (800, 500, 200, 240, 0),
+        (0, 900, 500, 500, 0),
+    ],
+)
+def test_speech_gap_accounts_for_existing_quiet_edges(
+    tmp_path: Path, *, tail: int, head: int, goal: int, expected: int, padding: int
+) -> None:
+    left = _speech_with_edges(tmp_path / "a.wav", 0, tail)
+    right = _speech_with_edges(tmp_path / "b.wav", head, 0)
+    before = left.path.read_bytes(), right.path.read_bytes()
+    parts = pace_joins((left, right), (goal, None))
+    dest = tmp_path / "output.wav"
+    concatenate_wavs(parts, dest)
+    timings = list(wav_part_timings(parts))
+    assert timings[0].pause_after_frames == 10 * padding
+    assert wav_join_boundaries(parts)[0].at_seconds == timings[1].start_frame / 10_000
+    with wave.open(str(dest), "rb") as audio:
+        assert audio.getnframes() == timings[1].end_frame == 2000 + expected * 10
+        audio.setpos(1000)
+        assert audio.readframes(expected * 10) == bytes(expected * 20)
+    assert (left.path.read_bytes(), right.path.read_bytes()) == before
+
+
+def test_pacing_respects_explicit_pauses_and_uncertain_edges(tmp_path: Path) -> None:
+    speech = _speech_with_edges(tmp_path / "speech.wav", 0, 600)
+    quiet = tmp_path / "pause.wav"
+    _tone(quiet, sample=0)
+    for other in (WavJoinPart(quiet), WavJoinPart(speech.path, explicit_pause=True)):
+        parts = (speech, other, speech)
+        assert pace_joins(parts, (320, 320, 700)) == parts
+    assert pace_joins((speech, speech), (None, 320)) == (speech, speech)
+
+
+def test_adjacent_paced_joins_preserve_middle_speech(tmp_path: Path) -> None:
+    speech = _speech_with_edges(tmp_path / "speech.wav", 700, 800)
+    left, middle, right = pace_joins((speech,) * 3, (320, 500, None))
+    assert middle.trim_start_frames and middle.trim_end_frames
+    times = list(wav_part_timings((left, middle, right)))
+    assert times[-1].end_frame == (700 + 300 + 320 + 500 + 800) * 10
+
+
+def test_gap_never_trims_past_a_quiet_consonant(tmp_path: Path) -> None:
+    left = tmp_path / "left.wav"
+    with wave.open(str(left), "wb") as out:
+        out.setparams((1, 2, 10_000, 0, "NONE", ""))
+        out.writeframes(
+            struct.pack("<h", 900) * 1000
+            + bytes(10000)
+            + struct.pack("<h", 390)
+            + bytes(9998)
+        )
+    right = _speech_with_edges(tmp_path / "right.wav", 0, 0)
+    paced, _ = pace_joins((WavJoinPart(left), right), (200, None))
+    assert 0 < paced.trim_end_frames <= 3500
+
+
+@pytest.mark.parametrize("trim", [-1, 2400, 2401])
+def test_invalid_trim_fails_in_writer_and_timeline(tmp_path: Path, trim: int) -> None:
+    path = tmp_path / "source.wav"
+    _tone(path)
+    parts = (WavJoinPart(path, trim_end_frames=trim),)
+    with pytest.raises(ArtifactError, match="edge trim"):
+        list(wav_part_timings(parts))
+    with pytest.raises(ArtifactError, match="edge trim"):
+        concatenate_wavs(parts, tmp_path / "out.wav")
+    assert not (tmp_path / "out.wav").exists()

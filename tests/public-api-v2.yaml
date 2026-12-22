@@ -113,7 +113,7 @@ modules:
       BackendProfile:
         kind: class
         signature: '(name: ''str'', backend: ''str'', voice: ''str'', executor: ''str'',
-          options: ''BackendOptions'') -> None'
+          options: ''BackendOptions'', tts_markdown: ''TtsMarkdown | None'' = None) -> None'
       BookMetadata:
         kind: class
         signature: '(title: ''str'', subtitle: ''str | None'' = None, author: ''str
@@ -215,7 +215,7 @@ modules:
           sentence_pause_ms: ''int | None'' = None, paragraph_pause_ms: ''int | None'' = None,
           memory_aware: ''bool'' = False, spoken_locale: ''str | None'' = None, chapter_lead_ms: ''int'' = 0, chapter_tail_ms: ''int'' = 0, wav_bit_depth: ''int | None''
           = None, title: ''str | None'' = None, subtitle: ''str | None'' = None,
-          narrator: ''str | None'' = None) -> None'
+          narrator: ''str | None'' = None, match_cast_levels: ''bool'' = False) -> None'
       CacheCleanupPlan:
         kind: class
         signature: '(cache_root: ''Path'', candidates: ''tuple[CacheEntry, ...]'',
@@ -609,6 +609,12 @@ modules:
       CurrencyCode:
         kind: class
         signature: '(value: ''str'') -> ''CurrencyCode'''
+      Drama3Options:
+        kind: class
+        signature: '(model_name: ''str'', port: ''int'' = 8000, direction: ''str''
+          = '''', reference_text: ''str'' = '''', temperature: ''float | None'' =
+          None, top_p: ''float | None'' = None, top_k: ''int | None'' = None) ->
+          None'
       FakeSpeechService:
         kind: class
         signature: ()
@@ -663,13 +669,13 @@ modules:
           ''int'' = 1, local_worker_log_path: ''Path | None'' = None) -> None'
       SpeechSynthesisRequest:
         kind: class
-        signature: '(text: ''str'', voice: ''str'', backend: ''str'' = ''fake'', profile:
-          ''str | None'' = None, output_format: ''AudioFormat'' = <AudioFormat.WAV:
+        signature: '(text: ''str'', voice: ''str'', backend: ''str'' = ''fake'',
+          profile: ''str | None'' = None, output_format: ''AudioFormat'' = <AudioFormat.WAV:
           ''wav''>, sample_rate: ''int | None'' = None, title: ''str | None'' = None,
           use_hd: ''bool'' = False, precision: ''Precision | None'' = None, apply_custom_pronunciations:
           ''bool'' = False, project: ''str | None'' = None, reference_audio: ''Path
-          | None'' = None, chatterbox: ''ChatterboxSynthesisOptions | None'' = None)
-          -> None'
+          | None'' = None, chatterbox: ''ChatterboxSynthesisOptions | None'' = None,
+          drama3: ''Drama3Options | None'' = None) -> None'
       SpeechTransformationRequest:
         kind: class
         signature: '(input_path: ''Path'', voice: ''str'', backend: ''str'' = ''local'',

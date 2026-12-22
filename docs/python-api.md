@@ -199,7 +199,7 @@ inference, and cleanup across Torch/MPS and MLX workers.
 ### Speech reference
 
 Request and result types: `AudioFormat`, `Precision`,
-`ChatterboxSynthesisOptions`, `SpeechSynthesisRequest`,
+`ChatterboxSynthesisOptions`, `Drama3Options`, `SpeechSynthesisRequest`,
 `SpeechTransformationRequest`, `SpeechArtifact`, `BackendCapabilities`, and
 `SpeechBackendOptions`.
 

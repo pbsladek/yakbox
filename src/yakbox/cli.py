@@ -78,7 +78,7 @@ from yakbox.audiobook.sources import PronunciationAudit, normalize_manifest
 from yakbox.audiobook.status import read_run_history
 from yakbox.audiobook.transcript_export import TranscriptOptions, export_transcripts
 from yakbox.chatterbox_models import VARIANTS, record_snapshot, verify_snapshot
-from yakbox.cli_callbacks import OutputStatus
+from yakbox.cli_callbacks import CommandCallbacks, OutputStatus
 from yakbox.cli_completion import configure_cli_completion, discover_manifest
 from yakbox.cli_dialogue import register_dialogue_commands
 from yakbox.cli_help import BuildHelpCommand, TaskGroup, configure_cli_help
@@ -103,6 +103,7 @@ from yakbox.cli_status import (
     wait_for_run,
     watch_status,
 )
+from yakbox.cli_tts_markdown import direct_command, tts_markdown_command
 from yakbox.cli_whisper import register_whisper_commands
 from yakbox.cli_workspace import _toml_string, register_workspace_commands
 from yakbox.config import YakboxConfig, load_config
@@ -2598,13 +2599,15 @@ def backends_list_command() -> None:
         {
             "backends": [
                 {"name": "fake", "available": True},
+                {"name": "chatterbox-turbo-sglang", "available": True},
+                {"name": "drama3", "available": True},
                 {
                     "name": "chatterbox-local",
                     "available": _module("chatterbox") or _module("mlx_audio"),
                 },
             ]
         },
-        "fake\nchatterbox-local",
+        "fake\nchatterbox-turbo-sglang\ndrama3\nchatterbox-local",
     )
 
 
@@ -2971,6 +2974,9 @@ def _enable_output_option(
         root.params[parameter.name] = True
 
 
+CommandCallbacks(_emit, _fail).register(
+    project_group, tts_markdown_command, direct_command
+)
 register_dialogue_commands(project_group, emit=_emit, fail=_fail)
 register_migration_commands(project_group, emit=_emit, fail=_fail)
 register_queue_commands(main, emit=_emit, fail=_fail)

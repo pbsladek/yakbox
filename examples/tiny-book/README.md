@@ -1,5 +1,21 @@
 # Tiny book
 
+For a separate two-voice Drama 3 example, start the
+[local server](../../docs/backends-and-speech.md#local-fish-audio-drama-3)
+on port 8000. Both profiles use `cast.drama3.tts.md`. The target balances
+the traveler's voice against the narrator at mastering time.
+
+```console
+yakbox plan --manifest yakbox.cast.toml
+yakbox project tts-markdown --manifest yakbox.cast.toml --all-profiles --out cast-template.tts.md
+yakbox build --manifest yakbox.cast.toml
+```
+
+This sample generates voices from directions. Attach a clean reference and
+matching transcript per role to maintain voice identity across a book.
+
+## Offline workflow
+
 This example exercises the complete audiobook workflow without downloading a
 model or contacting a hosted provider.
 

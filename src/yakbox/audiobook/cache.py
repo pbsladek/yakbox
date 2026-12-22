@@ -18,6 +18,7 @@ from yakbox.audiobook.journal import synthesis_cache_lock
 from yakbox.contracts import is_schema_version, is_string_dict
 from yakbox.errors import ArtifactError, BuildError
 from yakbox.fingerprints import backend_runtime_fingerprint
+from yakbox.speech.drama3_edges import cached_edge_issue
 from yakbox.speech.models import SpeechSynthesisRequest
 
 _CACHE_PATH = Path(".yakbox/cache/synthesis")
@@ -271,11 +272,16 @@ def cache_miss_reason(
         ):
             return "cache_metadata_mismatch"
         wav_duration_seconds(audio)
+        issue = (
+            cached_edge_issue(audio, str(details["sha256"]))
+            if _request_string(details, "backend") == "drama3"
+            else None
+        )
     except ArtifactError:
         return "cache_wav_invalid"
     except OSError:
         return "cache_entry_unreadable"
-    return None
+    return f"cache_{issue}" if issue else None
 
 
 def cached_chunk(workspace: Path, fingerprint: str) -> Path | None:

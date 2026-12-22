@@ -30,6 +30,16 @@ class WavJoinPart:
     boundary: str = "end"
     explicit_pause: bool = False
     pause_after_ms: int | None = None
+    trim_start_frames: int = 0
+    trim_end_frames: int = 0
+
+    def kept_frames(self, total: int) -> int:
+        remaining = total - self.trim_start_frames - self.trim_end_frames
+        if min(self.trim_start_frames, self.trim_end_frames) < 0 or remaining < min(
+            1, total
+        ):
+            raise ArtifactError("Invalid WAV edge trim")
+        return remaining
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,7 +79,7 @@ def wav_part_timings(
             final_frames = min(1, frames)
             source.setpos(frames - final_frames)
             _read_frames(source, final_frames, final=True)
-        end = start + frames
+        end = start + part.kept_frames(frames)
         pause = _pause_frames(rate, _boundary_pause(index, parts))
         yield WavPartTiming(rate, start, end, pause)
         start = end + pause
@@ -199,6 +209,7 @@ def _append_part(
     _copy_part(
         source,
         writer,
+        part=parts[index],
         fade_in=not explicit_pause and index > 0,
         fade_out=not explicit_pause and index < len(parts) - 1,
     )
@@ -240,10 +251,13 @@ def _copy_part(
     source: wave.Wave_read,
     writer: wave.Wave_write,
     *,
+    part: WavJoinPart,
     fade_in: bool,
     fade_out: bool,
 ) -> None:
-    total = source.getnframes()
+    total = part.kept_frames(source.getnframes())
+    if part.trim_start_frames:
+        source.setpos(part.trim_start_frames)
     fade = min(_pause_frames(source.getframerate(), _JOIN_FADE_MS), total // 2)
     leading = fade if fade_in else 0
     trailing = fade if fade_out else 0
@@ -256,7 +270,11 @@ def _copy_part(
         remaining -= count
     if trailing:
         writer.writeframesraw(_read_faded_edge(source, trailing, fade_in=False))
-    _read_frames(source, 0, final=True)
+    if part.trim_end_frames:
+        source.setpos(source.getnframes() - 1)
+        _read_frames(source, 1, final=True)
+    else:
+        _read_frames(source, 0, final=True)
 
 
 def _read_faded_edge(

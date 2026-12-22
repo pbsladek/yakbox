@@ -1,0 +1,44 @@
+"$schema" = "https://yakbox.dev/schemas/audiobook-manifest-v1.schema.json"
+schema_version = 1
+sources = ["cast.md"]
+
+[book]
+title = "At the Footbridge"
+language = "en"
+
+[profiles.story]
+backend = "drama3"
+tts_markdown = "cast.drama3.tts.md"
+model_name = "drama3-mlx4-1ac1b210-sgl-4c4c8104"
+voice = "narrator"
+direction = "Warm, measured narration."
+
+[voices.traveler]
+display_name = "Traveler"
+rights_basis = "not_applicable"
+
+[profiles.traveler]
+backend = "drama3"
+tts_markdown = "cast.drama3.tts.md"
+model_name = "drama3-mlx4-1ac1b210-sgl-4c4c8104"
+voice = "traveler"
+direction = "Young woman, intimate conversational delivery."
+
+[characters.narrator]
+profile = "story"
+
+[characters.traveler]
+profile = "traveler"
+
+[dialogue]
+strip_attribution_tags = true
+expressive_tag_handling = "context"
+
+[targets.default]
+profile = "story"
+match_cast_levels = true
+output_root = "build/cast"
+
+[voices.narrator]
+display_name = "Narrator"
+rights_basis = "not_applicable"

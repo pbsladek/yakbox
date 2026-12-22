@@ -179,6 +179,11 @@ _EXPRESSIVE_TAG_PATTERN = re.compile(
 )
 _WORD_PATTERN = re.compile(r"[^\W\d_]+(?:['\u2019][^\W\d_]+)?", re.UNICODE)
 _SENTENCE_GAP_PATTERN = re.compile(r"(?<=[.!?])\s+")
+_WRITTEN_WORDS = re.compile(
+    r"\b(?:sign|name\s*tag|badge|label|poster|notice|plaque|screen|note)"
+    r"\s+(?:said|says)\b",
+    re.IGNORECASE,
+)
 _DIRECTIVE_GAP = "\ue000"
 
 
@@ -972,6 +977,8 @@ def transform_dialogue_attributions(
 
 def _dialogue_attribution_kind(text: str) -> AttributionTagKind | None:
     """Classify an unquoted routed fragment as pure or expressive attribution."""
+    if _WRITTEN_WORDS.search(text):
+        return None
     words = {match.group().casefold() for match in _WORD_PATTERN.finditer(text)}
     verbs = words & _ATTRIBUTION_VERBS
     if not verbs:

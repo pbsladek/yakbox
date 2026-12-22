@@ -67,6 +67,43 @@
     }
   ],
   "$defs": {
+    "narration_review": {
+      "type": "object",
+      "required": ["reviewed", "cached", "selected", "differences", "passages"],
+      "properties": {
+        "reviewed": {"type": "integer", "minimum": 0},
+        "cached": {"type": "integer", "minimum": 0},
+        "selected": {"type": "integer", "minimum": 0},
+        "differences": {"type": "integer", "minimum": 0},
+        "passages": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "start_seconds", "differences", "words_per_minute", "gap_ms", "flags", "protected"],
+            "properties": {
+              "id": {"type": "string", "pattern": "^[0-9a-f]{24}$"},
+              "start_seconds": {"type": "number", "minimum": 0},
+              "words_per_minute": {"type": ["integer", "null"], "minimum": 0},
+              "gap_ms": {"type": ["integer", "null"], "minimum": 0},
+              "protected": {"type": "boolean"},
+              "flags": {"type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 1}},
+              "differences": {
+                "type": "object",
+                "required": ["missing", "extra", "changed"],
+                "properties": {
+                  "missing": {"type": "integer", "minimum": 0},
+                  "extra": {"type": "integer", "minimum": 0},
+                  "changed": {"type": "integer", "minimum": 0}
+                },
+                "additionalProperties": false
+              }
+            },
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": false
+    },
     "run_progress": {
       "type": "object",
       "required": ["run_id", "target", "state", "completed_chapters", "chapters", "completed_stages", "stages"],
@@ -94,6 +131,20 @@
     }
   },
   "allOf": [
+    {
+      "if": {"properties": {"command": {"const": "project direct"}, "status": {"const": "ok"}}},
+      "then": {"properties": {"data": {
+        "anyOf": [{"required": ["review"]}, {"required": ["path", "directions", "gaps", "point_cues"]}],
+        "properties": {
+          "path": {"type": "string", "minLength": 1},
+          "directions": {"type": "integer", "minimum": 0},
+          "gaps": {"type": "integer", "minimum": 0},
+          "point_cues": {"type": "integer", "minimum": 0},
+          "review": {"$ref": "#/$defs/narration_review"},
+          "reference_review": {"$ref": "#/$defs/narration_review"}
+        }
+      }}}
+    },
     {
       "if": {
         "properties": {"command": {"enum": ["completion", "setup completion"]}, "status": {"const": "ok"}},

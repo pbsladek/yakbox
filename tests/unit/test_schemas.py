@@ -115,3 +115,37 @@ def test_model_source_url_must_be_a_well_formed_uri() -> None:
     model["source_url"] = "https://huggingface.co/org/bad path"
     with pytest.raises(ValidationError, match="uri"):
         validate_contract("chatterbox-model", model)
+
+
+def test_narration_review_schema_rejects_transcripts_and_invalid_counts() -> None:
+    item: dict[str, object] = {
+        "id": "a" * 24,
+        "start_seconds": 1.5,
+        "protected": True,
+        "gap_ms": None,
+        "words_per_minute": None,
+        "flags": ["possible_omission"],
+        "differences": {"missing": 1, "extra": 0, "changed": 0},
+    }
+    review = {
+        "reviewed": 1,
+        "cached": 0,
+        "selected": 0,
+        "differences": 1,
+        "passages": [item],
+    }
+    value = {
+        **runtime_metadata("cli-output"),
+        "command": "project direct",
+        "exit_code": 0,
+        "status": "ok",
+        "data": {"review": review, "reference_review": review},
+    }
+    validate_contract("cli-output", value)
+    item["transcript"] = "private"
+    with pytest.raises(ValidationError):
+        validate_contract("cli-output", value)
+    del item["transcript"]
+    review["selected"] = -1
+    with pytest.raises(ValidationError):
+        validate_contract("cli-output", value)

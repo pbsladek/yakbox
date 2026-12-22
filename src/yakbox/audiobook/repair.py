@@ -975,6 +975,7 @@ async def _generate_take(
             profile,
             chunk,
             take=number,
+            chapter_id=plan.chapter_id,
         )
         final_key = _repair_candidate_fingerprint(
             manifest,
@@ -1083,8 +1084,9 @@ def _repair_request(
     chunk: RepairChunk,
     *,
     take: int,
+    chapter_id: str,
 ) -> SpeechSynthesisRequest:
-    voice, rate, project, use_hd, reference, chatterbox = _resolved_speech(
+    voice, rate, project, use_hd, reference, chatterbox, drama3 = _resolved_speech(
         profile, manifest
     )
     varied = (
@@ -1092,8 +1094,15 @@ def _repair_request(
         if chatterbox is not None
         else None
     )
+    text = chunk.replacement_text or chunk.text
+    if profile.tts_markdown is not None:
+        performed, drama3 = profile.tts_markdown.render(
+            chapter_id, chunk.id, chunk.text, drama=drama3
+        )
+        if text == chunk.text:
+            text = performed
     return SpeechSynthesisRequest(
-        text=chunk.replacement_text or chunk.text,
+        text=text,
         voice=voice,
         backend=profile.backend,
         profile=profile.name,
@@ -1103,6 +1112,7 @@ def _repair_request(
         use_hd=use_hd,
         reference_audio=reference,
         chatterbox=varied,
+        drama3=drama3,
     )
 
 

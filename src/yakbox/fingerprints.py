@@ -10,6 +10,7 @@ from importlib.metadata import PackageNotFoundError, version
 from typing import TYPE_CHECKING
 
 from yakbox import __version__
+from yakbox.speech._turbo_contract import MODEL_NAME
 
 if TYPE_CHECKING:
     from yakbox.audiobook.manifest import BackendProfile
@@ -50,7 +51,10 @@ def _backend_versions(backend: str) -> dict[str, str]:
     packages = ["yakbox"]
     if backend in {"local", "chatterbox", "chatterbox-local"}:
         packages.extend(("chatterbox-tts", "torch", "torchaudio"))
-    return {name: _package_version(name) for name in packages}
+    versions = {name: _package_version(name) for name in packages}
+    if backend == "chatterbox-turbo-sglang":
+        versions["served_model"] = MODEL_NAME
+    return versions
 
 
 @lru_cache(maxsize=1)

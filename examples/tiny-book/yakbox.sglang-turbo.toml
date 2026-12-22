@@ -1,0 +1,16 @@
+"$schema" = "https://yakbox.dev/schemas/audiobook-manifest-v1.schema.json"
+schema_version = 1
+sources = ["source/book.md"]
+
+[book]
+title = "The Tiny Journey"
+language = "en"
+
+[profiles.chatterbox-turbo-sglang]
+backend = "chatterbox-turbo-sglang"
+voice = "narrator"
+
+[targets.default]
+profile = "chatterbox-turbo-sglang"
+single_voice = true
+output_root = "build/chatterbox-turbo-sglang"

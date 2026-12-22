@@ -144,7 +144,8 @@ chunks in smaller batches and keeps completed audio. Set
 `memory_aware = true` on a target to use this mode for queued builds too.
 
 `--chapter 2-4,7` accepts ranges, titles, and chapter IDs. Each term must
-match, and every chapter in a range must exist. Previews and profile
+match, and every chapter in a range must exist. An exact chapter ID takes
+precedence when it also looks like a range. Previews and profile
 comparisons select one chapter. Production projects start with a single
 target. The demo also includes draft, proof, and release targets.
 Interactive builds show live node progress. Use `--quiet` to hide progress

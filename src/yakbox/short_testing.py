@@ -45,8 +45,8 @@ async def run_short_test(
     )
     run_directory = output_root.resolve() / new_run_id()
     run_directory.mkdir(parents=True, exist_ok=False)
-    voice, sample_rate, project, use_hd, reference_audio, chatterbox = _resolved_speech(
-        profile, manifest
+    voice, sample_rate, project, use_hd, reference_audio, chatterbox, drama3 = (
+        _resolved_speech(profile, manifest)
     )
     request = SpeechSynthesisRequest(
         text=text,
@@ -59,6 +59,7 @@ async def run_short_test(
         use_hd=use_hd,
         reference_audio=reference_audio,
         chatterbox=chatterbox,
+        drama3=drama3,
     )
     recipes = carrier_recipes(
         text,

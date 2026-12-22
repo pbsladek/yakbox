@@ -22,6 +22,7 @@ from yakbox.audiobook.manifest import (
     BackendProfile,
     BuildTarget,
     ChatterboxOptions,
+    Drama3Options,
 )
 from yakbox.audiobook.repairs import load_approved_repairs
 from yakbox.audiobook.sources import (
@@ -40,6 +41,7 @@ from yakbox.audiobook.sources import (
 from yakbox.contracts import runtime_metadata
 from yakbox.errors import ValidationError
 from yakbox.fingerprints import media_tool_fingerprint
+from yakbox.speech._turbo_contract import CHUNK_CHARACTERS
 from yakbox.speech.short_utterances import classify_short_utterance
 
 
@@ -200,6 +202,7 @@ class SpeechChunk:
     contexts: tuple[AttributionContext, ...]
     repair: str | None
     request_fingerprint: str | None
+    gap_after_ms: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -323,6 +326,7 @@ def plan_audiobook(
         if target.single_voice
         else _primary_profile(manifest, target.profile, profile_override)
     )
+    _validate_edition_chapters(document, profile)
     chapters, chapter_keys = (
         select_chapters(document.chapters, chapter_selector),
         _stable_chapter_keys(document, workspace=manifest.root),
@@ -604,6 +608,7 @@ def _synthesis_node(
                     approved=approved,
                 )
             )
+    _validate_edition_chunks(manifest, profile, chapter.id, parts)
     fingerprint = _chapter_synthesis_identity(parts, manifest, profile, target)
     node = PlanNode(
         id=f"{chapter.id}:synthesize",
@@ -658,6 +663,48 @@ def _pause_chunk_id(
     )[:24]
 
 
+def _validate_edition_chapters(
+    document: NormalizedDocument, profile: BackendProfile
+) -> None:
+    if edition := profile.tts_markdown:
+        known = {chapter.id for chapter in document.chapters}
+        if any(chapter not in known for chapter, _ in edition.passages):
+            raise ValidationError(
+                f"Unknown chapter in TTS Markdown for profile {profile.name}"
+            )
+
+
+def _validate_edition_chunks(
+    manifest: AudiobookManifest,
+    primary: BackendProfile,
+    chapter: str,
+    parts: list[SpeechChunk | PauseChunk],
+) -> None:
+    routed: dict[str, set[str]] = {primary.name: set()}
+    for part in parts:
+        if isinstance(part, SpeechChunk):
+            routed.setdefault(part.route.profile or primary.name, set()).add(part.id)
+    # Sharing an edition is explicit. A heading belonging to a different
+    # profile is only valid when both profiles point to the same file.
+    by_path: dict[Path, set[str]] = {}
+    for name, ids in routed.items():
+        if edition := manifest.profile(name).tts_markdown:
+            by_path.setdefault(edition.path, set()).update(ids)
+    checked: set[Path] = set()
+    for name in routed:
+        edition = manifest.profile(name).tts_markdown
+        if edition is None or edition.path in checked:
+            continue
+        checked.add(edition.path)
+        if any(
+            anchor == chapter and chunk_id not in by_path[edition.path]
+            for anchor, chunk_id in edition.passages
+        ):
+            raise ValidationError(
+                f"Unknown TTS Markdown chunk in {chapter} for profile {name}"
+            )
+
+
 def _chapter_synthesis_identity(
     parts: list[SpeechChunk | PauseChunk],
     manifest: AudiobookManifest,
@@ -670,6 +717,8 @@ def _chapter_synthesis_identity(
             identities.append(("pause", part.id, part.milliseconds))
             continue
         marker = part.short
+        if part.gap_after_ms is not None:
+            identities.append(("speech-gap-v2", part.id, part.gap_after_ms))
         identities.append(
             (
                 "speech",
@@ -715,6 +764,8 @@ def _chapter_synthesis_identity(
 
 
 def _assembly_rate(profile: BackendProfile) -> int:
+    if isinstance(profile.options, Drama3Options):
+        return 44100
     return (
         24000
         if isinstance(profile.options, ChatterboxOptions)
@@ -734,6 +785,8 @@ def _plan_speech_chunks(
 ) -> Iterator[SpeechChunk]:
     route = ChunkRoute.from_profile(item.speaker, routed)
     limit = _synthesis_chunk_limit(routed.backend, target.chunk_chars)
+    if isinstance(routed.options, Drama3Options):
+        limit = min(limit, routed.options.text_limit)
     chunks = plan_text_chunks(item.text, limit)
     for index, chunk in enumerate(chunks, start=1):
         base = _stable_chunk_id(item, chunk.text, index, chapter_key=chapter_key)
@@ -752,6 +805,8 @@ def _plan_speech_chunks(
             chunk=chunk.text,
             profile=routed,
         )
+        edition = routed.tts_markdown
+        entry = edition.passages.get((item.chapter_id, identity)) if edition else None
         yield SpeechChunk(
             identity,
             chunk.text,
@@ -764,6 +819,7 @@ def _plan_speech_chunks(
                 (identity, hashlib.sha256(chunk.text.encode()).hexdigest(), routed.name)
             ),
             render_fingerprint(request, routed),
+            entry.gap_after_ms if entry else None,
         )
 
 
@@ -810,6 +866,8 @@ def _stable_chapter_keys(
 
 
 def _synthesis_chunk_limit(backend: str, configured: int) -> int:
+    if backend.casefold() == "chatterbox-turbo-sglang":
+        return min(configured, CHUNK_CHARACTERS)
     if backend.casefold() in {"local", "chatterbox", "chatterbox-local"}:
         return min(configured, CHATTERBOX_CHUNK_CHARACTERS)
     return configured
@@ -1070,6 +1128,8 @@ def select_chapters(
 def _match_chapter_term(
     chapters: tuple[Chapter, ...], term: str
 ) -> tuple[Chapter, ...]:
+    if exact := tuple(chapter for chapter in chapters if chapter.id == term):
+        return exact
     if match := re.fullmatch(r"(\d+)-(\d+)", term):
         start, end = (int(value) for value in match.groups())
         if start > end:
@@ -1083,8 +1143,7 @@ def _match_chapter_term(
     if term.isdecimal():
         order = int(term)
         return tuple(chapter for chapter in chapters if chapter.order == order)
-    exact = tuple(chapter for chapter in chapters if chapter.id == term)
-    return exact or tuple(
+    return tuple(
         chapter for chapter in chapters if term.casefold() in chapter.title.casefold()
     )
 

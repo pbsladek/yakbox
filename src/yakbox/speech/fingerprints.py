@@ -41,6 +41,15 @@ def speech_request_fingerprint(request: SpeechSynthesisRequest) -> str:
         ),
         "chatterbox": controls,
     }
+    if (options := request.drama3) is not None:
+        payload["drama3"] = (
+            options.model_name,
+            options.direction,
+            options.reference_text,
+            options.temperature,
+            options.top_p,
+            options.top_k,
+        )
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
     return hashlib.sha256(encoded).hexdigest()
 

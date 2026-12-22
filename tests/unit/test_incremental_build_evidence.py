@@ -25,7 +25,7 @@ from yakbox.audiobook.planner import BuildStage, PlanNode
 from yakbox.errors import BuildError
 from yakbox.speech.models import SpeechSynthesisRequest
 from yakbox.speech.services import FakeSpeechService
-from yakbox.speech.waves import WavJoinPart
+from yakbox.speech.waves import WavJoinPart, write_silence
 
 
 @pytest.fixture
@@ -274,3 +274,24 @@ def test_release_verification_rejects_unreadable_report_object(
         expected_voices=("narrator",),
     )
     assert issues == (f"invalid manuscript verification artifact: {report}",)
+
+
+def test_retimed_joins_recheck_both_sides_of_trimmed_audio(tmp_path: Path) -> None:
+    path = tmp_path / "take.wav"
+    write_silence(path, 500, sample_rate=10_000)
+    parts = (WavJoinPart(path),) * 4
+    ids = ("a", "b", "c", "d")
+    old: tuple[dict[str, object], ...] = tuple(
+        {
+            "id": cid,
+            "start_frame": i * 5000,
+            "end_frame": (i + 1) * 5000,
+            "inserted_pause_after_frames": 0,
+        }
+        for i, cid in enumerate(ids)
+    )
+    assert not synthesis_module._retimed_joins(parts, ids, old)
+    trimmed = (parts[0], replace(parts[1], trim_end_frames=300), *parts[2:])
+    assert synthesis_module._retimed_joins(trimmed, ids, old) == {0, 1}
+    delayed = (*parts[:2], replace(parts[2], pause_after_ms=250), parts[3])
+    assert synthesis_module._retimed_joins(delayed, ids, old) == {2}

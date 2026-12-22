@@ -1,0 +1,20 @@
+"$schema" = "https://yakbox.dev/schemas/audiobook-manifest-v1.schema.json"
+schema_version = 1
+sources = ["source/book.md"]
+
+[book]
+title = "The Tiny Journey"
+language = "en"
+
+[profiles.drama3]
+backend = "drama3"
+voice = "narrator"
+model_name = "drama3-mlx4-1ac1b210-sgl-4c4c8104"
+port = 8000
+tts_markdown = "the-parcel.drama3.tts.md"
+direction = "warm, unhurried narration"
+
+[targets.default]
+profile = "drama3"
+single_voice = true
+output_root = "build/drama3"
