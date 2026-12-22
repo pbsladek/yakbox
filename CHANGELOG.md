@@ -2,6 +2,19 @@
 
 Release Please maintains this file from Conventional Commits.
 
+## [0.9.1](https://github.com/pbsladek/yakbox/compare/v0.9.0...v0.9.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* **deps:** secure the local speech, Qwen and packaging locks ([#59](https://github.com/pbsladek/yakbox/issues/59)) ([8fc149d](https://github.com/pbsladek/yakbox/commit/8fc149d31a5c5a399647a827631b9fb06229ea19))
+
+
+### Maintenance
+
+* **deps:** bump release-please-action to 5.0.2 ([#60](https://github.com/pbsladek/yakbox/issues/60)) ([5e55f3a](https://github.com/pbsladek/yakbox/commit/5e55f3ada894daef7b5c43780bc7bbc7bd22feb0))
+* **deps:** bump setup-uv to 10.4.2 in all workflows and release assets ([#58](https://github.com/pbsladek/yakbox/issues/58)) ([96c6186](https://github.com/pbsladek/yakbox/commit/96c61866aabf54ec7d3efed5fa36f24dac2609e2))
+
 ## [0.9.0](https://github.com/pbsladek/yakbox/compare/v0.8.0...v0.9.0) (2026-12-10)
 
 
