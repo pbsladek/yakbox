@@ -21,13 +21,14 @@ yakbox doctor
 
 To upgrade, run `uv tool upgrade yakbox`.
 
-For local Chatterbox synthesis, install the `local` extra with the matching
-security overrides:
+For local Chatterbox synthesis, follow the [build prerequisites](docs/installing-and-releasing.md#local-chatterbox)
+and run the following from a Yakbox checkout with both constraint files.
 
 <!-- x-release-please-start-version -->
 ```console
 uv tool install --python 3.14 "yakbox[local]==0.9.0" \
-  --overrides https://raw.githubusercontent.com/pbsladek/yakbox/v0.9.0/constraints/chatterbox-security-overrides.txt
+  --overrides constraints/chatterbox-security-overrides.txt \
+  --excludes constraints/chatterbox-excludes.txt
 ```
 <!-- x-release-please-end -->
 

@@ -284,8 +284,8 @@ class LocalChatterboxService:
             writer = self._load_tts(options)
         except ImportError as error:
             raise BackendUnavailableError(
-                "Local Chatterbox is not installed; install with: "
-                'uv tool install "yakbox[local]"'
+                "Local Chatterbox is not installed. See docs/getting-started.md "
+                "for the yakbox[local] overrides and exclusions."
             ) from error
         if self._tts_model is None:
             raise BackendUnavailableError("Local Chatterbox model is not loaded")
@@ -417,8 +417,8 @@ class LocalChatterboxService:
             factory = vc_module.ChatterboxVC
         except ImportError as error:
             raise BackendUnavailableError(
-                "Local Chatterbox is not installed; install with: "
-                'uv tool install "yakbox[local]"'
+                "Local Chatterbox is not installed. See docs/getting-started.md "
+                "for the yakbox[local] overrides and exclusions."
             ) from error
         if self._vc_model is None:
             self.device = _resolve_device(self.device)
@@ -537,8 +537,8 @@ def _resolve_device(device: str) -> str:
         torch = cast(_TorchRuntime, importlib.import_module("torch"))
     except ImportError as error:
         raise BackendUnavailableError(
-            "Local Chatterbox is not installed; install with: "
-            'uv tool install "yakbox[local]"'
+            "Local Chatterbox is not installed. See docs/getting-started.md "
+            "for the yakbox[local] overrides and exclusions."
         ) from error
     if torch.cuda.is_available():
         return "cuda"

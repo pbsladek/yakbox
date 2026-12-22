@@ -22,20 +22,35 @@ For library use inside a Python 3.14 environment, install from PyPI:
 python -m pip install yakbox
 ```
 
-Install optional extras by name. Local extras use the matching release's
-reviewed security overrides:
+## Local Chatterbox
+
+Use a Yakbox checkout containing both files under `constraints/`. The 0.9.0
+tag predates the exclusion file, so use the updated checkout for that release.
+Afterward, match the checkout to the release you install.
+
+The local extra builds Pillow from the [upstream ImageMath fix](https://github.com/python-pillow/Pillow/pull/10641)
+until a patched wheel ships. Install the Xcode command line tools and
+`brew install jpeg-turbo` on macOS. On Ubuntu install `build-essential`,
+`libjpeg-dev`, and `zlib1g-dev`. The default CLI needs none of these.
+
+Run one of the following commands from the checkout root.
 
 <!-- x-release-please-start-version -->
 ```console
 uv tool install --python 3.14 "yakbox[local]==0.9.0" \
-  --overrides https://raw.githubusercontent.com/pbsladek/yakbox/v0.9.0/constraints/chatterbox-security-overrides.txt
+  --overrides constraints/chatterbox-security-overrides.txt \
+  --excludes constraints/chatterbox-excludes.txt
 uv tool install --python 3.14 "yakbox[local,alignment]==0.9.0" \
-  --overrides https://raw.githubusercontent.com/pbsladek/yakbox/v0.9.0/constraints/chatterbox-security-overrides.txt
+  --overrides constraints/chatterbox-security-overrides.txt \
+  --excludes constraints/chatterbox-excludes.txt
 ```
 <!-- x-release-please-end -->
 
-Use the overrides when installing Chatterbox. Install FFmpeg and FFprobe
-separately for mastering, encoding, inspection, and assembly.
+Keep both flags. The overrides pin the reviewed dependencies and the exclusion
+omits Chatterbox’s unused Gradio demo and its orjson dependency. For a source
+checkout, `uv sync --frozen --extra local` applies both automatically.
+Install FFmpeg and FFprobe separately for mastering, encoding, inspection,
+and assembly.
 
 On Apple Silicon, the `alignment` extra enables local Whisper inspection,
 chapter verification, and short-utterance extraction. Install its pinned model

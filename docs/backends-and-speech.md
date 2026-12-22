@@ -13,7 +13,7 @@ with original Chatterbox, PyTorch Turbo, or Apple Silicon MLX Turbo.
 
 ## Local Chatterbox
 
-Install the local runtime with its [versioned security overrides](getting-started.md).
+Install the local runtime with its [security overrides and exclusions](getting-started.md).
 PyTorch defaults to CPU. Set `device = "auto"` to resolve
 to CUDA, MPS, or CPU before the upstream model is loaded. Long direct inputs,
 previews, and audiobook chapters use the same semantic 500-character maximum.
