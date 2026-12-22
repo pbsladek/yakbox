@@ -277,7 +277,7 @@ See [Persistent local runtime](manifests-and-sources.md#persistent-local-runtime
 on `PATH`, then rerun Doctor.
 
 `Local Chatterbox package is not installed`: install `yakbox[local]` in the
-same environment using the versioned security override command in the
+same environment using both installation flags in the
 [installation guide](installing-and-releasing.md). Start with a one-sentence
 direct test. Worker heartbeat logs are under
 `.yakbox/runs/RUN_ID/logs/local-worker.log`.

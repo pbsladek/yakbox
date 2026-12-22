@@ -1,18 +1,15 @@
 # Use uv --overrides to apply the reviewed pins for optional Chatterbox installs.
-brotli==1.2.1
 # SecretStorage permits releases affected by GHSA-g6cj-pr64-35w5.
 cryptography==51.0.1
 diffusers==0.43.0
 filelock==4.3.3
-gradio==6.32.0
 numpy==2.4.6
 onnx==1.23.2
-# Gradio's upper bound excludes the security fixes in Pillow 13.
-pillow==13.0.0
+# https://github.com/python-pillow/Pillow/pull/10641
+pillow @ https://github.com/python-pillow/Pillow/archive/f1d7ae17507a9131ee5f7599dd045a6ef4d40e08.tar.gz#sha256=df52016021bf423b62e56a09d5feb303d3ff429c320df4b2dbe7dff6bff25e05
 safetensors==0.8.0
 setuptools==84.2.1
-starlette==1.10.0
 torch==2.13.0
 torchaudio==2.11.0
-transformers==5.24.1
+transformers==5.27.1
 urllib3==2.8.0

@@ -414,7 +414,7 @@ async def _backend_checks(
                 ),
                 action=None
                 if installed
-                else 'Install local support with: uv tool install "yakbox[local]"',
+                else "Install yakbox[local] with both flags in docs/getting-started.md",
             )
         )
         if deep and installed:
