@@ -27,7 +27,7 @@ and run the following from a Yakbox checkout with both constraint files.
 
 <!-- x-release-please-start-version -->
 ```console
-uv tool install --python 3.14 "yakbox[local]==0.9.1" \
+uv tool install --python 3.14 "yakbox[local]==0.10.0" \
   --overrides constraints/chatterbox-security-overrides.txt \
   --excludes constraints/chatterbox-excludes.txt
 ```
