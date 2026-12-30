@@ -2,6 +2,14 @@
 
 Release Please maintains this file from Conventional Commits.
 
+## [0.10.1](https://github.com/pbsladek/yakbox/compare/v0.10.0...v0.10.1) (2026-12-30)
+
+
+### Maintenance
+
+* **deps-dev:** update uv-build requirement ([#65](https://github.com/pbsladek/yakbox/issues/65)) ([55c4cfd](https://github.com/pbsladek/yakbox/commit/55c4cfdc0529fe8e8ed71207f94977d76c41a94b))
+* **deps:** bump googleapis/release-please-action from 5.0.2 to 5.0.4 ([#64](https://github.com/pbsladek/yakbox/issues/64)) ([c8fcd0b](https://github.com/pbsladek/yakbox/commit/c8fcd0bbf0a0774058bcac2ac1d2bb681de8d01b))
+
 ## [0.10.0](https://github.com/pbsladek/yakbox/compare/v0.9.1...v0.10.0) (2026-12-22)
 
 
